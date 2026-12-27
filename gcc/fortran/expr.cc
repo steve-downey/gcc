@@ -4007,6 +4007,24 @@ gfc_check_type_spec_parms (gfc_expr *expr1, gfc_expr *expr2,
 }
 
 
+/* Used by the backend to decide when and where a hidden PDT should be
+   passed to a PDT dummy.  */
+
+bool gfc_pdt_requires_hidden_arg (gfc_symbol *arg)
+{
+  if (IS_PDT (arg)
+      && (arg->attr.allocatable || arg->attr.pointer))
+    return true;
+
+  if (IS_CLASS_PDT (arg)
+      && (CLASS_DATA (arg)->attr.allocatable
+	  || CLASS_DATA (arg)->attr.class_pointer))
+    return true;
+
+  return false;
+}
+
+
 /* Given an assignable expression and an arbitrary expression, make
    sure that the assignment can take place.  Only add a call to the intrinsic
    conversion routines, when allow_convert is set.  When this assign is a
@@ -4155,33 +4173,29 @@ gfc_check_assign (gfc_expr *lvalue, gfc_expr *rvalue, int conform,
   /* Handle the case of a BOZ literal on the RHS.  */
   if (rvalue->ts.type == BT_BOZ)
     {
-      if (lvalue->symtree->n.sym->attr.data)
-	{
-	  if (lvalue->ts.type == BT_INTEGER
-	      && gfc_boz2int (rvalue, lvalue->ts.kind))
-	    return true;
-
-	  if (lvalue->ts.type == BT_REAL
-	      && gfc_boz2real (rvalue, lvalue->ts.kind))
-	    {
-	      if (gfc_invalid_boz ("BOZ literal constant near %L cannot "
-				   "be assigned to a REAL variable",
-				   &rvalue->where))
-		return false;
-	      return true;
-	    }
-	}
-
       if (!lvalue->symtree->n.sym->attr.data
-	  && gfc_invalid_boz ("BOZ literal constant at %L is neither a "
-			      "data-stmt-constant nor an actual argument to "
-			      "INT, REAL, DBLE, or CMPLX intrinsic function",
+	  && (lvalue->ts.type == BT_INTEGER || lvalue->ts.type == BT_REAL)
+	  && !gfc_notify_std (GFC_STD_F2023,
+			      "BOZ literal constant at %L in initialization "
+			      "or assignment to INTEGER or REAL variable",
 			      &rvalue->where))
 	return false;
 
       if (lvalue->ts.type == BT_INTEGER
 	  && gfc_boz2int (rvalue, lvalue->ts.kind))
 	return true;
+
+      if (lvalue->ts.type == BT_REAL)
+	{
+	  if (lvalue->symtree->n.sym->attr.data)
+	    {
+	      if (!gfc_notify_std (GFC_STD_F2008,
+				   "BOZ literal constant near %L in "
+				   "assignment to a REAL variable",
+				   &rvalue->where))
+		return false;
+	    }
+	}
 
       if (lvalue->ts.type == BT_REAL
 	  && gfc_boz2real (rvalue, lvalue->ts.kind))
@@ -4656,6 +4670,11 @@ gfc_check_pointer_assign (gfc_expr *lvalue, gfc_expr *rvalue,
 		   gfc_typename (rvalue), gfc_typename (lvalue));
       return false;
     }
+
+  /* Check that the type spec. parameters are the same on both sides.  */
+  if (lvalue->ts.type == BT_DERIVED && lvalue->ts.u.derived->attr.pdt_type
+      && !gfc_check_type_spec_parms (lvalue, rvalue, "in pointer assignment"))
+    return false;
 
   if (lvalue->ts.type != BT_CLASS && lvalue->ts.kind != rvalue->ts.kind)
     {
@@ -6470,13 +6489,25 @@ gfc_is_simply_contiguous (gfc_expr *expr, bool strict, bool permit_element)
   if (!permit_element && expr->rank == 0)
     return false;
 
+  sym = expr->symtree->n.sym;
+  const gfc_typespec *prev_ts = &sym->ts;
   for (ref = expr->ref; ref; ref = ref->next)
     {
       if (ar)
 	return false; /* Array shall be last part-ref.  */
 
       if (ref->type == REF_COMPONENT)
-	part_ref  = ref;
+	{
+	  /* If the reference is to a class container's _data component, keep
+	     part_ref pointing to the class container, so that the attributes of
+	     both the class container and its _data component can be queried
+	     from part_ref.  */
+	  if (!(prev_ts->type == BT_CLASS
+		&& prev_ts->u.derived->attr.is_class
+		&& strcmp (ref->u.c.component->name, "_data") == 0))
+	    part_ref  = ref;
+	  prev_ts = &ref->u.c.component->ts;
+	}
       else if (ref->type == REF_SUBSTRING)
 	return false;
       else if (ref->type == REF_INQUIRY)
@@ -6485,17 +6516,25 @@ gfc_is_simply_contiguous (gfc_expr *expr, bool strict, bool permit_element)
 	ar = &ref->u.ar;
     }
 
-  sym = expr->symtree->n.sym;
   if ((part_ref
        && part_ref->u.c.component
        && !part_ref->u.c.component->attr.contiguous
        && IS_POINTER (part_ref->u.c.component))
       || (!part_ref
-	  && expr->ts.type != BT_CLASS
 	  && !sym->attr.contiguous
-	  && (sym->attr.pointer
-	      || (sym->as && sym->as->type == AS_ASSUMED_RANK)
-	      || (sym->as && sym->as->type == AS_ASSUMED_SHAPE))))
+	  /* Associate names may be associated with a simply contiguous target
+	     without having the contiguous attribute set.  Skip them here, and
+	     handle them below.  */
+	  && !sym->attr.associate_var
+	  && (IS_POINTER (sym)
+	      || (sym->ts.type == BT_CLASS
+		  && sym->ts.u.derived->attr.is_class
+		  && CLASS_DATA (sym)->as
+		  && (CLASS_DATA (sym)->as->type == AS_ASSUMED_RANK
+		      || CLASS_DATA (sym)->as->type == AS_ASSUMED_SHAPE))
+	      || (sym->as
+		  && (sym->as->type == AS_ASSUMED_RANK
+		      || sym->as->type == AS_ASSUMED_SHAPE)))))
     return false;
 
   /* An associate variable may point to a non-contiguous target.  */
@@ -6521,6 +6560,13 @@ gfc_is_simply_contiguous (gfc_expr *expr, bool strict, bool permit_element)
 
       if (ar->dimen_type[i] == DIMEN_ELEMENT)
 	{
+	  /* An extent of one does not hurt as long as we aren't strict.  */
+	  if (!strict && ar->as  && ar->as->lower[i] && ar->as->upper[i]
+	      && ar->start[i]
+	      && gfc_dep_compare_expr (ar->as->lower[i], ar->as->upper[i]) == 0
+	      && gfc_dep_compare_expr (ar->as->lower[i], ar->start[i]) == 0)
+	    continue;
+
 	  colon = false;
 	  continue;
 	}
@@ -6909,8 +6955,9 @@ gfc_check_vardef_context (gfc_expr* e, bool pointer, bool alloc_obj,
 	      && sym->assoc->target && sym->assoc->target->symtree
 	      && sym->assoc->target->symtree->n.sym->attr.intent == INTENT_IN)))
     {
-      const char *name = (sym->attr.select_type_temporary
-			  ? sym->assoc->target->symtree->name : sym->name);
+      gfc_symtree *dummy = (sym->attr.select_type_temporary
+			    ? sym->assoc->target->symtree : e->symtree);
+      const char *name = dummy->name;
       if (pointer && is_pointer)
 	{
 	  if (context)
@@ -6919,7 +6966,8 @@ gfc_check_vardef_context (gfc_expr* e, bool pointer, bool alloc_obj,
 		       name, context, &e->where);
 	  return false;
 	}
-      if (!pointer && !is_pointer && !sym->attr.pointer)
+      /* Only a nonpointer INTENT(IN) object is barred here (F2023:C846).  */
+      if (!pointer && !is_pointer && !IS_POINTER (dummy->n.sym))
 	{
 	  if (context)
 	    gfc_error ("Dummy argument %qs with INTENT(IN) in variable"

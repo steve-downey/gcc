@@ -26,7 +26,7 @@
 AC_INIT
 AC_CONFIG_SRCDIR(tree.cc)
 AC_CONFIG_MACRO_DIRS([../config] [..])
-AC_CONFIG_HEADER(auto-host.h:config.in)
+AC_CONFIG_HEADERS([auto-host.h:config.in])
 
 gcc_version=`cat $srcdir/BASE-VER`
 
@@ -235,18 +235,17 @@ gcc_gxx_libcxx_include_dir=
 AC_ARG_WITH(gxx-libcxx-include-dir,
 [AS_HELP_STRING([--with-gxx-libcxx-include-dir=DIR],
                 [specifies directory to find libc++ header files])],
-[case "${withval}" in
-yes)	AC_MSG_ERROR(bad value ${withval} given for libc++ include directory) ;;
-*)	gcc_gxx_libcxx_include_dir=$with_gxx_libcxx_include_dir ;;
-esac])
+[gcc_gxx_libcxx_include_dir=$with_gxx_libcxx_include_dir])
 
 # --with-gxx-libcxx-include-dir controls the enabling of the -stdlib option.
 # if --with-gxx-libcxx-include-dir is 'no' we disable the stdlib option.
+# if --with-gxx-libcxx-include-dir is 'yes' we enable the stdlib option and use
+# the default path within the installation.
 # if --with-gxx-libcxx-include-dir is unset we enable the stdlib option
-# based on the platform (to be available on platform versions where it is the
+# based on the platform (to be available on platform versions where it is the
 # default for the system tools). We also use a default path within the compiler
-# install tree.
-# Otherwise, we use the path provided and enable the stdlib option.
+# install tree.
+# Otherwise, we use the path provided and enable the stdlib option.
 # If both --with-sysroot and --with-gxx-libcxx-include-dir are passed, we
 # check to see if the latter starts with the former and, upon success, compute
 # gcc_gxx_libcxx_include_dir as relative to the sysroot.
@@ -254,16 +253,20 @@ gcc_gxx_libcxx_include_dir_add_sysroot=0
 gcc_enable_stdlib_opt=0
 if test x${gcc_gxx_libcxx_include_dir} != x; then
   if test x${gcc_gxx_libcxx_include_dir} = xno; then
-    # set defaults for the dir, but the option is disabled anyway.
+    # set defaults for the dir, but the option is disabled anyway.
     gcc_gxx_libcxx_include_dir=
+  elif test x${gcc_gxx_libcxx_include_dir} = xyes; then
+    # set defaults for the dir, and enable.
+    gcc_gxx_libcxx_include_dir=
+    gcc_enable_stdlib_opt=1
   else
     gcc_enable_stdlib_opt=1
   fi
 else
   case $target in
     *-darwin1[[1-9]]* | *-darwin2*)
-       # Default this on for Darwin versions which default to libcxx,
-       # and embed the path in the compiler install so that we get a
+       # Default this on for Darwin versions which default to libcxx,
+       # and embed the path in the compiler install so that we get a
        # self-contained toolchain.
        gcc_enable_stdlib_opt=1
        ;;
@@ -522,7 +525,7 @@ AC_CHECK_SIZEOF(void *)
 AC_CHECK_SIZEOF(short)
 AC_CHECK_SIZEOF(int)
 AC_CHECK_SIZEOF(long)
-AC_CHECK_TYPES([long long], [AC_CHECK_SIZEOF(long long)])
+AC_CHECK_SIZEOF(long long)
 GCC_STDINT_TYPES
 if test x"$ac_cv_c_uint64_t" = x"no" -o x"$ac_cv_c_int64_t" = x"no"; then
   AC_MSG_ERROR([uint64_t or int64_t not found])
@@ -550,15 +553,6 @@ template <typename T> struct X { };
 template <>
 struct X<long long> { typedef long long t; };
 ]], [[X<int64_t>::t x;]])],[],[AC_MSG_ERROR([error verifying int64_t uses long long])])
-fi
-
-AC_CACHE_CHECK(for std::swap in <utility>, ac_cv_std_swap_in_utility, [
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
-#include <utility>
-]], [[int a, b; std::swap(a,b);]])],[ac_cv_std_swap_in_utility=yes],[ac_cv_std_swap_in_utility=no])])
-if test $ac_cv_std_swap_in_utility = yes; then
-  AC_DEFINE(HAVE_SWAP_IN_UTILITY, 1,
-  [Define if <utility> defines std::swap.])
 fi
 
 # ---------------------
@@ -1493,9 +1487,6 @@ if test "$zstd_enabled" = yes; then
 	[Define if you have a working <zstd.h> header file.])
 fi
 
-dnl Disabled until we have a complete test for buggy enum bitfields.
-dnl gcc_AC_C_ENUM_BF_UNSIGNED
-
 define(gcc_UNLOCKED_FUNCS, clearerr_unlocked feof_unlocked dnl
   ferror_unlocked fflush_unlocked fgetc_unlocked fgets_unlocked dnl
   fileno_unlocked fprintf_unlocked fputc_unlocked fputs_unlocked dnl
@@ -1575,10 +1566,16 @@ CXXFLAGS="$CXXFLAGS -I${srcdir} -I${srcdir}/../include $GMPINC"
 # The declaration checks include system.h, which includes gmp.h.  An
 # in-tree gmp is only configured, not built, when this script runs (see
 # configure-gcc in ../Makefile.def), so gmp.h must come from its
-# configure.  Stop here if gmp.h cannot be used.
+# configure.  Stop here if gmp.h cannot be used.  Like system.h, skip
+# the check when GENERATOR_FILE is defined, as it is in the nested
+# configure for the build machine, which must not use gmp.h.
 AC_MSG_CHECKING([whether gmp.h can be used])
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <gmp.h>]],
-				   [[mpz_t x; mpz_init (x);]])],
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#ifndef GENERATOR_FILE
+#include <gmp.h>
+#endif]],
+				   [[#ifndef GENERATOR_FILE
+mpz_t x; mpz_init (x);
+#endif]])],
   [AC_MSG_RESULT(yes)],
   [AC_MSG_RESULT(no)
    AC_MSG_ERROR([cannot compile with gmp.h using GMPINC ($GMPINC).
@@ -1839,7 +1836,6 @@ AS_HELP_STRING([--enable-win32-utf8-manifest],
 if test "x$enable_win32_utf8_manifest" != xno; then
   host_xmake_mingw=i386/x-mingw32-utf8
   host_extra_gcc_objs_mingw=utf8rc-mingw32.o
-  host_extra_objs_mingw=utf8-mingw32.o
 fi
 
 # --------------------------------------------------------
@@ -2329,11 +2325,12 @@ esac
 AC_ARG_ENABLE(win32-registry,
 [AS_HELP_STRING([--disable-win32-registry],
                 [disable lookup of installation paths in the
-                 Registry on Windows hosts])
-AS_HELP_STRING([--enable-win32-registry], [enable registry lookup (default)])
+                 Registry on Windows hosts (default)])
+AS_HELP_STRING([--enable-win32-registry], [enable registry lookup])
 AS_HELP_STRING([--enable-win32-registry=KEY],
                [use KEY instead of GCC version as the last portion
-                of the registry key])],,)
+                of the registry key])],,
+[enable_win32_registry=no])
 
 case $host_os in
   win32 | pe | cygwin* | mingw32*)
@@ -4700,6 +4697,17 @@ AS_HELP_STRING([--disable-fix-cortex-a53-843419],
   [Define if your assembler supports the lituse_jsrdirect relocation.])])
     ;;
 
+  bpf-*-*)
+    # The arena address space is implemented with the addr_space_cast
+    # instruction, so it can only be offered if gas can assemble one.
+    gcc_GAS_CHECK_FEATURE([addr_space_cast instruction],
+      gcc_cv_as_bpf_addr_space_cast,
+      [-mdialect=pseudoc], [r1 = addr_space_cast(r1, 0, 1)],,
+      [AC_DEFINE(HAVE_AS_BPF_ADDR_SPACE_CAST, 1,
+		[Define if your bpf assembler supports the addr_space_cast
+		 instruction, which the arena address space needs.])])
+    ;;
+
   avr-*-*)
     gcc_GAS_CHECK_FEATURE([--mlink-relax option], gcc_cv_as_avr_mlink_relax,
       [--mlink-relax], [.text],,
@@ -6268,6 +6276,19 @@ EOF
   rm -f conftest.s conftest.o conftest
 fi
 case "$target" in
+  arm*-*-netbsd*)
+    # EABI variants of netbsd use Dwarf-based unwinding.  Use the
+    # default detected above.
+    ;;
+  arm*-*-*eabi* | arm-wrs-vxworks7* | arm*-*-freebsd* | arm*-*-phoenix* \
+  | arm*-*-symbianelf* | arm*-*-rtems* | arm*-*-fuchsia* \
+  | tic6x*-*-* )
+    # Most other Arm EABI targets do not use dwarf-based unwinding
+    # tables, and require language-specific data to be emitted in the
+    # unwind table itself, not in a separate section.  Tic6x also uses
+    # this format.
+    gcc_cv_ld_eh_gc_sections=no
+    ;;
   hppa*-*-linux*)
     # ??? This apparently exposes a binutils bug with PC-relative relocations.
     gcc_cv_ld_eh_gc_sections=no

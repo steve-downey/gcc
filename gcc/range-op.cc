@@ -211,12 +211,6 @@ range_op_handler::discriminator_fail (const vrange &r1,
   gcc_unreachable ();
 }
 
-static inline bool
-has_pointer_operand_p (const vrange &r1, const vrange &r2, const vrange &r3)
-{
-  return is_a <prange> (r1) || is_a <prange> (r2) || is_a <prange> (r3);
-}
-
 // Dispatch a call to fold_range based on the types of R, LH and RH.
 
 bool
@@ -741,15 +735,24 @@ range_operator::fold_range (irange &r, tree type,
     }
 
   // If both ranges are single pairs, fold directly into the result range.
-  // If the number of subranges grows too high, produce a summary result as the
-  // loop becomes exponential with little benefit.  See PR 103821.
-  if ((num_lh == 1 && num_rh == 1) || num_lh * num_rh > 12)
+  if (num_lh == 1 && num_rh == 1)
     {
       wi_fold_in_parts (r, type, lh.lower_bound (), lh.upper_bound (),
 			rh.lower_bound (), rh.upper_bound ());
       op1_op2_relation_effect (r, type, lh, rh, rel);
       update_bitmask (r, lh, rh);
       return true;
+    }
+
+  // If the number of subranges grows too high, produce a summary result as the
+  // loop becomes exponential with little benefit.  See PR 103821.
+  // Rather than using [MIN, MAX] for both pairs, drop each to a maximum of
+  // 3 subranges and try that.  See PR 128983.
+  if (num_lh * num_rh > 12)
+    {
+      int_range<3> new_lh = lh;
+      int_range<3> new_rh = rh;
+      return range_operator::fold_range (r, type, new_lh, new_rh, trio);
     }
 
   int_range_max tmp;
@@ -1716,6 +1719,58 @@ operator_plus::update_bitmask (irange &r, const irange &lh,
   update_known_bitmask (r, PLUS_EXPR, lh, rh);
 }
 
+// For unsigned wrapping addition lhs = op1 + op2, if the relation
+// lhs >= op1 (or lhs > op1) holds and op2 has a positive lower bound,
+// the addition could not have wrapped and therefore lhs >= op2_lb >= 1.
+// Tighten the computed range accordingly.  The symmetric case (lhs >= op2
+// with op1_lb > 0) is handled for completeness.
+//
+// Note: this override is only applicable during GORI recomputations and
+// refinements, where the LHS is an already-known value being intersected
+// against.  Under normal fold_range use the LHS is being freshly computed,
+// and an LHS/operand relation would be circular.
+
+bool
+operator_plus::fold_range (irange &r, tree type,
+			   const irange &lh, const irange &rh,
+			   relation_trio rel) const
+{
+  if (!range_operator::fold_range (r, type, lh, rh, rel))
+    return false;
+
+  if (r.undefined_p ()
+      || !TYPE_UNSIGNED (type)
+      || !TYPE_OVERFLOW_WRAPS (type)
+      || (rel.lhs_op1 () == VREL_VARYING && rel.lhs_op2 () == VREL_VARYING))
+    return true;
+
+  const unsigned prec = TYPE_PRECISION (type);
+  const wide_int zero = wi::zero (prec);
+  const wide_int max = irange_val_max (type);
+
+  // lhs >= op1 with op2 > 0 => no unsigned wrap => lhs >= op2_lb.
+  relation_kind lhs_op1 = rel.lhs_op1 ();
+  if ((lhs_op1 == VREL_GE || lhs_op1 == VREL_GT)
+      && !rh.undefined_p ()
+      && wi::gt_p (rh.lower_bound (), zero, UNSIGNED))
+    {
+      int_range<1> lb (type, rh.lower_bound (), max);
+      r.intersect (lb);
+    }
+
+  // lhs >= op2 with op1 > 0 => no unsigned wrap => lhs >= op1_lb.
+  relation_kind lhs_op2 = rel.lhs_op2 ();
+  if ((lhs_op2 == VREL_GE || lhs_op2 == VREL_GT)
+      && !lh.undefined_p ()
+      && wi::gt_p (lh.lower_bound (), zero, UNSIGNED))
+    {
+      int_range<1> lb (type, lh.lower_bound (), max);
+      r.intersect (lb);
+    }
+
+  return true;
+}
+
 // Check to see if the range of OP2 indicates anything about the relation
 // between LHS and OP1.
 
@@ -2038,7 +2093,7 @@ operator_minus::lhs_op1_relation (const irange &, const irange &op1,
 
 bool
 minus_op1_op2_relation_effect (irange &lhs_range, tree type,
-			       const irange &op1_range ATTRIBUTE_UNUSED,
+			       const irange &op1_range,
 			       const irange &op2_range ATTRIBUTE_UNUSED,
 			       relation_kind rel)
 {
@@ -2055,12 +2110,51 @@ minus_op1_op2_relation_effect (irange &lhs_range, tree type,
   else if (rel == VREL_NE)
     rel_range = int_range<2> (type, wi::zero (prec), wi::zero (prec),
 			      VR_ANTI_RANGE);
+  else if (TYPE_UNSIGNED (type))
+    {
+      wide_int ub1 = op1_range.upper_bound ();
+      wide_int ub2 = op2_range.upper_bound ();
+      switch (rel)
+	{
+	  // op1 > op2, so the subtraction cannot wrap : [1, UB (op1)].
+	  case VREL_GT:
+	    // [0, 0] > op2 is undefined, so just return.
+	    if (ub1 == 0)
+	      return false;
+	    rel_range = int_range<2> (type, wi::one (prec), ub1);
+	    break;
+	  // op1 >= op2 >= 0, so the subtraction cannot wrap : [0, UB (op1)].
+	  case VREL_GE:
+	    rel_range = int_range<2> (type, wi::zero (prec), ub1);
+	    break;
+	  // op1 < op2, so the subtraction always wraps : [-UB (op2), -1].
+	  case VREL_LT:
+	    // op1 < [0, 0] is undefined, so just return.
+	    if (ub2 == 0)
+	      return false;
+	    rel_range = int_range<2> (type, wi::neg (ub2),
+				      wi::minus_one (prec));
+	    break;
+	  // As VREL_LT, except that op1 == op2 also produces zero.
+	  case VREL_LE:
+	    // If UB (op2) is MAX_INT the result won't change, plus
+	    // we dont want to construct an illegal  [1, 0] range next.
+	    if (ub2 == wi::max_value (prec, UNSIGNED))
+	      return false;
+	    rel_range = int_range<2> (type, wi::one (prec),
+				      wi::sub (wi::minus_one (prec), ub2),
+				      VR_ANTI_RANGE);
+	    break;
+	  default:
+	    return false;
+	}
+    }
   else if (TYPE_OVERFLOW_WRAPS (type))
     {
       switch (rel)
 	{
-	  // For wrapping signed values and unsigned, if op1 > op2 or
-	  // op1 < op2, then op1 - op2 can be restricted to ~[0, 0].
+	  // For wrapping signed values , if op1 > op2 or op1 < op2,
+	  // then op1 - op2 can be restricted to ~[0, 0].
 	  case VREL_GT:
 	  case VREL_LT:
 	      rel_range = int_range<2> (type, wi::zero (prec), wi::zero (prec),
@@ -2104,10 +2198,12 @@ minus_op1_op2_relation_effect (irange &lhs_range, tree type,
 
 // Check if the LHS range indicates a relation between OP1 and OP2.
 // OP1 - OP2 == 0 implies OP1 == OP2 even with wrapping arithmetic.
+// For signed types, when both OP1 and OP2 are both positive, infer
+// a relationship if there were it is overflow free.
 
 relation_kind
-operator_minus::op1_op2_relation (const irange &lhs, const irange &,
-				  const irange &) const
+operator_minus::op1_op2_relation (const irange &lhs, const irange &rhs1,
+				  const irange &rhs2) const
 {
   if (lhs.undefined_p ())
     return VREL_UNDEFINED;
@@ -2115,7 +2211,20 @@ operator_minus::op1_op2_relation (const irange &lhs, const irange &,
   if (lhs.zero_p ())
     return VREL_EQ;
 
-  if (!lhs.contains_zero_p ())
+  bool contains_z = lhs.contains_zero_p ();
+  // When a - b does not overflow and signed,
+  // we can figure out the relationship between
+  // a and b if the result is non-negative or non-positive.
+  if (!TYPE_UNSIGNED (lhs.type ())
+      && overflow_free_p (rhs1, rhs2))
+    {
+      if (lhs.nonnegative_p ())
+	return contains_z ? VREL_GE : VREL_GT;
+      if (lhs.nonpositive_p ())
+	return contains_z ? VREL_LE : VREL_LT;
+    }
+
+  if (!contains_z)
     return VREL_NE;
 
   return VREL_VARYING;
@@ -3424,16 +3533,21 @@ operator_cast::op1_range (irange &r, tree type,
   return true;
 }
 
-// VIEW_CONVERT_EXPR works like a cast between integral values.
-// If the number of bits are not the same, behaviour is undefined,
-// so cast behaviour still works.
+// VIEW_CONVERT_EXPR works like a cast between integral values
+// in some cases.
 
 bool
 operator_view::fold_range (irange &r, tree type,
 			   const irange &op1, const irange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec || TREE_CODE (op1.type ()) == BOOLEAN_TYPE)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
 
 bool
@@ -3441,14 +3555,27 @@ operator_view::fold_range (prange &r, tree type,
 			   const prange &op1, const prange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
+
 bool
 operator_view::fold_range (irange &r, tree type,
 			   const prange &op1, const irange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
 
 bool
@@ -3456,7 +3583,13 @@ operator_view::fold_range (prange &r, tree type,
 			   const irange &op1, const prange &op2,
 			   relation_trio rel) const
 {
-  return m_cast.fold_range (r, type, op1, op2, rel);
+  if (op1.undefined_p ())
+    return false;
+  unsigned lhs_prec = TYPE_PRECISION (type);
+  unsigned op1_prec = TYPE_PRECISION (op1.type ());
+  if (lhs_prec <= op1_prec)
+    return m_cast.fold_range (r, type, op1, op2, rel);
+  return false;
 }
 
 bool
@@ -3464,7 +3597,13 @@ operator_view::op1_range (irange &r, tree type,
 			  const irange &lhs, const irange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 bool
@@ -3472,7 +3611,13 @@ operator_view::op1_range (prange &r, tree type,
 			  const prange &lhs, const prange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 bool
@@ -3480,7 +3625,13 @@ operator_view::op1_range (irange &r, tree type,
 			  const prange &lhs, const irange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 bool
@@ -3488,14 +3639,25 @@ operator_view::op1_range (prange &r, tree type,
 			  const irange &lhs, const prange &op2,
 			  relation_trio rel) const
 {
-  return m_cast.op1_range (r, type, lhs, op2, rel);
+  if (lhs.undefined_p ())
+    return false;
+  unsigned op1_prec = TYPE_PRECISION (type);
+  unsigned lhs_prec = TYPE_PRECISION (lhs.type ());
+  if (lhs_prec >= op1_prec)
+    return m_cast.op1_range (r, type, lhs, op2, rel);
+  return false;
 }
 
 void
 operator_view::update_bitmask (irange &r, const irange &lh,
 			       const irange &rh) const
 {
-  m_cast.update_bitmask (r, lh, rh);
+  if (r.undefined_p () || lh.undefined_p ())
+    return;
+  unsigned r_prec = TYPE_PRECISION (r.type ());
+  unsigned lh_prec = TYPE_PRECISION (lh.type ());
+  if (r_prec <= lh_prec || TREE_CODE (lh.type ()) == BOOLEAN_TYPE)
+    m_cast.update_bitmask (r, lh, rh);
 }
 
 
@@ -3564,7 +3726,7 @@ operator_logical_and::op1_range (irange &r, tree type,
 
     case BRS_FALSE:
       // A FALSE result when op2 is TRUE, must have op1 FALSE.
-      if (!op2.contains_p (wi::zero (TYPE_PRECISION (op2.type ()))))
+      if (!op2.undefined_p () && !op2.contains_zero_p ())
 	{
 	  r = range_false (type);
 	  return true;

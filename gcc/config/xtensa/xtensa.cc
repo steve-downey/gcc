@@ -110,6 +110,7 @@ struct GTY(()) machine_function
   rtx last_logues_a9_content;
   HARD_REG_SET eliminated_callee_saved;
   bool postreload_completed;
+  bool rtl_combine_reached;
 };
 
 /* Referenced by the REGNO_REG_CLASS() macro.  */
@@ -155,6 +156,8 @@ static unsigned int xtensa_function_arg_boundary (machine_mode,
 static void xtensa_init_builtins (void);
 static tree xtensa_fold_builtin (tree, int, tree *, bool);
 static rtx xtensa_expand_builtin (tree, rtx, rtx, machine_mode, int);
+static tree xtensa_builtin_decl (unsigned, bool);
+static void xtensa_atomic_assign_expand_fenv (tree *, tree *, tree *);
 static void xtensa_va_start (tree, rtx);
 static bool xtensa_frame_pointer_required (void);
 static rtx xtensa_static_chain (const_tree, bool);
@@ -286,6 +289,11 @@ static tree xtensa_handle_force_l32_attribute (tree *, tree, tree, int, bool *);
 #define TARGET_FOLD_BUILTIN xtensa_fold_builtin
 #undef  TARGET_EXPAND_BUILTIN
 #define TARGET_EXPAND_BUILTIN xtensa_expand_builtin
+#undef  TARGET_BUILTIN_DECL
+#define TARGET_BUILTIN_DECL xtensa_builtin_decl
+
+#undef  TARGET_ATOMIC_ASSIGN_EXPAND_FENV
+#define TARGET_ATOMIC_ASSIGN_EXPAND_FENV xtensa_atomic_assign_expand_fenv
 
 #undef  TARGET_PREFERRED_RELOAD_CLASS
 #define TARGET_PREFERRED_RELOAD_CLASS xtensa_preferred_reload_class
@@ -1290,7 +1298,7 @@ xtensa_emit_move_sequence (rtx *operands, machine_mode mode)
 rtx
 xtensa_copy_incoming_a7 (rtx opnd)
 {
-  rtx entry_insns = 0;
+  rtx_insn *entry_insns = 0;
   rtx reg, tmp;
   machine_mode mode;
 
@@ -2633,6 +2641,16 @@ xtensa_bswapsi2_output (rtx_insn *insn, const char *output)
   strcat (result, output);
 
   return result;
+}
+
+
+/* Return true if the current optimization pass has reached the RTL insn
+   combination.  */
+
+bool
+xtensa_rtl_combine_reached_p (void)
+{
+  return cfun && cfun->machine->rtl_combine_reached;
 }
 
 
@@ -4002,7 +4020,7 @@ xtensa_set_return_address (rtx address, rtx scratch)
 			       total_size - UNITS_PER_WORD);
   rtx note = gen_rtx_SET (gen_frame_mem (SImode, a0_addr),
 			  gen_rtx_REG (SImode, A0_REG));
-  rtx insn;
+  rtx_insn *insn;
 
   if (total_size > 1024)
     {
@@ -4019,7 +4037,8 @@ xtensa_set_return_address (rtx address, rtx scratch)
 rtx
 xtensa_return_addr (int count, rtx frame)
 {
-  rtx result, retaddr, curaddr, label;
+  rtx result, retaddr, curaddr;
+  rtx_code_label *label;
 
   if (!TARGET_WINDOWED_ABI)
     {
@@ -4395,9 +4414,12 @@ xtensa_gimplify_va_arg_expr (tree valist, tree type, gimple_seq *pre_p,
 enum xtensa_builtin
 {
   XTENSA_BUILTIN_UMULSIDI3,
+  XTENSA_BUILTIN_GET_FSR,
+  XTENSA_BUILTIN_SET_FSR,
   XTENSA_BUILTIN_max
 };
 
+static GTY(()) tree xtensa_builtin_decls[XTENSA_BUILTIN_max];
 
 static void
 xtensa_init_builtins (void)
@@ -4411,8 +4433,30 @@ xtensa_init_builtins (void)
   decl = add_builtin_function ("__builtin_umulsidi3", ftype,
 			       XTENSA_BUILTIN_UMULSIDI3, BUILT_IN_MD,
 			       "__umulsidi3", NULL_TREE);
+  xtensa_builtin_decls[XTENSA_BUILTIN_UMULSIDI3] = decl;
   TREE_NOTHROW (decl) = 1;
   TREE_READONLY (decl) = 1;
+
+  if (TARGET_HARD_FLOAT)
+    {
+      ftype = build_function_type_list (unsigned_intSI_type_node,
+					NULL_TREE);
+
+      decl = add_builtin_function ("__builtin_xtensa_get_fsr", ftype,
+				   XTENSA_BUILTIN_GET_FSR, BUILT_IN_MD,
+				   "__xtensa_get_fsr", NULL_TREE);
+      xtensa_builtin_decls[XTENSA_BUILTIN_GET_FSR] = decl;
+      TREE_NOTHROW (decl) = 1;
+
+      ftype = build_function_type_list (void_type_node,
+					unsigned_intSI_type_node, NULL_TREE);
+
+      decl = add_builtin_function ("__builtin_xtensa_set_fsr", ftype,
+				   XTENSA_BUILTIN_SET_FSR, BUILT_IN_MD,
+				   "__xtensa_set_fsr", NULL_TREE);
+      xtensa_builtin_decls[XTENSA_BUILTIN_SET_FSR] = decl;
+      TREE_NOTHROW (decl) = 1;
+    }
 }
 
 
@@ -4433,6 +4477,10 @@ xtensa_fold_builtin (tree fndecl, int n_args ATTRIBUTE_UNUSED, tree *args,
 	return fold_build2 (MULT_EXPR, unsigned_intDI_type_node,
 			    fold_convert (unsigned_intDI_type_node, arg0),
 			    fold_convert (unsigned_intDI_type_node, arg1));
+      break;
+
+    case XTENSA_BUILTIN_GET_FSR:
+    case XTENSA_BUILTIN_SET_FSR:
       break;
 
     default:
@@ -4461,10 +4509,51 @@ xtensa_expand_builtin (tree exp, rtx target,
 	 implement it.  If not, just call the function.  */
       return expand_call (exp, target, ignore);
 
+    case XTENSA_BUILTIN_GET_FSR:
+	{
+	  expand_operand ops[1];
+	  create_output_operand (&ops[0], target, SImode);
+	  expand_insn (CODE_FOR_get_fsr, 1, ops);
+	  return ops[0].value;
+	}
+
+    case XTENSA_BUILTIN_SET_FSR:
+	{
+	  rtx op0 = expand_normal (CALL_EXPR_ARG (exp, 0));
+	  expand_operand ops[1];
+	  create_input_operand (&ops[0], op0, SImode);
+	  expand_insn (CODE_FOR_set_fsr, 1, ops);
+	  return const0_rtx;
+	}
+
     default:
       internal_error ("bad builtin code");
     }
   return NULL_RTX;
+}
+
+static tree
+xtensa_builtin_decl (unsigned code, bool initialize_p ATTRIBUTE_UNUSED)
+{
+  if (code >= XTENSA_BUILTIN_max)
+    return error_mark_node;
+  return xtensa_builtin_decls[code];
+}
+
+static void
+xtensa_atomic_assign_expand_fenv (tree *hold, tree *clear, tree *update)
+{
+  if (!TARGET_HARD_FLOAT)
+    return;
+
+  tree get_fsr = xtensa_builtin_decls[XTENSA_BUILTIN_GET_FSR];
+  tree set_fsr = xtensa_builtin_decls[XTENSA_BUILTIN_SET_FSR];
+  tree old_flags = create_tmp_var_raw (unsigned_type_node);
+
+  *hold = build4 (TARGET_EXPR, unsigned_type_node, old_flags,
+		  build_call_expr (get_fsr, 0), NULL_TREE, NULL_TREE);
+  *clear = build_call_expr (set_fsr, 1, old_flags);
+  *update = NULL_TREE;
 }
 
 /* Worker function for TARGET_PREFERRED_RELOAD_CLASS.  */
@@ -4526,7 +4615,7 @@ xtensa_secondary_reload (bool in_p, rtx x, reg_class_t rclass,
 
   regno = xt_true_regnum (x);
   if (ACC_REG_P (regno))
-    return ((rclass == GR_REGS || rclass == RL_REGS) ? NO_REGS : RL_REGS);
+    return (reg_class_subset_p (rclass, GR_REGS) ? NO_REGS : RL_REGS);
   if (rclass == ACC_REG)
     return (GP_REG_P (regno) ? NO_REGS : RL_REGS);
 
@@ -6899,6 +6988,49 @@ rtl_opt_pass *
 make_pass_xtensa_largeconst2 (gcc::context *ctxt)
 {
   return new pass_xtensa_largeconst2 (ctxt);
+}
+
+/* "Hidden" machine-specific pass only in order to detect when the current
+   pass has reached the RTL instruction combination pass.  */
+
+namespace
+{
+
+const pass_data pass_data_xtensa_before_combine =
+{
+  RTL_PASS, /* type */
+  "*xt_before_combine", /* name */
+  OPTGROUP_NONE, /* optinfo_flags */
+  TV_MACH_DEP, /* tv_id */
+  0, /* properties_required */
+  0, /* properties_provided */
+  0, /* properties_destroyed */
+  0, /* todo_flags_start */
+  0, /* todo_flags_finish */
+};
+
+class pass_xtensa_before_combine : public rtl_opt_pass
+{
+public:
+  pass_xtensa_before_combine (gcc::context *ctxt)
+    : rtl_opt_pass (pass_data_xtensa_before_combine, ctxt)
+  {}
+
+  /* opt_pass methods: */
+  unsigned int execute (function *fun) final override
+  {
+    fun->machine->rtl_combine_reached = true;
+    return 0;
+  }
+
+};  // class pass_xtensa_before_combine
+
+} // anon namespace
+
+rtl_opt_pass *
+make_pass_xtensa_before_combine (gcc::context *ctxt)
+{
+  return new pass_xtensa_before_combine (ctxt);
 }
 
 #include "gt-xtensa.h"

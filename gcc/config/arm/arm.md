@@ -901,7 +901,7 @@
   "
   if (TARGET_32BIT && CONST_INT_P (operands[2]))
     {
-      arm_split_constant (PLUS, SImode, NULL_RTX,
+      arm_split_constant (PLUS, SImode, nullptr,
 	                  INTVAL (operands[2]), operands[0], operands[1],
 			  optimize && can_create_pseudo_p ());
       DONE;
@@ -1995,7 +1995,7 @@
 	    operands[1] = force_reg (SImode, operands[1]);
 	  else
 	    {
-	      arm_split_constant (MINUS, SImode, NULL_RTX,
+	      arm_split_constant (MINUS, SImode, nullptr,
 				  INTVAL (operands[1]), operands[0],
 				  operands[2],
 				  optimize && can_create_pseudo_p ());
@@ -2946,7 +2946,7 @@
 	    operands[2] = force_reg (SImode, operands[2]);
 	  else
 	    {
-	      arm_split_constant (AND, SImode, NULL_RTX,
+	      arm_split_constant (AND, SImode, nullptr,
 				  INTVAL (operands[2]), operands[0],
 				  operands[1],
 				  optimize && can_create_pseudo_p ());
@@ -3702,7 +3702,7 @@
 	    operands[2] = force_reg (SImode, operands[2]);
 	  else
 	    {
-	      arm_split_constant (IOR, SImode, NULL_RTX,
+	      arm_split_constant (IOR, SImode, nullptr,
 				  INTVAL (operands[2]), operands[0],
 				  operands[1],
 				  optimize && can_create_pseudo_p ());
@@ -3809,7 +3809,7 @@
 	    operands[2] = force_reg (SImode, operands[2]);
 	  else
 	    {
-	      arm_split_constant (XOR, SImode, NULL_RTX,
+	      arm_split_constant (XOR, SImode, nullptr,
 				  INTVAL (operands[2]), operands[0],
 				  operands[1],
 				  optimize && can_create_pseudo_p ());
@@ -4515,7 +4515,7 @@
 
 ;; Custom Datapath Extension insns.
 (define_insn "arm_cx1<mode>"
-   [(set (match_operand:SIDI 0 "s_register_operand" "=r")
+   [(set (match_operand:SIDI 0 "s_register_operand" "=<cde_constraint>")
 	 (unspec:SIDI [(match_operand:SI 1 "const_int_coproc_operand" "i")
 	               (match_operand:SI 2 "const_int_ccde1_operand" "i")]
 	    UNSPEC_CDE))]
@@ -4525,7 +4525,7 @@
 )
 
 (define_insn "arm_cx1a<mode>"
-   [(set (match_operand:SIDI 0 "s_register_operand" "=r")
+   [(set (match_operand:SIDI 0 "s_register_operand" "=<cde_constraint>")
 	 (unspec:SIDI [(match_operand:SI 1 "const_int_coproc_operand" "i")
 		       (match_operand:SIDI 2 "s_register_operand" "0")
 	               (match_operand:SI 3 "const_int_ccde1_operand" "i")]
@@ -4536,7 +4536,7 @@
 )
 
 (define_insn "arm_cx2<mode>"
-   [(set (match_operand:SIDI 0 "s_register_operand" "=r")
+   [(set (match_operand:SIDI 0 "s_register_operand" "=<cde_constraint>")
 	 (unspec:SIDI [(match_operand:SI 1 "const_int_coproc_operand" "i")
 		       (match_operand:SI 2 "s_register_operand" "r")
 	               (match_operand:SI 3 "const_int_ccde2_operand" "i")]
@@ -4547,7 +4547,7 @@
 )
 
 (define_insn "arm_cx2a<mode>"
-   [(set (match_operand:SIDI 0 "s_register_operand" "=r")
+   [(set (match_operand:SIDI 0 "s_register_operand" "=<cde_constraint>")
 	 (unspec:SIDI [(match_operand:SI 1 "const_int_coproc_operand" "i")
 		       (match_operand:SIDI 2 "s_register_operand" "0")
 		       (match_operand:SI 3 "s_register_operand" "r")
@@ -4559,7 +4559,7 @@
 )
 
 (define_insn "arm_cx3<mode>"
-   [(set (match_operand:SIDI 0 "s_register_operand" "=r")
+   [(set (match_operand:SIDI 0 "s_register_operand" "=<cde_constraint>")
 	 (unspec:SIDI [(match_operand:SI 1 "const_int_coproc_operand" "i")
 		       (match_operand:SI 2 "s_register_operand" "r")
 		       (match_operand:SI 3 "s_register_operand" "r")
@@ -4571,7 +4571,7 @@
 )
 
 (define_insn "arm_cx3a<mode>"
-   [(set (match_operand:SIDI 0 "s_register_operand" "=r")
+   [(set (match_operand:SIDI 0 "s_register_operand" "=<cde_constraint>")
 	 (unspec:SIDI [(match_operand:SI 1 "const_int_coproc_operand" "i")
 		       (match_operand:SIDI 2 "s_register_operand" "0")
 		       (match_operand:SI 3 "s_register_operand" "r")
@@ -6477,7 +6477,7 @@
 	     }
 	  else
 	     {
-		arm_split_constant (SET, SImode, NULL_RTX,
+		arm_split_constant (SET, SImode, nullptr,
 	                            INTVAL (operands[1]), operands[0], NULL_RTX,
 			            optimize && can_create_pseudo_p ());
 		DONE;
@@ -6565,7 +6565,7 @@
         || const_ok_for_arm (~INTVAL (operands[1]))))"
   [(clobber (const_int 0))]
   "
-  arm_split_constant (SET, SImode, NULL_RTX, 
+  arm_split_constant (SET, SImode, nullptr,
                       INTVAL (operands[1]), operands[0], NULL_RTX, 0);
   DONE;
   "
@@ -10540,7 +10540,10 @@
    (set (match_operand:SI 7 "s_register_operand" "=Ts,Ts")
 	(ior:SI (match_op_dup 3 [(match_dup 1) (match_dup 2)])
 		(match_op_dup 6 [(match_dup 4) (match_dup 5)])))]
-  "TARGET_32BIT"
+  "TARGET_32BIT
+   && (GET_MODE (operands[0])
+       == arm_select_dominance_cc_mode (operands[3], operands[6],
+					DOM_CC_X_OR_Y))"
   "#"
   "TARGET_32BIT && reload_completed"
   [(set (match_dup 0)
@@ -10604,7 +10607,10 @@
    (set (match_operand:SI 7 "s_register_operand" "=Ts,Ts")
 	(and:SI (match_op_dup 3 [(match_dup 1) (match_dup 2)])
 		(match_op_dup 6 [(match_dup 4) (match_dup 5)])))]
-  "TARGET_32BIT"
+  "TARGET_32BIT
+   && (GET_MODE (operands[0])
+       == arm_select_dominance_cc_mode (operands[3], operands[6],
+					DOM_CC_X_AND_Y))"
   "#"
   "TARGET_32BIT && reload_completed"
   [(set (match_dup 0)

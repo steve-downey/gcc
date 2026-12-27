@@ -396,12 +396,8 @@
 ;;  p  General address operand without GPR32.
 ;;  m  Memory operand without GPR32.
 ;;  M  Memory operand, with APX NDD check.
-;;  R  Integer register.  GENERAL_REGS.
 ;;  O  Offsettable memory operand, with APX NDD check.
 ;;  V  Non-offsetable memory operand without GPR32.
-
-;; Constraint that force to use EGPR, can only adopt to register class.
-(define_register_constraint  "jR" "GENERAL_REGS")
 
 (define_register_constraint  "jr"
  "TARGET_APX_EGPR ? GENERAL_GPR16 : GENERAL_REGS")
@@ -470,11 +466,11 @@
   "@internal Memory operand for APX EVEX-encoded ADD (i.e. APX NDD/NF)."
   (match_operand 0 "apx_evex_add_memory_operand"))
 
-(define_memory_constraint "jM"
+(define_special_memory_constraint "jM"
   "@internal Memory operand, with APX EVEX-encoded (i.e. APX NDD/NF) check."
   (match_operand 0 "apx_evex_memory_operand"))
 
-(define_memory_constraint "jO"
+(define_special_memory_constraint "jO"
   "@internal Offsettable memory operand, with APX EVEX-encoded
    (i.e. APX NDD/NF) check."
   (and (match_operand 0 "apx_evex_memory_operand")

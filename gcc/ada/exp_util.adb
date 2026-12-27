@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -1009,24 +1009,30 @@ package body Exp_Util is
          --  Step 1: Construct all the actuals for the call to library routine
          --  Allocate_Any_Controlled / Deallocate_Any_Controlled.
 
+         Actuals := New_List;
+
          --  a) Storage pool
 
-         Actuals := New_List (New_Occurrence_Of (Pool_Id, Loc));
+         if not Use_Secondary_Stack_Pool then
+            Append_To (Actuals, New_Occurrence_Of (Pool_Id, Loc));
+         end if;
 
          if Is_Allocate then
 
             --  b) Subpool
 
-            Subpool := Subpool_Handle_Name (Expr);
+            if not Use_Secondary_Stack_Pool then
+               Subpool := Subpool_Handle_Name (Expr);
 
-            --  If a subpool is present it can be an arbitrary name, so make
-            --  the actual by copying the tree.
+               --  If a subpool is present it can be an arbitrary name, so make
+               --  the actual by copying the tree.
 
-            if Present (Subpool) then
-               Append_To
-                 (Actuals, New_Copy_Tree (Subpool, New_Scope => Proc_Id));
-            else
-               Append_To (Actuals, Make_Null (Loc));
+               if Present (Subpool) then
+                  Append_To
+                   (Actuals, New_Copy_Tree (Subpool, New_Scope => Proc_Id));
+               else
+                  Append_To (Actuals, Make_Null (Loc));
+               end if;
             end if;
 
             --  c) Finalization collection
@@ -1060,7 +1066,9 @@ package body Exp_Util is
                             New_Occurrence_Of (Ptr_Coll_Id, Loc),
                           Attribute_Name => Name_Unrestricted_Access))));
 
-            Append_To (Actuals, New_Occurrence_Of (Fin_Coll_Id, Loc));
+            if not Use_Secondary_Stack_Pool then
+               Append_To (Actuals, New_Occurrence_Of (Fin_Coll_Id, Loc));
+            end if;
          end if;
 
          --  d) Address
@@ -1343,7 +1351,7 @@ package body Exp_Util is
 
          --  h) On_Subpool
 
-         if Is_Allocate then
+         if Is_Allocate and then not Use_Secondary_Stack_Pool then
             Append_To (Actuals,
               New_Occurrence_Of (Boolean_Literals (Present (Subpool)), Loc));
          end if;
@@ -1353,7 +1361,9 @@ package body Exp_Util is
 
          --  Select the proper routine to call
 
-         if Is_Allocate then
+         if Use_Secondary_Stack_Pool then
+            Proc_To_Call := RTE (RE_SS_Allocate_Any_Controlled);
+         elsif Is_Allocate then
             Proc_To_Call := RTE (RE_Allocate_Any_Controlled);
          else
             Proc_To_Call := RTE (RE_Deallocate_Any_Controlled);
@@ -7077,16 +7087,18 @@ package body Exp_Util is
          Op := Node (Prim);
 
          --  We can retrieve primitive operations by name if it is an internal
-         --  name. For equality, we must check that both of its operands have
-         --  the same type, to avoid confusion with user-defined equalities,
-         --  which may have an asymmetric signature. For controlled operations,
-         --  we check that the primitive is a procedure with a single In Out
-         --  parameter of a non-access type.
+         --  name. For equality, we must check that both operands have the same
+         --  type and that it returns Boolean, in order to avoid confusion with
+         --  user-defined "=" operators that may have an asymmetric signature.
+         --  For controlled operations, we must check that the primitive is a
+         --  procedure with a single In Out parameter of a non-access type.
 
          exit when Chars (Op) = Name
            and then
              (Name /= Name_Op_Eq
-               or else Etype (First_Formal (Op)) = Etype (Last_Formal (Op)))
+               or else
+                 (Etype (First_Formal (Op)) = Etype (Last_Formal (Op))
+                   and then Base_Type (Etype (Op)) = Standard_Boolean))
            and then
              (not Controlled_Op
                or else
@@ -11876,9 +11888,10 @@ package body Exp_Util is
             while Present (Prim_Elmt) loop
                Deriv_Prim := Node (Prim_Elmt);
 
-               if Is_Subprogram (Deriv_Prim)
-                 and then Find_Dispatching_Type (Deriv_Prim) = Deriv_Typ
-               then
+               --  Skip the internal primitives generated for covered interface
+               --  primitives by Add_Internal_Interface_Entities.
+
+               if No (Interface_Alias (Deriv_Prim)) then
                   Add_Primitive (Deriv_Prim, Par_Typ);
                end if;
 
@@ -12905,11 +12918,11 @@ package body Exp_Util is
       Scope_Suppress.Suppress := (others => True);
 
       --  If this is a side-effect-free attribute reference whose expressions
-      --  are also side-effect-free and whose prefix is not a name, remove the
-      --  side effects of the prefix. A copy of the prefix is required in this
-      --  case and it is better not to make an additional one for the attribute
-      --  itself, because the return type of many of them is universal integer,
-      --  which is a very large type for a temporary.
+      --  are also side-effect-free and whose prefix is neither a name nor a
+      --  type reference, then remove the side effects from the prefix. A copy
+      --  of the prefix is required in this case and it is better not to make
+      --  an additional one for the attribute itself, since the return type of
+      --  many of them is universal_integer, which is a very large type.
       --  The prefix of an attribute reference Reduce may be syntactically an
       --  aggregate, but will be expanded into a loop, so no need to remove
       --  side effects.
@@ -12920,6 +12933,8 @@ package body Exp_Util is
         and then (Attribute_Name (Exp) /= Name_Reduce
                    or else Nkind (Prefix (Exp)) /= N_Aggregate)
         and then not Is_Name_Reference (Prefix (Exp))
+        and then not (Is_Entity_Name (Prefix (Exp))
+                       and then Is_Type (Entity (Prefix (Exp))))
       then
          Remove_Side_Effects
            (Exp                => Prefix (Exp),

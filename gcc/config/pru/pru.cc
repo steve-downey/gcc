@@ -161,11 +161,11 @@ pru_compute_frame_layout (void)
      addendum	  - Second addendum operand (a constant).
      kind	  - Note kind.  REG_NOTE_MAX if no note must be added.
  */
-static rtx
+static rtx_insn *
 pru_add3_frame_adjust (rtx op0, rtx op1, int addendum,
 		       const enum reg_note kind)
 {
-  rtx insn;
+  rtx_insn *insn;
 
   rtx op0_adjust = gen_rtx_SET (op0, plus_constant (Pmode, op1, addendum));
 
@@ -200,7 +200,7 @@ pru_add3_frame_adjust (rtx op0, rtx op1, int addendum,
 }
 
 /* Add a const_int to the stack pointer register.  */
-static rtx
+static rtx_insn *
 pru_add_to_sp (int addendum, const enum reg_note kind)
 {
   return pru_add3_frame_adjust (stack_pointer_rtx, stack_pointer_rtx,
@@ -1639,7 +1639,8 @@ pru_elf_asm_constructor (rtx symbol, int priority)
       /* While priority is known to be in range [0, 65535], so 18 bytes
 	 would be enough, the compiler might not know that.  To avoid
 	 -Wformat-truncation false positive, use a larger size.  */
-      snprintf (buf, sizeof (buf), ".init_array.%.5u", priority);
+      snprintf (buf, sizeof (buf), ".init_array.%.5u",
+		(unsigned int) priority);
     }
   s = get_section (buf, SECTION_WRITE | SECTION_NOTYPE, NULL);
   switch_to_section (s);
@@ -1660,7 +1661,8 @@ pru_elf_asm_destructor (rtx symbol, int priority)
       /* While priority is known to be in range [0, 65535], so 18 bytes
 	 would be enough, the compiler might not know that.  To avoid
 	 -Wformat-truncation false positive, use a larger size.  */
-      snprintf (buf, sizeof (buf), ".fini_array.%.5u", priority);
+      snprintf (buf, sizeof (buf), ".fini_array.%.5u",
+		(unsigned int) priority);
     }
   s = get_section (buf, SECTION_WRITE | SECTION_NOTYPE, NULL);
   switch_to_section (s);
@@ -2562,8 +2564,9 @@ pru_insert_loop_label_last (rtx_insn *last_insn, rtx_code_label *label,
 
 	if (NONDEBUG_INSN_P (prev))
 	  {
-	    if (GET_CODE (PATTERN (prev)) == SEQUENCE)
-	      prev = as_a <rtx_insn *> (XVECEXP (PATTERN (prev), 0, 1));
+	    if (rtx_sequence *seq
+		= dyn_cast <rtx_sequence *> (PATTERN (prev)))
+	      prev = seq->insn (1);
 
 	    /* Other insns that should not be in the last two opcodes.  */
 	    icode = recog_memoized (prev);
@@ -2765,7 +2768,8 @@ pru_repeat_loop_p (struct pru_doloop *loop)
 
   /* The first doloop_end (X) must branch back to the insn after
      the doloop_begin.  */
-  if (prev_real_insn (as_a<rtx_insn *> (loop->end->label)) != loop->begin->insn)
+  if (prev_real_nondebug_insn (as_a<rtx_insn *> (loop->end->label))
+      != loop->begin->insn)
     return false;
 
   /* Check that the first doloop_end (X) can actually reach
@@ -2781,7 +2785,7 @@ pru_repeat_loop_p (struct pru_doloop *loop)
     if (end->label != loop->end->label
 	|| !simplejump_p (end->fallthrough)
 	|| fallthrough
-	   != next_real_insn (JUMP_LABEL_AS_INSN (end->fallthrough)))
+	   != next_real_nondebug_insn (JUMP_LABEL_AS_INSN (end->fallthrough)))
       return false;
 
   return true;
@@ -2836,7 +2840,7 @@ pru_reorg_loop (rtx_insn *insns)
 	  tmpsz = sizeof (struct pru_doloop_end);
 	  end = (struct pru_doloop_end *) alloca (tmpsz);
 	  end->insn = insn;
-	  end->fallthrough = next_real_insn (insn);
+	  end->fallthrough = next_real_nondebug_insn (insn);
 	  end->counter = recog_data.operand[0];
 	  end->label = recog_data.operand[1];
 	  end->scratch = recog_data.operand[3];
@@ -2901,7 +2905,7 @@ pru_reorg_loop (rtx_insn *insns)
 	   may accidentally reference the loop end itself, and thus
 	   continuing the cycle.  */
 	for (insn = NEXT_INSN (loop->end->insn);
-	     insn != next_real_insn (loop->end->insn);
+	     insn != next_real_nondebug_insn (loop->end->insn);
 	     insn = NEXT_INSN (insn))
 	  {
 	    if (LABEL_P (insn) && LABEL_NUSES (insn) > 0)
@@ -2914,8 +2918,8 @@ pru_reorg_loop (rtx_insn *insns)
 	/* Replace the others with branches to REPEAT_LABEL.  */
 	for (end = loop->end->next; end != 0; end = end->next)
 	  {
-	    rtx_insn *newjmp;
-	    newjmp = emit_jump_insn_before (gen_jump (repeat_label), end->insn);
+	    rtx_jump_insn *newjmp
+	      = emit_jump_insn_before (gen_jump (repeat_label), end->insn);
 	    JUMP_LABEL (newjmp) = repeat_label;
 	    delete_insn (end->insn);
 	    delete_insn (end->fallthrough);

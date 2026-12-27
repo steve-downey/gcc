@@ -838,6 +838,9 @@ static bool
 fold_const_call_ss (real_value *result, combined_fn fn,
 		    const real_value *arg, const real_format *format)
 {
+  if (flag_signaling_nans && REAL_VALUE_ISSIGNALING_NAN (*arg))
+    return false;
+
   switch (fn)
     {
     CASE_CFN_SQRT:
@@ -1068,10 +1071,7 @@ fold_const_call_ss (wide_int *result, combined_fn fn,
   switch (fn)
     {
     CASE_CFN_SIGNBIT:
-      if (real_isneg (arg))
-	*result = wi::one (precision);
-      else
-	*result = wi::zero (precision);
+      *result = wi::shwi (real_isneg (arg) ? 1 : 0, precision);
       return true;
 
     CASE_CFN_ILOGB:
@@ -1134,7 +1134,7 @@ fold_const_call_ss (wide_int *result, combined_fn fn,
       if (real_isinf (arg))
 	*result = wi::shwi (arg->sign ? -1 : 1, precision);
       else
-	*result = wi::shwi (0, precision);
+	*result = wi::zero (precision);
       return true;
 
     CASE_CFN_ISNAN:
@@ -1142,6 +1142,13 @@ fold_const_call_ss (wide_int *result, combined_fn fn,
     case CFN_BUILT_IN_ISNAND64:
     case CFN_BUILT_IN_ISNAND128:
       *result = wi::shwi (real_isnan (arg) ? 1 : 0, precision);
+      return true;
+
+    case CFN_BUILT_IN_ISNORMAL:
+      /* real_isnormal doesn't yet handle composite modes.  */
+      if (format->pnan < format->p)
+	return false;
+      *result = wi::shwi (real_isnormal (arg, format) ? 1 : 0, precision);
       return true;
 
     default:
@@ -1804,6 +1811,18 @@ fold_const_call_sss (wide_int *result, combined_fn fn,
 	return true;
       }
 
+    case CFN_CLMUL:
+      *result = wi::clmul (arg0, arg1, precision);
+      return true;
+
+    case CFN_BITCOMPRESS:
+      *result = wi::bit_compress (arg0, arg1, precision);
+      return true;
+
+    case CFN_BITEXPAND:
+      *result = wi::bit_expand (arg0, arg1, precision);
+      return true;
+
     default:
       return false;
     }
@@ -2089,6 +2108,20 @@ fold_const_call (combined_fn fn, tree type, tree arg0, tree arg1)
 	    }
 	  else
 	    return build_complex (type, r, build_int_cst (itype, ovf));
+	}
+      return NULL_TREE;
+
+    case CFN_CLMUL_WIDEN:
+      if (integer_cst_p (arg0) && integer_cst_p (arg1))
+	{
+	  unsigned int prec = TYPE_PRECISION (TREE_TYPE (arg0));
+	  wide_int res = wi::clmul (wi::to_wide (arg0), wi::to_wide (arg1),
+				    prec * 2);
+	  wide_int lo = wide_int::from (res, prec, UNSIGNED);
+	  wide_int hi = wide_int::from (wi::rshift (res, prec, UNSIGNED),
+					prec, UNSIGNED);
+	  return build_complex (type, wide_int_to_tree (TREE_TYPE (type), lo),
+				wide_int_to_tree (TREE_TYPE (type), hi));
 	}
       return NULL_TREE;
 

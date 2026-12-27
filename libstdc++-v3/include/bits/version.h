@@ -396,7 +396,12 @@
 #undef __glibcxx_want_any
 
 #if !defined(__cpp_lib_apply)
-# if (__cplusplus >= 201703L)
+# if (__cplusplus >  202302L)
+#  define __glibcxx_apply 202506L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_apply)
+#   define __cpp_lib_apply 202506L
+#  endif
+# elif (__cplusplus >= 201703L)
 #  define __glibcxx_apply 201603L
 #  if defined(__glibcxx_want_all) || defined(__glibcxx_want_apply)
 #   define __cpp_lib_apply 201603L
@@ -713,6 +718,23 @@
 #endif /* !defined(__cpp_lib_chrono_cxx20) */
 #undef __glibcxx_want_chrono_cxx20
 
+#if !defined(__cpp_lib_freestanding_chrono)
+# if (__cplusplus >  202302L)
+#  define __glibcxx_freestanding_chrono 202306L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_freestanding_chrono)
+#  endif
+# elif (__cplusplus >= 202002L)
+#  define __glibcxx_freestanding_chrono 201907L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_freestanding_chrono)
+#  endif
+# elif (__cplusplus >= 201703L)
+#  define __glibcxx_freestanding_chrono 201611L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_freestanding_chrono)
+#  endif
+# endif
+#endif /* !defined(__cpp_lib_freestanding_chrono) */
+#undef __glibcxx_want_freestanding_chrono
+
 #if !defined(__cpp_lib_execution)
 # if (__cplusplus >= 201703L) && _GLIBCXX_HOSTED
 #  define __glibcxx_execution 201902L
@@ -989,7 +1011,7 @@
 #undef __glibcxx_want_bit_cast
 
 #if !defined(__cpp_lib_bitops)
-# if (__cplusplus >  202603L)
+# if (__cplusplus >  202611L)
 #  define __glibcxx_bitops 202607L
 #  if defined(__glibcxx_want_all) || defined(__glibcxx_want_bitops)
 #   define __cpp_lib_bitops 202607L
@@ -2391,6 +2413,16 @@
 #endif /* !defined(__cpp_lib_unreachable) */
 #undef __glibcxx_want_unreachable
 
+#if !defined(__cpp_lib_view_interface)
+# if (__cplusplus >  202611L)
+#  define __glibcxx_view_interface 202606L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_view_interface)
+#   define __cpp_lib_view_interface 202606L
+#  endif
+# endif
+#endif /* !defined(__cpp_lib_view_interface) */
+#undef __glibcxx_want_view_interface
+
 #if !defined(__cpp_lib_observable_checkpoint)
 # if (__cplusplus >  202302L) && (__has_builtin(__builtin_observable_checkpoint))
 #  define __glibcxx_observable_checkpoint 202506L
@@ -2702,7 +2734,12 @@
 #undef __glibcxx_want_is_implicit_lifetime
 
 #if !defined(__cpp_lib_contracts)
-# if (__cplusplus >  202302L) && (__cpp_contracts >= 202502L)
+# if (__cplusplus >  202302L) && (__cpp_contracts >= 202611L)
+#  define __glibcxx_contracts 202611L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_contracts)
+#   define __cpp_lib_contracts 202611L
+#  endif
+# elif (__cplusplus >  202302L) && (__cpp_contracts >= 202502L)
 #  define __glibcxx_contracts 202502L
 #  if defined(__glibcxx_want_all) || defined(__glibcxx_want_contracts)
 #   define __cpp_lib_contracts 202502L
@@ -2973,5 +3010,25 @@
 # endif
 #endif /* !defined(__cpp_lib_hardened_view_interface) */
 #undef __glibcxx_want_hardened_view_interface
+
+#if !defined(__cpp_lib_clmul)
+# if (__cplusplus >  202611L)
+#  define __glibcxx_clmul 202611L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_clmul)
+#   define __cpp_lib_clmul 202611L
+#  endif
+# endif
+#endif /* !defined(__cpp_lib_clmul) */
+#undef __glibcxx_want_clmul
+
+#if !defined(__cpp_lib_structural_types)
+# if (__cplusplus >  202302L) && (__has_cpp_attribute(__gnu__::__structural_type__))
+#  define __glibcxx_structural_types 202611L
+#  if defined(__glibcxx_want_all) || defined(__glibcxx_want_structural_types)
+#   define __cpp_lib_structural_types 202611L
+#  endif
+# endif
+#endif /* !defined(__cpp_lib_structural_types) */
+#undef __glibcxx_want_structural_types
 
 #undef __glibcxx_want_all

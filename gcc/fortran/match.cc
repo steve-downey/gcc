@@ -2262,6 +2262,14 @@ match_association_list (bool for_change_team = false)
 	  goto assocListError;
 	}
 
+      /* The target expression cannot be a Hollerith constant.  */
+      if (newAssoc->target->ts.type == BT_HOLLERITH)
+	{
+	  gfc_error ("Association target at %L cannot be a Hollerith "
+		     "constant", &newAssoc->target->where);
+	  goto assocListError;
+	}
+
       if (newAssoc->target->expr_type == EXPR_VARIABLE
 	  && newAssoc->target->symtree->n.sym->as
 	  && newAssoc->target->symtree->n.sym->as->type == AS_ASSUMED_RANK)
@@ -2871,6 +2879,13 @@ apply_typespec_to_iterator (gfc_forall_iterator *iter, gfc_typespec *ts,
       iter->shadow = true;
       gfc_set_sym_referenced (st->n.sym);
     }
+
+  /* Skip type conversion on error in FORALL/DO CONCURRENT header so that a
+     wrong type can be reported by resolve_forall_iterators.  */
+  if ((iter->start && iter->start->ts.type != BT_INTEGER)
+      || (iter->end && iter->end->ts.type != BT_INTEGER)
+      || (iter->stride && iter->stride->ts.type != BT_INTEGER))
+    return;
 
   /* Convert iterator bounds to the specified type.  */
   gfc_convert_type (iter->start, ts, 1);
@@ -5214,6 +5229,7 @@ gfc_match_allocate (void)
   gfc_alloc *head, *tail;
   gfc_expr *stat, *errmsg, *tmp, *source, *mold;
   gfc_typespec ts;
+  gfc_actual_arglist *ts_param_list = NULL;
   gfc_symbol *sym;
   gfc_ref *ref;
   match m;
@@ -5281,6 +5297,9 @@ gfc_match_allocate (void)
 			 "%L cannot contain DEFERRED parameters", &old_locus);
 	      goto cleanup;
 	    }
+
+	  ts_param_list = gfc_copy_actual_arglist (type_param_spec_list);
+
 	}
       else
 	{
@@ -5420,9 +5439,17 @@ gfc_match_allocate (void)
 	  goto cleanup;
 	}
 
+      /* An implicitly typed allocate-object is otherwise typed only during
+	 resolution, but the type-spec checks need its type.  Without an
+	 implicit type, resolution reports the error.  */
+      if (ts.type != BT_UNKNOWN
+	  && tail->expr->ts.type == BT_UNKNOWN && sym->ts.type == BT_UNKNOWN
+	  && gfc_set_default_type (sym, 0, sym->ns))
+	tail->expr->ts = sym->ts;
+
       /* The ALLOCATE statement had an optional typespec.  Check the
 	 constraints.  */
-      if (ts.type != BT_UNKNOWN)
+      if (ts.type != BT_UNKNOWN && tail->expr->ts.type != BT_UNKNOWN)
 	{
 	  /* Enforce F03:C624.  */
 	  if (!gfc_type_compatible (&tail->expr->ts, &ts))
@@ -5660,6 +5687,7 @@ alloc_opt_list:
     new_st.expr3 = mold;
   new_st.ext.alloc.list = head;
   new_st.ext.alloc.ts = ts;
+  new_st.ext.alloc.param_list = ts_param_list;
 
   if (type_param_spec_list)
     gfc_free_actual_arglist (type_param_spec_list);

@@ -329,12 +329,12 @@ get_default_value (tree var)
 	    }
 	}
     }
-  else if (is_gimple_assign (stmt))
+  else if (auto assign = dyn_cast<gassign *> (stmt))
     {
       tree cst;
-      if (gimple_assign_single_p (stmt)
-	  && DECL_P (gimple_assign_rhs1 (stmt))
-	  && (cst = get_symbol_constant_value (gimple_assign_rhs1 (stmt))))
+      if (gimple_assign_single_p (assign)
+	  && DECL_P (gimple_assign_rhs1 (assign))
+	  && (cst = get_symbol_constant_value (gimple_assign_rhs1 (assign))))
 	{
 	  val.lattice_val = CONSTANT;
 	  val.value = cst;
@@ -1008,13 +1008,10 @@ ccp_finalize (bool nonzero_p)
 
   do_dbg_cnt ();
 
-  /* Derive alignment and misalignment information from partially
-     constant pointers in the lattice or nonzero bits from partially
-     constant integers.  */
+  /* Derive nonzero and alignment bits from partially constant integers.  */
   FOR_EACH_SSA_NAME (i, name, cfun)
     {
       ccp_prop_value_t *val;
-      unsigned int tem, align;
 
       if (!POINTER_TYPE_P (TREE_TYPE (name))
 	  && (!INTEGRAL_TYPE_P (TREE_TYPE (name))
@@ -1029,25 +1026,11 @@ ccp_finalize (bool nonzero_p)
 	  || val->mask == 0)
 	continue;
 
-      if (POINTER_TYPE_P (TREE_TYPE (name)))
-	{
-	  /* Trailing mask bits specify the alignment, trailing value
-	     bits the misalignment.  */
-	  tem = val->mask.to_uhwi ();
-	  align = least_bit_hwi (tem);
-	  if (align > 1)
-	    set_ptr_info_alignment (get_ptr_info (name), align,
-				    (TREE_INT_CST_LOW (val->value)
-				     & (align - 1)));
-	}
-      else
-	{
-	  unsigned int precision = TYPE_PRECISION (TREE_TYPE (val->value));
-	  wide_int value = wi::to_wide (val->value);
-	  wide_int mask = wide_int::from (val->mask, precision, UNSIGNED);
-	  value = value & ~mask;
-	  set_bitmask (name, value, mask);
-	}
+      unsigned int precision = TYPE_PRECISION (TREE_TYPE (val->value));
+      wide_int value = wi::to_wide (val->value);
+      wide_int mask = wide_int::from (val->mask, precision, UNSIGNED);
+      value = value & ~mask;
+      set_bitmask (name, value, mask);
     }
 
   /* Perform substitutions based on the known constant values.  */
@@ -2433,10 +2416,7 @@ evaluate_stmt (gimple *stmt)
 		break;
 	      }
 
-	    case BUILT_IN_BSWAP16:
-	    case BUILT_IN_BSWAP32:
-	    case BUILT_IN_BSWAP64:
-	    case BUILT_IN_BSWAP128:
+	    CASE_INTSZ_FN (BUILT_IN_BSWAP):
 	      val = get_value_for_expr (gimple_call_arg (stmt, 0), true);
 	      if (val.lattice_val == UNDEFINED)
 		break;
@@ -2464,11 +2444,9 @@ evaluate_stmt (gimple *stmt)
 	      val.mask = -1;
 	      break;
 
+	    CASE_INTSZ_FN (BUILT_IN_BITREVERSE):
+	    /* Not part of CASE_INTSZ_FN: there is no BUILT_IN_BSWAP8.  */
 	    case BUILT_IN_BITREVERSE8:
-	    case BUILT_IN_BITREVERSE16:
-	    case BUILT_IN_BITREVERSE32:
-	    case BUILT_IN_BITREVERSE64:
-	    case BUILT_IN_BITREVERSE128:
 	      val = get_value_for_expr (gimple_call_arg (stmt, 0), true);
 	      if (val.lattice_val == UNDEFINED)
 		break;
@@ -2717,11 +2695,11 @@ fold_builtin_alloca_with_align (gimple *stmt)
      as it might need to handle more than one instance being
      live at the same time.  Instead of trying to detect this case
      (using the first UID would be OK) just give up for now.  */
-  struct ptr_info_def *pi = SSA_NAME_PTR_INFO (lhs);
+  const pt_solution *pt = ssa_name_pt_solution (lhs);
   unsigned uid = 0;
-  if (pi != NULL
-      && !pi->pt.anything
-      && !pt_solution_singleton_or_null_p (&pi->pt, &uid))
+  if (pt != NULL
+      && !pt->anything
+      && !pt_solution_singleton_or_null_p (pt, &uid))
     return NULL_TREE;
 
   /* Declare array.  */
@@ -3049,6 +3027,10 @@ static unsigned int
 do_ssa_ccp (bool nonzero_p)
 {
   unsigned int todo = 0;
+
+  /* We want to minimize the number of latches to reduce iteration.  */
+  loop_optimizer_init (LOOPS_HAVE_SIMPLE_LATCHES);
+
   calculate_dominance_info (CDI_DOMINATORS);
 
   ccp_initialize ();
@@ -3063,6 +3045,9 @@ do_ssa_ccp (bool nonzero_p)
     }
 
   free_dominance_info (CDI_DOMINATORS);
+
+  loop_optimizer_finalize ();
+
   return todo;
 }
 

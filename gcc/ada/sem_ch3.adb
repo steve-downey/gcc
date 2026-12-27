@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -944,26 +944,28 @@ package body Sem_Ch3 is
          Set_Has_Delayed_Freeze (Current_Scope);
       end if;
 
-      --  If the designated type is limited and class-wide, the object might
-      --  contain tasks, so we create a Master entity for the declaration. This
-      --  must be done before expansion of the full declaration, because the
-      --  declaration may include an expression that is an allocator, whose
-      --  expansion needs the proper Master for the created tasks.
-
       if Expander_Active
         and then Nkind (Related_Nod) = N_Object_Declaration
       then
-         if Is_Limited_Record (Desig_Type)
-           and then Is_Class_Wide_Type (Desig_Type)
+         --  If the type is an anonymous access that designates tasks, create
+         --  a Master entity for it in the current context. This must be done
+         --  before expansion of the full declaration, because the declaration
+         --  may include an expression that is an allocator, whose expansion
+         --  needs the proper Master for the created tasks.
+
+         if Has_Task (Desig_Type)
+           and then Comes_From_Source (Related_Nod)
          then
             Build_Master_Entity (Related_Nod);
             Build_Master_Renaming (Anon_Type);
 
-         --  Similarly, if the type is an anonymous access that designates
-         --  tasks, create a master entity for it in the current context.
+         --  Similarly, if the designated type is limited and class-wide, the
+         --  object might contain tasks, so we also create a Master entity.
 
-         elsif Has_Task (Desig_Type)
-           and then Comes_From_Source (Related_Nod)
+         elsif Is_Limited_Record (Desig_Type)
+           and then Is_Class_Wide_Type (Desig_Type)
+           and then not
+             Has_Enabled_Aspect (Root_Type (Desig_Type), Aspect_No_Task_Parts)
          then
             Build_Master_Entity (Related_Nod);
             Build_Master_Renaming (Anon_Type);
@@ -1905,7 +1907,7 @@ package body Sem_Ch3 is
                   end if;
                end;
 
-               --  Ada 2005 (AI-251): Decorate internal entity Iface_Subp
+               --  Ada 2005 (AI-251): Decorate internal entity New_Subp
                --  associated with interface types. These entities are
                --  only registered in the list of primitives of its
                --  corresponding tagged type because they are only used
@@ -12358,7 +12360,9 @@ package body Sem_Ch3 is
             Mutate_Ekind (Anon_Access, E_Anonymous_Access_Type);
          end if;
 
-         Set_Is_Local_Anonymous_Access (Anon_Access);
+         if Nkind (Comp_Def) = N_Component_Definition then
+            Set_Is_Local_Anonymous_Access (Anon_Access);
+         end if;
       end if;
    end Check_Anonymous_Access_Component;
 
@@ -21929,15 +21933,6 @@ package body Sem_Ch3 is
          if Priv_Parent = Any_Type or else Full_Parent = Any_Type then
             goto Leave;
 
-         --  Ada 2005 (AI-251): Interfaces in the full type can be given in
-         --  any order. Therefore we don't have to check that its parent must
-         --  be a descendant of the parent of the private type declaration.
-
-         elsif Is_Interface (Priv_Parent)
-           and then Is_Interface (Full_Parent)
-         then
-            null;
-
          --  Ada 2005 (AI-251): If the parent of the private type declaration
          --  is an interface there is no need to check that it is an ancestor
          --  of the associated full type declaration. The required tests for
@@ -21950,110 +21945,95 @@ package body Sem_Ch3 is
               ("parent of full type must descend from parent of private "
                & "extension", Full_Indic);
 
-         --  First check a formal restriction, and then proceed with checking
-         --  Ada rules. Since the formal restriction is not a serious error, we
-         --  don't prevent further error detection for this check, hence the
-         --  ELSE.
+         --  Check the rules of 7.3(10): if the private extension inherits
+         --  known discriminants, then the full type must also inherit those
+         --  discriminants from the same (ancestor) type, and the parent
+         --  subtype of the full type must be constrained if and only if
+         --  the ancestor subtype of the private extension is constrained.
 
-         else
-            --  Check the rules of 7.3(10): if the private extension inherits
-            --  known discriminants, then the full type must also inherit those
-            --  discriminants from the same (ancestor) type, and the parent
-            --  subtype of the full type must be constrained if and only if
-            --  the ancestor subtype of the private extension is constrained.
-
-            if No (Discriminant_Specifications (Parent (Priv_T)))
-              and then not Has_Unknown_Discriminants (Priv_T)
-              and then Has_Discriminants (Base_Type (Priv_Parent))
-            then
-               declare
-                  Priv_Indic  : constant Node_Id :=
-                                  Subtype_Indication (Parent (Priv_T));
-
-                  Priv_Constr : constant Boolean :=
-                                  Is_Constrained (Priv_Parent)
-                                    or else
-                                      Nkind (Priv_Indic) = N_Subtype_Indication
-                                    or else
-                                      Is_Constrained (Entity (Priv_Indic));
-
-                  Full_Constr : constant Boolean :=
-                                  Is_Constrained (Full_Parent)
-                                    or else
-                                      Nkind (Full_Indic) = N_Subtype_Indication
-                                    or else
-                                      Is_Constrained (Entity (Full_Indic));
-
-                  Priv_Discr : Entity_Id;
-                  Full_Discr : Entity_Id;
-
-               begin
-                  Priv_Discr := First_Discriminant (Priv_Parent);
-                  Full_Discr := First_Discriminant (Full_Parent);
-                  while Present (Priv_Discr) and then Present (Full_Discr) loop
-                     if Original_Record_Component (Priv_Discr) =
-                        Original_Record_Component (Full_Discr)
-                          or else
-                        Corresponding_Discriminant (Priv_Discr) =
-                        Corresponding_Discriminant (Full_Discr)
-                     then
-                        null;
-                     else
-                        exit;
-                     end if;
-
-                     Next_Discriminant (Priv_Discr);
-                     Next_Discriminant (Full_Discr);
-                  end loop;
-
-                  if Present (Priv_Discr) or else Present (Full_Discr) then
-                     Error_Msg_N
-                       ("full view must inherit discriminants of the parent "
-                        & "type used in the private extension", Full_Indic);
-
-                  elsif Priv_Constr and then not Full_Constr then
-                     Error_Msg_N
-                       ("parent subtype of full type must be constrained",
-                        Full_Indic);
-
-                  elsif Full_Constr and then not Priv_Constr then
-                     Error_Msg_N
-                       ("parent subtype of full type must be unconstrained",
-                        Full_Indic);
-                  end if;
-               end;
-
-               --  Check the rules of 7.3(12): if a partial view has neither
-               --  known or unknown discriminants, then the full type
-               --  declaration shall define a definite subtype.
-
-            elsif not Has_Unknown_Discriminants (Priv_T)
-              and then not Has_Discriminants (Priv_T)
-              and then not Is_Constrained (Full_T)
-            then
-               Error_Msg_N
-                 ("full view must define a constrained type if partial view "
-                  & "has no discriminants", Full_T);
-            end if;
-         end if;
-
-      else
-         --  For untagged types, verify that a type without discriminants is
-         --  not completed with an indefinite type.
-
-         if Is_Definite_Subtype (Priv_T)
-           and then not Is_Definite_Subtype (Full_T)
+         elsif No (Discriminant_Specifications (Parent (Priv_T)))
+           and then not Has_Unknown_Discriminants (Priv_T)
+           and then Has_Discriminants (Base_Type (Priv_Parent))
          then
-            Error_Msg_Sloc := Sloc (Parent (Priv_T));
-            Error_Msg_NE
-              ("full view of& not compatible with declaration#",
-               Full_T, Priv_T);
+            declare
+               Full_Inherits_Discr : constant Boolean :=
+                 not (Nkind (Parent (Full_T)) = N_Full_Type_Declaration
+                      and then
+                        Present
+                          (Discriminant_Specifications (Parent (Full_T))));
 
-            if not Is_Tagged_Type (Full_T) then
-               Error_Msg_N
-                 ("\one is constrained, the other unconstrained", Full_T);
-            end if;
+               Priv_Indic : constant Node_Id :=
+                 Subtype_Indication (Parent (Priv_T));
+
+               Priv_Constr : constant Boolean :=
+                 Is_Constrained (Priv_Parent)
+                 or else Nkind (Priv_Indic) = N_Subtype_Indication
+                 or else Is_Constrained (Entity (Priv_Indic));
+
+               Full_Constr : constant Boolean :=
+                 Full_Inherits_Discr
+                 and then
+                   (Is_Constrained (Full_Parent)
+                    or else Nkind (Full_Indic) = N_Subtype_Indication
+                    or else Is_Constrained (Entity (Full_Indic)));
+
+               Priv_Discr : Entity_Id;
+               Full_Discr : Entity_Id;
+
+            begin
+               Priv_Discr := First_Discriminant (Priv_Parent);
+               Full_Discr := First_Discriminant (Full_Parent);
+               while Present (Priv_Discr) and then Present (Full_Discr) loop
+                  if Original_Record_Component (Priv_Discr)
+                    = Original_Record_Component (Full_Discr)
+                    or else
+                      Corresponding_Discriminant (Priv_Discr)
+                      = Corresponding_Discriminant (Full_Discr)
+                  then
+                     null;
+                  else
+                     exit;
+                  end if;
+
+                  Next_Discriminant (Priv_Discr);
+                  Next_Discriminant (Full_Discr);
+               end loop;
+
+               if not Full_Inherits_Discr
+                 or else Present (Priv_Discr)
+                 or else Present (Full_Discr)
+               then
+                  Error_Msg_N
+                    ("full view must inherit discriminants of the parent "
+                     & "type used in the private extension", Full_Indic);
+
+               elsif Priv_Constr and then not Full_Constr then
+                  Error_Msg_N
+                    ("parent subtype of full type must be constrained",
+                     Full_Indic);
+
+               elsif Full_Constr and then not Priv_Constr then
+                  Error_Msg_N
+                    ("parent subtype of full type must be unconstrained",
+                     Full_Indic);
+               end if;
+            end;
          end if;
+      end if;
+
+      --  Check the rules of 7.3 (12): if a partial view has neither known or
+      --  unknown discriminants, then the full type declaration shall define a
+      --  definite subtype.
+
+      if not Has_Discriminants (Priv_T)
+        and then not Has_Unknown_Discriminants (Priv_T)
+        and then not Is_Definite_Subtype (Full_T)
+      then
+         Error_Msg_Sloc := Sloc (Parent (Priv_T));
+         Error_Msg_N
+           ("full view must be definite since partial view# has no "
+            & "discriminants",
+            Full_T);
       end if;
 
       --  RM 7.3 (10.1/3): verify that the use of "limited" is consistent

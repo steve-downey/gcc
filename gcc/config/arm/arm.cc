@@ -172,8 +172,8 @@ static int arm_register_move_cost (machine_mode, reg_class_t, reg_class_t);
 static int arm_memory_move_cost (machine_mode, reg_class_t, bool);
 static void emit_constant_insn (rtx cond, rtx pattern);
 static rtx_insn *emit_set_insn (rtx, rtx);
-static void arm_add_cfa_adjust_cfa_note (rtx, int, rtx, rtx);
-static rtx emit_multi_reg_push (unsigned long, unsigned long);
+static void arm_add_cfa_adjust_cfa_note (rtx_insn *, int, rtx, rtx);
+static rtx_insn *emit_multi_reg_push (unsigned long, unsigned long);
 static void arm_emit_multi_reg_pop (unsigned long);
 static int vfp_emit_fstmd (int, int);
 static void arm_emit_vfp_multi_reg_pop (int, int, rtx);
@@ -253,6 +253,7 @@ static bool arm_allocate_stack_slots_for_args (void);
 static bool arm_warn_func_return (tree);
 static tree arm_promoted_type (const_tree t);
 static bool arm_scalar_mode_supported_p (scalar_mode);
+static bool arm_libgcc_floating_mode_supported_p (scalar_float_mode);
 static bool arm_frame_pointer_required (void);
 static bool arm_can_eliminate (const int, const int);
 static void arm_asm_trampoline_template (FILE *);
@@ -627,6 +628,12 @@ static const scoped_attribute_specs *const arm_attribute_table[] =
 #undef  TARGET_CANNOT_COPY_INSN_P
 #define TARGET_CANNOT_COPY_INSN_P arm_cannot_copy_insn_p
 
+/* The dispatch sequences find the table through the PC or LR, or define a
+   base label of their own, and arm_reorg expects every table to follow its
+   jump.  */
+#undef TARGET_CAN_SHARE_JUMP_TABLE_P
+#define TARGET_CAN_SHARE_JUMP_TABLE_P hook_bool_rtx_insn_false
+
 #ifdef HAVE_AS_TLS
 #undef TARGET_HAVE_TLS
 #define TARGET_HAVE_TLS true
@@ -708,6 +715,10 @@ static const scoped_attribute_specs *const arm_attribute_table[] =
 
 #undef TARGET_SCALAR_MODE_SUPPORTED_P
 #define TARGET_SCALAR_MODE_SUPPORTED_P arm_scalar_mode_supported_p
+
+#undef TARGET_LIBGCC_FLOATING_MODE_SUPPORTED_P
+#define TARGET_LIBGCC_FLOATING_MODE_SUPPORTED_P \
+  arm_libgcc_floating_mode_supported_p
 
 #undef TARGET_COMPUTE_FRAME_LAYOUT
 #define TARGET_COMPUTE_FRAME_LAYOUT arm_compute_frame_layout
@@ -847,7 +858,7 @@ const struct tune_params *current_tune;
 int arm_fpu_attr;
 
 /* Used for Thumb call_via trampolines.  */
-rtx thumb_call_via_label[14];
+rtx_code_label *thumb_call_via_label[14];
 static int thumb_call_reg_needed;
 
 /* The bits in this mask specify which instruction scheduling options should
@@ -4388,7 +4399,7 @@ static inline bool reg_needs_saving_p (unsigned reg)
    call.  SIBLING is the call insn, so we can examine its register usage.  */
 
 int
-use_return_insn (int iscond, rtx sibling)
+use_return_insn (int iscond, rtx_insn *sibling)
 {
   int regno;
   unsigned int func_type;
@@ -4710,7 +4721,7 @@ const_ok_for_dimode_op (HOST_WIDE_INT i, enum rtx_code code)
 
 /* ??? Tweak this for thumb2.  */
 int
-arm_split_constant (enum rtx_code code, machine_mode mode, rtx insn,
+arm_split_constant (enum rtx_code code, machine_mode mode, rtx_insn *insn,
 		    HOST_WIDE_INT val, rtx target, rtx source, int subtargets)
 {
   rtx cond;
@@ -8116,7 +8127,7 @@ require_pic_register (rtx pic_reg, bool compute_now)
 
 	      for (insn = seq; insn; insn = NEXT_INSN (insn))
 		if (INSN_P (insn))
-		  INSN_LOCATION (insn) = prologue_location;
+		  insn->set_location (prologue_location);
 
 	      /* We can be called during expansion of PHI nodes, where
 	         we can't yet emit instructions directly in the final
@@ -15417,11 +15428,13 @@ gen_stm_seq (rtx *operands, int nops)
    preceded by constant loads into an STM instruction.  OPERANDS are the
    operands found by the peephole matcher; NOPS indicates how many
    separate stores we are trying to combine; there are 2 * NOPS
-   instructions in the peephole.
+   instructions in the peephole.  If UNIQUE_REGS is true, then the
+   pattern is only valid if all the registers used for holding the constants
+   are unique.
    Returns true iff we could generate a new instruction.  */
 
 bool
-gen_const_stm_seq (rtx *operands, int nops)
+gen_const_stm_seq (rtx *operands, int nops, bool unique_regs)
 {
   int regs[MAX_LDM_STM_OPS], sorted_regs[MAX_LDM_STM_OPS];
   int reg_order[MAX_LDM_STM_OPS], mem_order[MAX_LDM_STM_OPS];
@@ -15446,13 +15459,16 @@ gen_const_stm_seq (rtx *operands, int nops)
   memcpy (orig_reg_rtxs, reg_rtxs, sizeof orig_reg_rtxs);
 
   /* If the same register is used more than once, try to find a free
-     register.  */
+     register.  If UNIQUE_REGS is true, test for that as well, since
+     that indicates an invalid sequence has been matched.  */
   CLEAR_HARD_REG_SET (allocated);
   for (i = 0; i < nops; i++)
     {
       for (j = i + 1; j < nops; j++)
 	if (regs[i] == regs[j])
 	  {
+	    if (unique_regs)
+	      return false;
 	    rtx t = peep2_find_free_register (0, nops * 2,
 					      TARGET_THUMB1 ? "l" : "r",
 					      SImode, &allocated);
@@ -18086,7 +18102,8 @@ cmse_clear_registers (sbitmap to_clear_bitmap, uint32_t *padding_bits_to_clear,
     {
       rtvec vunspec_vec;
       int i, j, k, nb_regs;
-      rtx use_seq, par, reg, set, vunspec;
+      rtx_insn *use_seq;
+      rtx par, reg, set, vunspec;
       int to_clear_bitmap_size = SBITMAP_SIZE (to_clear_bitmap);
       auto_sbitmap core_regs_bitmap (to_clear_bitmap_size);
       auto_sbitmap to_clear_core_bitmap (to_clear_bitmap_size);
@@ -18367,8 +18384,8 @@ cmse_nonsecure_call_inline_register_clear (void)
 
 	  if (clear_callee_saved)
 	    {
-	      rtx push_insn =
-		emit_multi_reg_push (callee_saved_mask, callee_saved_mask);
+	      rtx_insn *push_insn
+		= emit_multi_reg_push (callee_saved_mask, callee_saved_mask);
 	      /* Disable frame debug info in push because it needs to be
 		 disabled for pop (see below).  */
 	      RTX_FRAME_RELATED_P (push_insn) = 0;
@@ -19008,9 +19025,9 @@ vfp_emit_fstmd (int base_reg, int count)
       XVECEXP (dwarf, 0, i + 1) = tmp;
     }
 
-  par = emit_insn (par);
-  add_reg_note (par, REG_FRAME_RELATED_EXPR, dwarf);
-  RTX_FRAME_RELATED_P (par) = 1;
+  rtx_insn *insn = emit_insn (par);
+  add_reg_note (insn, REG_FRAME_RELATED_EXPR, dwarf);
+  RTX_FRAME_RELATED_P (insn) = 1;
 
   return count * 8;
 }
@@ -19038,9 +19055,7 @@ detect_cmse_nonsecure_call (tree addr)
 void
 arm_emit_call_insn (rtx pat, rtx addr, bool sibcall)
 {
-  rtx insn;
-
-  insn = emit_call_insn (pat);
+  rtx_insn *insn = emit_call_insn (pat);
 
   /* The PIC register is live on entry to VxWorks PIC PLT entries.
      If the call might use such an entry, add a use of the PIC register
@@ -21003,7 +21018,7 @@ arm_output_function_epilogue (FILE *)
 	 of call_reg and call_value_reg type insns.  */
       for (regno = 0; regno < LR_REGNUM; regno++)
 	{
-	  rtx label = cfun->machine->call_via[regno];
+	  rtx_insn *label = cfun->machine->call_via[regno];
 
 	  if (label != NULL)
 	    {
@@ -21078,7 +21093,7 @@ thumb2_emit_strd_push (unsigned long saved_regs_mask)
      64-bit aligned).  */
   if ((num_regs & 1) != 0)
     {
-      rtx reg, mem, insn;
+      rtx reg, mem;
 
       reg = gen_rtx_REG (SImode, regno);
       if (num_regs == 1)
@@ -21093,7 +21108,7 @@ thumb2_emit_strd_push (unsigned long saved_regs_mask)
 
       tmp = gen_rtx_SET (mem, reg);
       RTX_FRAME_RELATED_P (tmp) = 1;
-      insn = emit_insn (tmp);
+      rtx_insn *insn = emit_insn (tmp);
       RTX_FRAME_RELATED_P (insn) = 1;
       add_reg_note (insn, REG_FRAME_RELATED_EXPR, dwarf);
       tmp = gen_rtx_SET (gen_frame_mem (Pmode, stack_pointer_rtx), reg);
@@ -21121,7 +21136,6 @@ thumb2_emit_strd_push (unsigned long saved_regs_mask)
 
 	if (first)
 	  {
-	    rtx insn;
 
 	    first = false;
 	    mem1 = gen_frame_mem (Pmode, plus_constant (Pmode,
@@ -21142,7 +21156,7 @@ thumb2_emit_strd_push (unsigned long saved_regs_mask)
 	    XVECEXP (par, 0, 0) = tmp0;
 	    XVECEXP (par, 0, 1) = tmp1;
 	    XVECEXP (par, 0, 2) = tmp2;
-	    insn = emit_insn (par);
+	    rtx_insn *insn = emit_insn (par);
 	    RTX_FRAME_RELATED_P (insn) = 1;
 	    add_reg_note (insn, REG_FRAME_RELATED_EXPR, dwarf);
 	  }
@@ -21203,7 +21217,7 @@ arm_emit_strd_push (unsigned long saved_regs_mask)
   int i, j, dwarf_index  = 0;
   int offset = 0;
   rtx dwarf = NULL_RTX;
-  rtx insn = NULL_RTX;
+  rtx_insn *insn = nullptr;
   rtx tmp, mem;
 
   /* TODO: A more efficient code can be emitted by changing the
@@ -21255,11 +21269,11 @@ arm_emit_strd_push (unsigned long saved_regs_mask)
 
             tmp = gen_rtx_SET (mem, gen_rtx_REG (DImode, j));
             RTX_FRAME_RELATED_P (tmp) = 1;
-            tmp = emit_insn (tmp);
+	    rtx_insn *tmp1 = emit_insn (tmp);
 
             /* Record the first store insn.  */
             if (dwarf_index == 1)
-              insn = tmp;
+	      insn = tmp1;
 
             /* Generate dwarf info.  */
             mem = gen_frame_mem (SImode,
@@ -21302,11 +21316,11 @@ arm_emit_strd_push (unsigned long saved_regs_mask)
 
             tmp = gen_rtx_SET (mem, gen_rtx_REG (SImode, j));
             RTX_FRAME_RELATED_P (tmp) = 1;
-            tmp = emit_insn (tmp);
+	    rtx_insn *tmp1 = emit_insn (tmp);
 
             /* Record the first store insn.  */
             if (dwarf_index == 1)
-              insn = tmp;
+	      insn = tmp1;
 
             /* Generate dwarf info.  */
             mem = gen_frame_mem (SImode,
@@ -21336,13 +21350,13 @@ arm_emit_strd_push (unsigned long saved_regs_mask)
    of DWARF2 frame unwind information.  DWARF_REGS_MASK is a subset of
    MASK for registers that should be annotated for DWARF2 frame unwind
    information.  */
-static rtx
+static rtx_insn *
 emit_multi_reg_push (unsigned long mask, unsigned long dwarf_regs_mask)
 {
   int num_regs = 0;
   int num_dwarf_regs = 0;
   int i, j;
-  rtx par;
+  rtx_insn *par;
   rtx dwarf;
   int dwarf_par_index;
   rtx tmp, reg;
@@ -21401,7 +21415,7 @@ emit_multi_reg_push (unsigned long mask, unsigned long dwarf_regs_mask)
 
      For more see PR43399.  */
 
-  par = gen_rtx_PARALLEL (VOIDmode, rtvec_alloc (num_regs));
+  rtx parallel = gen_rtx_PARALLEL (VOIDmode, rtvec_alloc (num_regs));
   dwarf = gen_rtx_SEQUENCE (VOIDmode, rtvec_alloc (num_dwarf_regs + 1));
   dwarf_par_index = 1;
 
@@ -21437,7 +21451,7 @@ emit_multi_reg_push (unsigned long mask, unsigned long dwarf_regs_mask)
 	  if (arm_current_function_pac_enabled_p () && i == IP_REGNUM)
 	    dwarf_reg = gen_rtx_REG (SImode, RA_AUTH_CODE);
 
-	  XVECEXP (par, 0, 0)
+	  XVECEXP (parallel, 0, 0)
 	    = gen_rtx_SET (gen_frame_mem
 			   (BLKmode,
 			    gen_rtx_PRE_MODIFY (Pmode,
@@ -21470,7 +21484,7 @@ emit_multi_reg_push (unsigned long mask, unsigned long dwarf_regs_mask)
 	  if (arm_current_function_pac_enabled_p () && i == IP_REGNUM)
 	    dwarf_reg = gen_rtx_REG (SImode, RA_AUTH_CODE);
 
-	  XVECEXP (par, 0, j) = gen_rtx_USE (VOIDmode, reg);
+	  XVECEXP (parallel, 0, j) = gen_rtx_USE (VOIDmode, reg);
 
 	  if (dwarf_regs_mask & (1 << i))
 	    {
@@ -21488,7 +21502,7 @@ emit_multi_reg_push (unsigned long mask, unsigned long dwarf_regs_mask)
 	}
     }
 
-  par = emit_insn (par);
+  par = emit_insn (parallel);
 
   tmp = gen_rtx_SET (stack_pointer_rtx,
 		     plus_constant (Pmode, stack_pointer_rtx, -4 * num_regs));
@@ -21504,7 +21518,7 @@ emit_multi_reg_push (unsigned long mask, unsigned long dwarf_regs_mask)
    SIZE is the offset to be adjusted.
    DEST and SRC might be stack_pointer_rtx or hard_frame_pointer_rtx.  */
 static void
-arm_add_cfa_adjust_cfa_note (rtx insn, int size, rtx dest, rtx src)
+arm_add_cfa_adjust_cfa_note (rtx_insn *insn, int size, rtx dest, rtx src)
 {
   rtx dwarf;
 
@@ -21559,10 +21573,9 @@ arm_emit_multi_reg_pop (unsigned long saved_regs_mask)
       tmp = gen_frame_mem (SImode,
 			   gen_rtx_POST_INC (Pmode,
 					     stack_pointer_rtx));
-      tmp = emit_insn (gen_rtx_SET (reg, tmp));
-      REG_NOTES (tmp) = alloc_reg_note (REG_CFA_RESTORE, dwarf_reg,
-					dwarf);
-      arm_add_cfa_adjust_cfa_note (tmp, UNITS_PER_WORD,
+      rtx_insn *insn = emit_insn (gen_rtx_SET (reg, tmp));
+      add_reg_note (insn, REG_CFA_RESTORE, dwarf_reg);
+      arm_add_cfa_adjust_cfa_note (insn, UNITS_PER_WORD,
 				   stack_pointer_rtx, stack_pointer_rtx);
       return;
     }
@@ -21613,14 +21626,14 @@ arm_emit_multi_reg_pop (unsigned long saved_regs_mask)
       elt++;
     }
 
-  par = return_in_pc ? emit_jump_insn (par) : emit_insn (par);
-  REG_NOTES (par) = dwarf;
+  rtx_insn *insn = return_in_pc ? emit_jump_insn (par) : emit_insn (par);
+  REG_NOTES (insn) = dwarf;
 
   if (!return_in_pc && emit_update)
-    arm_add_cfa_adjust_cfa_note (par, UNITS_PER_WORD * num_regs,
+    arm_add_cfa_adjust_cfa_note (insn, UNITS_PER_WORD * num_regs,
 				 stack_pointer_rtx, stack_pointer_rtx);
   else if (!return_in_pc)
-    RTX_FRAME_RELATED_P (par) = 1;
+    RTX_FRAME_RELATED_P (insn) = 1;
 }
 
 /* Generate and emit an insn pattern that we will recognize as a pop_multi
@@ -21686,17 +21699,17 @@ arm_emit_vfp_multi_reg_pop (int first_reg, int num_regs, rtx base_reg)
       j++;
     }
 
-  par = emit_insn (par);
-  REG_NOTES (par) = dwarf;
+  rtx_insn *insn = emit_insn (par);
+  REG_NOTES (insn) = dwarf;
 
   /* Make sure cfa doesn't leave with IP_REGNUM to allow unwinding from FP.  */
   if (REGNO (base_reg) == IP_REGNUM)
     {
-      RTX_FRAME_RELATED_P (par) = 1;
-      add_reg_note (par, REG_CFA_DEF_CFA, hard_frame_pointer_rtx);
+      RTX_FRAME_RELATED_P (insn) = 1;
+      add_reg_note (insn, REG_CFA_DEF_CFA, hard_frame_pointer_rtx);
     }
   else
-    arm_add_cfa_adjust_cfa_note (par, 2 * UNITS_PER_WORD * num_regs,
+    arm_add_cfa_adjust_cfa_note (insn, 2 * UNITS_PER_WORD * num_regs,
 				 base_reg, base_reg);
 }
 
@@ -21769,9 +21782,9 @@ thumb2_emit_ldrd_pop (unsigned long saved_regs_mask)
             /* When saved-register index (i) is odd, RTXs for both the registers
                to be loaded are generated in above given LDRD pattern, and the
                pattern can be emitted now.  */
-            par = emit_insn (par);
-            REG_NOTES (par) = dwarf;
-	    RTX_FRAME_RELATED_P (par) = 1;
+	    rtx_insn *insn = emit_insn (par);
+	    REG_NOTES (insn) = dwarf;
+	    RTX_FRAME_RELATED_P (insn) = 1;
           }
 
         i++;
@@ -21787,10 +21800,10 @@ thumb2_emit_ldrd_pop (unsigned long saved_regs_mask)
   tmp = gen_rtx_SET (stack_pointer_rtx,
                      plus_constant (Pmode, stack_pointer_rtx, 4 * i));
   RTX_FRAME_RELATED_P (tmp) = 1;
-  tmp = emit_insn (tmp);
+  rtx_insn *insn = emit_insn (tmp);
   if (!return_in_pc)
     {
-      arm_add_cfa_adjust_cfa_note (tmp, UNITS_PER_WORD * i,
+      arm_add_cfa_adjust_cfa_note (insn, UNITS_PER_WORD * i,
 				   stack_pointer_rtx, stack_pointer_rtx);
     }
 
@@ -21825,9 +21838,9 @@ thumb2_emit_ldrd_pop (unsigned long saved_regs_mask)
         }
       else
         {
-          par = emit_insn (tmp);
-	  REG_NOTES (par) = dwarf;
-	  arm_add_cfa_adjust_cfa_note (par, UNITS_PER_WORD,
+	  rtx_insn *insn = emit_insn (tmp);
+	  REG_NOTES (insn) = dwarf;
+	  arm_add_cfa_adjust_cfa_note (insn, UNITS_PER_WORD,
 				       stack_pointer_rtx, stack_pointer_rtx);
         }
 
@@ -21859,7 +21872,6 @@ arm_emit_ldrd_pop (unsigned long saved_regs_mask)
   int j = 0;
   int offset = 0;
   rtx par = NULL_RTX;
-  rtx dwarf = NULL_RTX;
   rtx tmp, mem;
 
   /* Restore saved registers.  */
@@ -21884,19 +21896,13 @@ arm_emit_ldrd_pop (unsigned long saved_regs_mask)
               mem = gen_frame_mem (DImode, stack_pointer_rtx);
 
             tmp = gen_rtx_SET (gen_rtx_REG (DImode, j), mem);
-            tmp = emit_insn (tmp);
-	    RTX_FRAME_RELATED_P (tmp) = 1;
+	    rtx_insn *insn = emit_insn (tmp);
+	    RTX_FRAME_RELATED_P (insn) = 1;
 
             /* Generate dwarf info.  */
 
-            dwarf = alloc_reg_note (REG_CFA_RESTORE,
-                                    gen_rtx_REG (SImode, j),
-                                    NULL_RTX);
-            dwarf = alloc_reg_note (REG_CFA_RESTORE,
-                                    gen_rtx_REG (SImode, j + 1),
-                                    dwarf);
-
-            REG_NOTES (tmp) = dwarf;
+	    add_reg_note (insn, REG_CFA_RESTORE, gen_rtx_REG (SImode, j));
+	    add_reg_note (insn, REG_CFA_RESTORE, gen_rtx_REG (SImode, j + 1));
 
             offset += 8;
             j += 2;
@@ -21913,13 +21919,11 @@ arm_emit_ldrd_pop (unsigned long saved_regs_mask)
               mem = gen_frame_mem (SImode, stack_pointer_rtx);
 
             tmp = gen_rtx_SET (gen_rtx_REG (SImode, j), mem);
-            tmp = emit_insn (tmp);
-	    RTX_FRAME_RELATED_P (tmp) = 1;
+	    rtx_insn *insn = emit_insn (tmp);
+	    RTX_FRAME_RELATED_P (insn) = 1;
 
             /* Generate dwarf info.  */
-            REG_NOTES (tmp) = alloc_reg_note (REG_CFA_RESTORE,
-                                              gen_rtx_REG (SImode, j),
-                                              NULL_RTX);
+	    add_reg_note (insn, REG_CFA_RESTORE, gen_rtx_REG (SImode, j));
 
             offset += 4;
             j += 1;
@@ -21937,8 +21941,8 @@ arm_emit_ldrd_pop (unsigned long saved_regs_mask)
                          plus_constant (Pmode,
                                         stack_pointer_rtx,
                                         offset));
-      tmp = emit_insn (tmp);
-      arm_add_cfa_adjust_cfa_note (tmp, offset,
+      rtx_insn *insn = emit_insn (tmp);
+      arm_add_cfa_adjust_cfa_note (insn, offset,
 				   stack_pointer_rtx, stack_pointer_rtx);
       offset = 0;
     }
@@ -21954,14 +21958,11 @@ arm_emit_ldrd_pop (unsigned long saved_regs_mask)
                                                           stack_pointer_rtx)));
       RTX_FRAME_RELATED_P (tmp) = 1;
       XVECEXP (par, 0, 1) = tmp;
-      par = emit_jump_insn (par);
+      rtx_insn *insn = emit_jump_insn (par);
 
       /* Generate dwarf info.  */
-      dwarf = alloc_reg_note (REG_CFA_RESTORE,
-                              gen_rtx_REG (SImode, PC_REGNUM),
-                              NULL_RTX);
-      REG_NOTES (par) = dwarf;
-      arm_add_cfa_adjust_cfa_note (par, UNITS_PER_WORD,
+      add_reg_note (insn, REG_CFA_RESTORE, gen_rtx_REG (SImode, PC_REGNUM));
+      arm_add_cfa_adjust_cfa_note (insn, UNITS_PER_WORD,
 				   stack_pointer_rtx, stack_pointer_rtx);
     }
 }
@@ -21994,7 +21995,7 @@ thumb_force_lr_save (void)
    we do have an indirect tailcall happening in this
    particular case.  */
 static bool
-is_indirect_tailcall_p (rtx call)
+is_indirect_tailcall_p (rtx_insn *call)
 {
   rtx pat = PATTERN (call);
 
@@ -22377,7 +22378,8 @@ static void
 thumb_set_frame_pointer (arm_stack_offsets *offsets)
 {
   HOST_WIDE_INT amount;
-  rtx insn, dwarf;
+  rtx_insn *insn;
+  rtx dwarf;
 
   amount = offsets->outgoing_args - offsets->locals_base;
   if (amount < 1024)
@@ -22460,7 +22462,7 @@ get_scratch_register_on_entry (struct scratch_reg *sr, unsigned int regno1,
   if (sr->saved)
     {
       rtx addr = gen_rtx_PRE_DEC (Pmode, stack_pointer_rtx);
-      rtx insn = emit_set_insn (gen_frame_mem (SImode, addr), sr->reg);
+      rtx_insn *insn = emit_set_insn (gen_frame_mem (SImode, addr), sr->reg);
       rtx x = gen_rtx_SET (stack_pointer_rtx,
 		           plus_constant (Pmode, stack_pointer_rtx, -4));
       RTX_FRAME_RELATED_P (insn) = 1;
@@ -22476,7 +22478,7 @@ release_scratch_register_on_entry (struct scratch_reg *sr)
   if (sr->saved)
     {
       rtx addr = gen_rtx_POST_INC (Pmode, stack_pointer_rtx);
-      rtx insn = emit_set_insn (sr->reg, gen_frame_mem (SImode, addr));
+      rtx_insn *insn = emit_set_insn (sr->reg, gen_frame_mem (SImode, addr));
       rtx x = gen_rtx_SET (stack_pointer_rtx,
 			   plus_constant (Pmode, stack_pointer_rtx, 4));
       RTX_FRAME_RELATED_P (insn) = 1;
@@ -22650,7 +22652,7 @@ void
 arm_expand_prologue (void)
 {
   rtx amount;
-  rtx insn;
+  rtx_insn *insn;
   rtx ip_rtx;
   unsigned long live_regs_mask;
   unsigned long func_type;
@@ -22994,15 +22996,15 @@ arm_expand_prologue (void)
       /* Create the new frame pointer.  */
       if (TARGET_APCS_FRAME)
 	{
-	  insn = GEN_INT (-(4 + args_to_push + fp_offset));
-	  insn = emit_insn (gen_addsi3 (hard_frame_pointer_rtx, ip_rtx, insn));
+	  rtx x = GEN_INT (-(4 + args_to_push + fp_offset));
+	  insn = emit_insn (gen_addsi3 (hard_frame_pointer_rtx, ip_rtx, x));
 	  RTX_FRAME_RELATED_P (insn) = 1;
 	}
       else
 	{
-	  insn = GEN_INT (saved_regs - (4 + fp_offset));
+	  rtx x = GEN_INT (saved_regs - (4 + fp_offset));
 	  insn = emit_insn (gen_addsi3 (hard_frame_pointer_rtx,
-					stack_pointer_rtx, insn));
+					stack_pointer_rtx, x));
 	  RTX_FRAME_RELATED_P (insn) = 1;
 	}
     }
@@ -23042,14 +23044,15 @@ arm_expand_prologue (void)
   /* Recover the static chain register.  */
   if (clobber_ip)
     {
+      rtx x;
       if (!arm_r3_live_at_start_p () || saved_pretend_args)
-	insn = gen_rtx_REG (SImode, 3);
+	x = gen_rtx_REG (SImode, 3);
       else
 	{
-	  insn = plus_constant (Pmode, hard_frame_pointer_rtx, 4);
-	  insn = gen_frame_mem (SImode, insn);
+	  x = plus_constant (Pmode, hard_frame_pointer_rtx, 4);
+	  x = gen_frame_mem (SImode, x);
 	}
-      emit_set_insn (ip_rtx, insn);
+      emit_set_insn (ip_rtx, x);
       emit_insn (gen_force_register_use (ip_rtx));
     }
 
@@ -24123,7 +24126,7 @@ arm_elf_asm_cdtor (rtx symbol, int priority, bool is_ctor)
       char buf[18];
       sprintf (buf, "%s.%.5u",
 	       is_ctor ? ".init_array" : ".fini_array",
-	       priority);
+	       (unsigned int) priority);
       s = get_section (buf, SECTION_WRITE | SECTION_NOTYPE, NULL_TREE);
     }
   else if (is_ctor)
@@ -24551,19 +24554,19 @@ arm_final_prescan_insn (rtx_insn *insn)
       /* Flag which part of the IF_THEN_ELSE is the LABEL_REF.  */
       int then_not_else = TRUE;
       rtx_insn *this_insn = start_insn;
-      rtx label = 0;
+      rtx_insn *label = 0;
 
       /* Register the insn jumped to.  */
       if (reverse)
         {
 	  if (!seeking_return)
-	    label = XEXP (SET_SRC (body), 0);
+	    label = label_ref_label (SET_SRC (body));
         }
       else if (GET_CODE (XEXP (SET_SRC (body), 1)) == LABEL_REF)
-	label = XEXP (XEXP (SET_SRC (body), 1), 0);
+	label = label_ref_label (XEXP (SET_SRC (body), 1));
       else if (GET_CODE (XEXP (SET_SRC (body), 2)) == LABEL_REF)
 	{
-	  label = XEXP (XEXP (SET_SRC (body), 2), 0);
+	  label = label_ref_label (XEXP (SET_SRC (body), 2));
 	  then_not_else = FALSE;
 	}
       else if (ANY_RETURN_P (XEXP (SET_SRC (body), 1)))
@@ -24661,7 +24664,8 @@ arm_final_prescan_insn (rtx_insn *insn)
 		  && GET_CODE (SET_DEST (scanbody)) == PC)
 		{
 		  if (GET_CODE (SET_SRC (scanbody)) == LABEL_REF
-		      && XEXP (SET_SRC (scanbody), 0) == label && !reverse)
+		      && label_ref_label (SET_SRC (scanbody)) == label
+		      && !reverse)
 		    {
 		      arm_ccfsm_state = 2;
 		      succeed = TRUE;
@@ -24850,8 +24854,9 @@ arm_hard_regno_mode_ok (unsigned int regno, machine_mode mode)
 
   /* We allow almost any value to be stored in the general registers.
      Restrict doubleword quantities to even register pairs in ARM state
-     so that we can use ldrd. The same restriction applies for MVE
-     in order to support Armv8.1-M Mainline instructions.
+     so that we can use ldrd.  Thumb-2 has no such requirement;
+     instructions that need an even register pair enforce it through
+     their operand constraints instead.
      Do not allow very large Neon structure  opaque modes in general
      registers; they would use too many.  */
   if (regno <= LAST_ARM_REGNUM)
@@ -24859,11 +24864,10 @@ arm_hard_regno_mode_ok (unsigned int regno, machine_mode mode)
       if (ARM_NUM_REGS (mode) > 4)
 	return false;
 
-      if (TARGET_THUMB2 && !(TARGET_HAVE_MVE || TARGET_CDE))
+      if (TARGET_THUMB2)
 	return true;
 
-      return !((TARGET_LDRD || TARGET_CDE)
-	       && GET_MODE_SIZE (mode) > 4 && (regno & 1) != 0);
+      return !TARGET_LDRD || GET_MODE_SIZE (mode) <= 4 || (regno & 1) == 0;
     }
 
   if (regno == FRAME_POINTER_REGNUM
@@ -25067,6 +25071,20 @@ arm_scalar_mode_supported_p (scalar_mode mode)
     return true;
   else
     return default_scalar_mode_supported_p (mode);
+}
+
+/* Implement TARGET_LIBGCC_FLOATING_MODE_SUPPORTED_P.  HFmode is only
+   supported with the IEEE fp16 format, as that is the format libgcc's
+   HFmode routines are built with.  Other modes are handled by the
+   default implementation.  */
+
+static bool
+arm_libgcc_floating_mode_supported_p (scalar_float_mode mode)
+{
+  if (mode == HFmode)
+    return (arm_fp16_format == ARM_FP16_FORMAT_IEEE);
+  else
+    return default_libgcc_floating_mode_supported_p (mode);
 }
 
 /* Set the value of FLT_EVAL_METHOD.
@@ -25691,7 +25709,7 @@ thumb1_final_prescan_insn (rtx_insn *insn)
 	    }
 	}
       else if (conds != CONDS_NOCOND)
-	cfun->machine->thumb1_cc_insn = NULL_RTX;
+	cfun->machine->thumb1_cc_insn = nullptr;
     }
 
     /* Check if unexpected far jump is used.  */
@@ -27127,12 +27145,12 @@ arm_expand_epilogue (bool really_return)
                   }
                 else
                   {
-                    insn = emit_insn (gen_movsi (gen_rtx_REG (SImode, i),
-                                                 addr));
-                    REG_NOTES (insn) = alloc_reg_note (REG_CFA_RESTORE,
-                                                       gen_rtx_REG (SImode, i),
-                                                       NULL_RTX);
-		    arm_add_cfa_adjust_cfa_note (insn, UNITS_PER_WORD,
+		    rtx_insn *move
+		      = emit_insn (gen_movsi (gen_rtx_REG (SImode, i),
+					      addr));
+		    add_reg_note (move, REG_CFA_RESTORE,
+				  gen_rtx_REG (SImode, i));
+		    arm_add_cfa_adjust_cfa_note (move, UNITS_PER_WORD,
 						 stack_pointer_rtx,
 						 stack_pointer_rtx);
                   }
@@ -27417,7 +27435,7 @@ const char *
 thumb_call_via_reg (rtx reg)
 {
   int regno = REGNO (reg);
-  rtx *labelp;
+  rtx_code_label **labelp;
 
   gcc_assert (regno < LR_REGNUM);
 
@@ -27439,7 +27457,8 @@ thumb_call_via_reg (rtx reg)
       labelp = cfun->machine->call_via + regno;
     }
 
-  output_asm_insn ("bl\t%a0", labelp);
+  rtx temp = *labelp;
+  output_asm_insn ("bl\t%a0", &temp);
   return "";
 }
 
@@ -27840,7 +27859,7 @@ arm_file_end (void)
 
   for (regno = 0; regno < LR_REGNUM; regno++)
     {
-      rtx label = thumb_call_via_label[regno];
+      rtx_code_label *label = thumb_call_via_label[regno];
 
       if (label != 0)
 	{
@@ -28289,7 +28308,7 @@ arm32_output_mi_thunk (FILE *file, tree, HOST_WIDE_INT delta,
 
   /* Add DELTA to THIS_RTX.  */
   if (delta != 0)
-    arm_split_constant (PLUS, Pmode, NULL_RTX,
+    arm_split_constant (PLUS, Pmode, nullptr,
 			delta, this_rtx, this_rtx, false);
 
   /* Add *(*THIS_RTX + VCALL_OFFSET) to THIS_RTX.  */
@@ -28298,7 +28317,7 @@ arm32_output_mi_thunk (FILE *file, tree, HOST_WIDE_INT delta,
       /* Load *THIS_RTX.  */
       emit_move_insn (temp, gen_rtx_MEM (Pmode, this_rtx));
       /* Compute *THIS_RTX + VCALL_OFFSET.  */
-      arm_split_constant (PLUS, Pmode, NULL_RTX, vcall_offset, temp, temp,
+      arm_split_constant (PLUS, Pmode, nullptr, vcall_offset, temp, temp,
 			  false);
       /* Compute *(*THIS_RTX + VCALL_OFFSET).  */
       emit_move_insn (temp, gen_rtx_MEM (Pmode, temp));
@@ -29068,7 +29087,7 @@ arm_unwind_emit_sequence (FILE * out_file, rtx p)
     }
   fprintf (out_file, "}\n");
   if (padfirst)
-    fprintf (out_file, "\t.pad #%d\n", padfirst);
+    fprintf (out_file, "\t.pad #%u\n", padfirst);
 }
 
 /*  Emit unwind directives for a SET.  */
@@ -29792,7 +29811,8 @@ arm_builtin_support_vector_misalignment (machine_mode mode,
 					 bool is_packed,
 					 bool is_gather_scatter)
 {
-  if (TARGET_NEON && !BYTES_BIG_ENDIAN && unaligned_access)
+  if (TARGET_NEON && !BYTES_BIG_ENDIAN && unaligned_access
+      && VECTOR_MODE_P (mode))
     {
       HOST_WIDE_INT align = GET_MODE_UNIT_SIZE (mode);
 
@@ -31721,7 +31741,7 @@ arm_block_set_unaligned_vect (rtx dstbase,
   unsigned int i, nelt_v16, nelt_v8, nelt_mode;
   rtx dst, mem;
   rtx val_vec, reg;
-  rtx (*gen_func) (rtx, rtx);
+  rtx_insn *(*gen_func) (rtx, rtx);
   machine_mode mode;
   unsigned HOST_WIDE_INT v = value;
   unsigned int offset = 0;
@@ -32266,7 +32286,7 @@ aarch_bti_j_insn_p (rtx_insn *insn)
 
 /* Check if X (or any sub-rtx of X) is a PACIASP/PACIBSP instruction.  */
 bool
-aarch_pac_insn_p (rtx x)
+aarch_pac_insn_p (rtx_insn *x)
 {
   if (!x || !INSN_P (x))
     return false;
@@ -34516,11 +34536,11 @@ arm_emit_mve_unpredicated_insn_to_seq (rtx_insn* insn)
       default:
 	gcc_unreachable ();
     }
-  INSN_LOCATION (new_insn) = INSN_LOCATION (insn);
+  new_insn->set_location (insn->location ());
   if (move)
     {
       new_insn = emit_insn (move);
-      INSN_LOCATION (new_insn) = INSN_LOCATION (insn);
+      new_insn->set_location (insn->location ());
     }
   return true;
 }
@@ -35116,7 +35136,20 @@ arm_noce_conversion_profitable_p (rtx_insn *seq, struct noce_if_info *if_info)
   if (arm_is_vsel_fp_insn (seq))
     return true;
 
-  return false;
+  /* Keep the PR116444 restriction for conditional sequences, but use
+     normal profitability checks when the conditional has disappeared.  */
+  subrtx_iterator::array_type array;
+  for (rtx_insn *insn = seq; insn; insn = NEXT_INSN (insn))
+    {
+      if (!NONDEBUG_INSN_P (insn))
+	continue;
+
+      FOR_EACH_SUBRTX (iter, array, PATTERN (insn), ALL)
+	if (GET_CODE (*iter) == IF_THEN_ELSE)
+	  return false;
+    }
+
+  return default_noce_conversion_profitable_p (seq, if_info);
 }
 
 /* Output assembly to read the thread pointer from the appropriate TPIDR

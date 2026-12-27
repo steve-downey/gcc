@@ -398,6 +398,14 @@ default_print_operand (FILE *stream ATTRIBUTE_UNUSED, rtx x ATTRIBUTE_UNUSED,
 #endif
 }
 
+/* No named operand modifiers are supported by default.  */
+
+int
+default_print_operand_modifier (string_slice, bool)
+{
+  return 0;
+}
+
 /* Emit to STREAM the assembler syntax for an insn operand whose memory
    address is X.  */
 
@@ -774,6 +782,9 @@ default_builtin_vectorization_cost (enum vect_cost_for_stmt type_of_cost,
 
       case cond_branch_taken:
         return 3;
+
+      case hssr_read:
+	return 4;
 
       case vec_construct:
       case vec_deconstruct:
@@ -1699,8 +1710,14 @@ default_ref_may_alias_errno (ao_ref *ref)
   else if (TREE_CODE (base) == MEM_REF
 	   && TREE_CODE (TREE_OPERAND (base, 0)) == SSA_NAME)
     {
-      struct ptr_info_def *pi = SSA_NAME_PTR_INFO (TREE_OPERAND (base, 0));
-      return !pi || pi->pt.anything || pi->pt.nonlocal;
+      const pt_solution *pt = ssa_name_pt_solution (TREE_OPERAND (base, 0));
+      /* The pointer may point to errno if its points-to set includes
+	 unknown global memory, or if it names a variable that may be
+	 defined outside this unit, which PTA marks as interposable.
+	 Variables known to be defined here, and restrict tags, cannot
+	 be errno.  */
+      return (!pt || pt->anything || pt->nonlocal
+	      || pt->vars_contains_interposable);
     }
   return false;
 }

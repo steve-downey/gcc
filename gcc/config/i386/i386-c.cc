@@ -319,6 +319,11 @@ ix86_target_macros_internal (HOST_WIDE_INT isa_flag,
       def_or_undef (parse_in, "__c86_4g_m8");
       def_or_undef (parse_in, "__c86_4g_m8__");
       break;
+    case PROCESSOR_CORALRAPIDS:
+      def_or_undef (parse_in, "__coralrapids");
+      def_or_undef (parse_in, "__coralrapids__");
+      break;
+
     /* use PROCESSOR_max to not set/unset the arch macro.  */
     case PROCESSOR_max:
       break;
@@ -538,6 +543,9 @@ ix86_target_macros_internal (HOST_WIDE_INT isa_flag,
       break;
     case PROCESSOR_C86_4G_M8:
       def_or_undef (parse_in, "__tune_c86_4g_m8__");
+      break;
+    case PROCESSOR_CORALRAPIDS:
+      def_or_undef (parse_in, "__tune_coralrapids__");
       break;
     case PROCESSOR_INTEL:
     case PROCESSOR_GENERIC:
@@ -794,6 +802,24 @@ ix86_target_macros_internal (HOST_WIDE_INT isa_flag,
     def_or_undef (parse_in, "__AVX10V2AUX__");
   if (isa_flag2 & OPTION_MASK_ISA2_ACEV1)
     def_or_undef (parse_in, "__ACEV1__");
+  if (isa_flag2 & OPTION_MASK_ISA2_AVX10V1AUX)
+    def_or_undef (parse_in, "__AVX10V1AUX__");
+  if (isa_flag2 & OPTION_MASK_ISA2_AVX10_3)
+    def_or_undef (parse_in, "__AVX10_3__");
+  if (isa_flag2 & OPTION_MASK_ISA2_AVX10BMM)
+    def_or_undef (parse_in, "__AVX10BMM__");
+  if (isa_flag2 & OPTION_MASK_ISA2_ACEV2)
+    def_or_undef (parse_in, "__ACEV2__");
+  if (isa_flag2 & OPTION_MASK_ISA2_ACEOPFP16)
+    def_or_undef (parse_in, "__ACEOPFP16__");
+  if (isa_flag2 & OPTION_MASK_ISA2_ACEOPFP32)
+    def_or_undef (parse_in, "__ACEOPFP32__");
+  if (isa_flag2 & OPTION_MASK_ISA2_ACEOPFP64)
+    def_or_undef (parse_in, "__ACEOPFP64__");
+  if (isa_flag2 & OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ)
+    def_or_undef (parse_in, "__AVX10VPMLDSABFLYDQ__");
+  if (isa_flag2 & OPTION_MASK_ISA2_USER_DOITM)
+    def_or_undef (parse_in, "__USER_DOITM__");
   if (TARGET_IAMCU)
     {
       def_or_undef (parse_in, "__iamcu");
@@ -975,8 +1001,9 @@ ix86_target_macros (void)
   cpp_define (parse_in, "__SEG_FS");
   cpp_define (parse_in, "__SEG_GS");
 
-  if (flag_cf_protection != CF_NONE)
-    cpp_define_formatted (parse_in, "__CET__=%d", flag_cf_protection & ~CF_SET);
+  if (flag_cf_protection & (CF_BRANCH | CF_RETURN))
+    cpp_define_formatted (parse_in, "__CET__=%d",
+			  flag_cf_protection & (CF_BRANCH | CF_RETURN));
 }
 
 

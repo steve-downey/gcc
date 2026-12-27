@@ -152,6 +152,7 @@ extern tree constant_boolean_node (bool, tree);
 
 extern bool tree_swap_operands_p (const_tree, const_tree);
 extern enum tree_code swap_tree_comparison (enum tree_code);
+extern bool comparison_result_p (tree_code, int);
 
 extern bool ptr_difference_const (tree, tree, poly_int64 *);
 extern enum tree_code invert_tree_comparison (enum tree_code, bool);
@@ -180,9 +181,9 @@ extern bool fold_cmp_float_cst_p (const wide_int &lo, const wide_int &hi,
 				  const wide_int &i, signop isign);
 
 extern tree combine_comparisons (location_t, enum tree_code, enum tree_code,
-				 enum tree_code, tree, tree, tree);
+				 enum tree_code, tree, tree, tree, tree);
 extern tree_code combine_comparisons (enum tree_code, enum tree_code,
-				      enum tree_code, tree, bool, tree*);
+				      enum tree_code, tree, tree, bool, tree*);
 extern void debug_fold_checksum (const_tree);
 extern bool may_negate_without_overflow_p (const_tree);
 #define round_up(T,N) round_up_loc (UNKNOWN_LOCATION, T, N)

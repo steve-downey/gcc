@@ -466,14 +466,6 @@
     }
 })
 
-;; Return true if size of VALUE can be stored in a sign
-;; extended immediate field.
-(define_predicate "x86_64_immediate_size_operand"
-  (and (match_code "symbol_ref")
-       (ior (not (match_test "TARGET_64BIT"))
-	    (match_test "ix86_cmodel == CM_SMALL")
-	    (match_test "ix86_cmodel == CM_KERNEL"))))
-
 ;; Return true if OP is general operand representable on x86_64.
 (define_predicate "x86_64_general_operand"
   (if_then_else (match_test "TARGET_64BIT")
@@ -822,6 +814,12 @@
        (match_code "unspec" "0")
        (match_test "XINT (XEXP (op, 0), 1) == UNSPEC_GOT")))
 
+;; Return true if OP is a PLTOFF symbol operand.
+(define_predicate "pltoff_symbol_operand"
+  (and (match_code "const")
+       (match_code "unspec" "0")
+       (match_test "XINT (XEXP (op, 0), 1) == UNSPEC_PLTOFF")))
+
 ;; Match exactly zero.
 (define_predicate "const0_operand"
   (match_code "const_int,const_double,const_vector")
@@ -882,14 +880,6 @@
   return i == 1 || i == 2 || i == 3;
 })
 
-;; Match 2, 3, 6, or 7
-(define_predicate "const2367_operand"
-  (match_code "const_int")
-{
-  HOST_WIDE_INT i = INTVAL (op);
-  return i == 2 || i == 3 || i == 6 || i == 7;
-})
-
 ;; Match 1, 2, 4, or 8
 (define_predicate "const1248_operand"
   (match_code "const_int")
@@ -932,16 +922,6 @@
 (define_predicate "const_0_to_3_operand"
   (and (match_code "const_int")
        (match_test "IN_RANGE (INTVAL (op), 0, 3)")))
-
-;; Match 0 to 4.
-(define_predicate "const_0_to_4_operand"
-  (and (match_code "const_int")
-       (match_test "IN_RANGE (INTVAL (op), 0, 4)")))
-
-;; Match 0 to 5.
-(define_predicate "const_0_to_5_operand"
-  (and (match_code "const_int")
-       (match_test "IN_RANGE (INTVAL (op), 0, 5)")))
 
 ;; Match 0 to 7.
 (define_predicate "const_0_to_7_operand"
@@ -1120,13 +1100,6 @@
        (and (match_code "const_int")
 	    (ior (match_test "op == const1_rtx")
 		 (match_test "op == constm1_rtx")))))
-
-;; True for registers, or (not: registers).  Used to optimize 3-operand
-;; bitwise operation.
-(define_predicate "regmem_or_bitnot_regmem_operand"
-  (ior (match_operand 0 "nonimmediate_operand")
-       (and (match_code "not")
-	    (match_test "nonimmediate_operand (XEXP (op, 0), mode)"))))
 
 ;; True for expressions valid for 3-operand ternlog instructions.
 (define_predicate "ternlog_operand"
@@ -2367,51 +2340,96 @@
 })
 
 ;; Return true if OP is a memory operand that can be also used in APX
-;; EVEX-encoded patterns (i.e. APX NDD/NF) with immediate operand.  With
-;; non-default address space, segment register or address size prefix,
-;; APX EVEX-encoded instruction length can exceed the 15 byte size limit.
+;; EVEX-encoded patterns (i.e. APX NDD/NF) with immediate operand.
+;; EVEX prefix, opcode, ModRM and imm32 take 10 bytes, so segment and
+;; address size prefixes, SIB and displacement must fit in 5 bytes.
+;; The immediate is not visible here, so imm32 is assumed for all modes
+;; of 4 bytes or more, even when the alternative also allows a register
+;; or an imm8.  Doubleword patterns use jO for every memory alternative
+;; whose split halves match a jM alternative.  A pseudo or eliminable
+;; base is assumed to need SIB, so that an operand accepted before
+;; register allocation is still accepted after it.
 (define_predicate "apx_evex_memory_operand"
   (match_operand 0 "memory_operand")
 {
-  /* OK if immediate operand size < 4 bytes.  */
+  /* OK if immediate operand size < 4 bytes.  EVEX prefix, opcode, ModRM
+     and imm16 take 8 bytes, and prefixes, SIB and disp32 take at most
+     7 bytes.  */
   if (GET_MODE_SIZE (mode) < 4)
     return true;
 
-  bool default_addr = ADDR_SPACE_GENERIC_P (MEM_ADDR_SPACE (op));
-  bool address_size_prefix = TARGET_X32 && Pmode == SImode;
-
   struct ix86_address parts;
-  int ok;
-
-  op = XEXP (op, 0);
-  ok = ix86_decompose_address (op, &parts);
+  rtx addr = XEXP (op, 0);
+  int ok = ix86_decompose_address (addr, &parts);
   gcc_assert (ok);
 
-  if (default_addr)
+  rtx base = parts.base;
+  rtx index = parts.index;
+  rtx disp = parts.disp;
+
+  if (base && SUBREG_P (base))
+    base = SUBREG_REG (base);
+
+  /* Segment override prefix, for a non-generic address space or a TLS
+     segment.  At most one of them is present.  */
+  int prefixes = (!ADDR_SPACE_GENERIC_P (MEM_ADDR_SPACE (op))
+		  || !ADDR_SPACE_GENERIC_P (parts.seg));
+
+  /* Address size prefix, counted as ix86_print_operand_address_as emits
+     it: for an SImode address, base or index, or for an x32 displacement
+     below -16M, but not for an x32 %esp base without index, which is
+     printed as %rsp.  */
+  if ((base || index)
+      && !(TARGET_X32 && Pmode == SImode && !index
+	   && REG_P (base) && REGNO (base) == SP_REG)
+      && (SImode_address_operand (addr, VOIDmode)
+	  || (parts.base && GET_MODE (parts.base) == SImode)
+	  || (index && GET_MODE (index) == SImode)
+	  || (TARGET_X32 && disp && CONST_INT_P (disp)
+	      && INTVAL (disp) < -16 * 1024 * 1024)))
+    prefixes++;
+
+  /* OK without segment and address size prefixes, since SIB and disp32
+     take at most 5 bytes.  */
+  if (prefixes == 0)
+    return true;
+
+  if (!base)
     {
-      /* Default address space.  */
-
-      /* Not OK with address size prefix, index register and disp.  */
-      if (address_size_prefix
-          && parts.index
-          && parts.disp
-          && parts.disp != const0_rtx)
-        return false;
-    }
-  else
-    {
-      /* Non-default address space.  */
-
-      /* Not OK without base register.  */
-      if (!parts.base)
-        return false;
-
-      /* Not OK with disp and address size prefix.  */
-      if (address_size_prefix && parts.disp)
-        return false;
+      /* Without base, disp32 is needed, and SIB too unless the address
+	 is RIP-relative.  OK only if RIP-relative, which has no index and
+	 no address size prefix, so the segment prefix, disp32 and imm32
+	 make 15 bytes.  */
+      return !index && ix86_rip_relative_addr_p (&parts);
     }
 
-  return true;
+  /* OK without disp or with disp8, since prefixes, SIB and disp8 take
+     at most 4 bytes.  The high half of a split doubleword operand is at
+     disp + UNITS_PER_WORD, which must be a disp8 too.  */
+  HOST_WIDE_INT offset = MAX (GET_MODE_SIZE (mode) - UNITS_PER_WORD, 0);
+  if (!disp
+      || (CONST_INT_P (disp)
+	  && IN_RANGE (INTVAL (disp), -128, 127 - offset)))
+    return true;
+
+  /* Now prefix, disp32 and imm32 already make 15 bytes.  Not OK with
+     another prefix, or with index, which needs SIB.  */
+  if (prefixes > 1 || index)
+    return false;
+
+  /* Not OK with pseudo (or virtual) base, which may get rsp, r12, r20 or
+     r28 and then need SIB.  */
+  if (!HARD_REGISTER_P (base))
+    return false;
+
+  /* Not OK with rsp, r12, r20 or r28 as base, which need SIB (the low 3
+     bits of their encoding are 100), or with argp and frame, which may
+     be eliminated to rsp.  */
+  unsigned int regno = REGNO (base);
+  return !(regno == SP_REG || regno == R12_REG
+	   || regno == R20_REG || regno == R28_REG
+	   || regno == ARG_POINTER_REGNUM
+	   || regno == FRAME_POINTER_REGNUM);
 })
 
 ;; Return true if OP is a memory operand which can be used in APX EVEX-encoded

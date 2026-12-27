@@ -1125,7 +1125,7 @@ round_push (rtx size)
   size = expand_binop (Pmode, add_optab, size, alignm1_rtx,
 		       NULL_RTX, 1, OPTAB_LIB_WIDEN);
   size = expand_divmod (0, TRUNC_DIV_EXPR, Pmode, size, align_rtx,
-			NULL_RTX, 1);
+			NULL_RTX, 1, -1, OPTAB_LIB_WIDEN);
   size = expand_mult (Pmode, size, align_rtx, NULL_RTX, 1);
 
   return size;
@@ -1296,7 +1296,7 @@ align_dynamic_address (rtx target, unsigned required_align)
   target = expand_divmod (0, TRUNC_DIV_EXPR, Pmode, target,
 			  gen_int_mode (required_align / BITS_PER_UNIT,
 					Pmode),
-			  NULL_RTX, 1);
+			  NULL_RTX, 1, -1, OPTAB_LIB_WIDEN);
   target = expand_mult (Pmode, target,
 			gen_int_mode (required_align / BITS_PER_UNIT,
 				      Pmode),
@@ -2020,8 +2020,8 @@ compute_stack_clash_protection_loop_data (rtx *rounded_size, rtx *last_addr,
 
    LAST addr is the value for SP which stops the loop.  */
 void
-emit_stack_clash_protection_probe_loop_start (rtx *loop_lab,
-					      rtx *end_lab,
+emit_stack_clash_protection_probe_loop_start (rtx_code_label **loop_lab,
+					      rtx_code_label **end_lab,
 					      rtx last_addr,
 					      bool rotated)
 {
@@ -2042,7 +2042,8 @@ emit_stack_clash_protection_probe_loop_start (rtx *loop_lab,
    emitting END_LOOP after the loop.  */
 
 void
-emit_stack_clash_protection_probe_loop_end (rtx loop_lab, rtx end_loop,
+emit_stack_clash_protection_probe_loop_end (rtx_code_label *loop_lab,
+					    rtx_code_label *end_loop,
 					    rtx last_addr, bool rotated)
 {
   if (rotated)
@@ -2122,7 +2123,7 @@ anti_adjust_stack_and_probe_stack_clash (rtx size)
 	}
       else
 	{
-	  rtx loop_lab, end_loop;
+	  rtx_code_label *loop_lab, *end_loop;
 	  bool rotate_loop = CONST_INT_P (rounded_size);
 	  emit_stack_clash_protection_probe_loop_start (&loop_lab, &end_loop,
 							last_addr, rotate_loop);
@@ -2143,7 +2144,7 @@ anti_adjust_stack_and_probe_stack_clash (rtx size)
 
   if (residual != CONST0_RTX (Pmode))
     {
-      rtx label = NULL_RTX;
+      rtx_code_label *label = nullptr;
       /* RESIDUAL could be zero at runtime and in that case *sp could
 	 hold live data.  Furthermore, we do not want to probe into the
 	 red zone.

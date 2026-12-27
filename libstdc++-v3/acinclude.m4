@@ -190,7 +190,7 @@ AC_DEFUN([GLIBCXX_CHECK_LINKER_FEATURES], [
   # by now (in libtool), but require it now just to be safe...
   test -z "$SECTION_LDFLAGS" && SECTION_LDFLAGS=''
   test -z "$OPT_LDFLAGS" && OPT_LDFLAGS=''
-  AC_REQUIRE([AC_PROG_LD])
+  AC_REQUIRE([LT_PATH_LD])
   AC_REQUIRE([AC_PROG_AWK])
 
   # The name set by libtool depends on the version of libtool.  Shame on us
@@ -201,7 +201,7 @@ AC_DEFUN([GLIBCXX_CHECK_LINKER_FEATURES], [
   # set (hence we're using an older libtool), then set it.
   if test x${with_gnu_ld+set} != xset; then
     if test x${ac_cv_prog_gnu_ld+set} != xset; then
-      # We got through "ac_require(ac_prog_ld)" and still not set?  Huh?
+      # We got through "ac_require(lt_path_ld)" and still not set?  Huh?
       with_gnu_ld=no
     else
       with_gnu_ld=$ac_cv_prog_gnu_ld
@@ -4764,7 +4764,7 @@ AC_DEFUN([GLIBCXX_ENABLE_FILESYSTEM_TS], [
       solaris*)
         enable_libstdcxx_filesystem_ts=yes
         ;;
-      mingw*)
+      mingw* | cygwin*)
         enable_libstdcxx_filesystem_ts=yes
         ;;
       *)
@@ -5894,6 +5894,36 @@ AC_DEFUN([GLIBCXX_CHECK_STDIO_LOCKING], [
   AC_LANG_POP([C++])
 ])
 
+dnl
+dnl Control whether to install the policy-based data structure headers.
+dnl This does not change the libstdc++.so ABI.
+dnl
+AC_DEFUN([GLIBCXX_ENABLE_PBDS], [
+  GLIBCXX_ENABLE(libstdcxx-pbds,$1,,[install the include/ext/pb_ds headers], [permit yes|no])
+  AC_MSG_CHECKING([whether to install pb_ds headers])
+  AC_MSG_RESULT($enable_libstdcxx_pbds)
+  GLIBCXX_CONDITIONAL(GLIBCXX_PBDS, [test $enable_libstdcxx_pbds = yes])
+])
+
+dnl
+dnl Forces atomic::compare_exchange_weak and atomic::compare_exchange_strong
+dnl to use slower implementation that handles non-zero padding bits inside the
+dnl stored object, that may be produced by TUs compiled by GCC 12 or earlier.
+dnl Set to yes, for programs linked against binaries compiled with such GCC
+dnl version, that use atomic with types containing padding bits.
+dnl
+dnl --enable-atomic-cmpxchg-compat=yes enables compatibility mode and defines
+dnl _GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT.
+dnl Default is no.
+dnl
+AC_DEFUN([GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT], [
+  GLIBCXX_ENABLE(atomic-cmpxchg-compat,no,,
+    [enable compatibility mode for atomic::compare_exchange], [permit yes|no])
+  if test $enable_atomic_cmpxchg_compat = yes; then
+   AC_DEFINE(_GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT, 1,
+     [Define to enable compatibility mode for atomic::compare_exchange])
+  fi
+])
 
 # Macros from the top-level gcc directory.
 m4_include([../config/gc++filt.m4])

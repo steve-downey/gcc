@@ -868,13 +868,11 @@ split_constant_offset_1 (tree type, tree op0, enum tree_code code, tree op1,
 
     case SSA_NAME:
       {
-	gimple *def_stmt = SSA_NAME_DEF_STMT (op0);
-	enum tree_code subcode;
-
-	if (gimple_code (def_stmt) != GIMPLE_ASSIGN)
+	auto *def_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (op0));
+	if (!def_stmt)
 	  return false;
 
-	subcode = gimple_assign_rhs_code (def_stmt);
+	tree_code subcode = gimple_assign_rhs_code (def_stmt);
 
 	/* We are using a cache to avoid un-CSEing large amounts of code.  */
 	bool use_cache = false;
@@ -1508,7 +1506,7 @@ dr_analyze_alias (struct data_reference *dr)
     {
       addr = TREE_OPERAND (base, 0);
       if (TREE_CODE (addr) == SSA_NAME)
-	DR_PTR_INFO (dr) = SSA_NAME_PTR_INFO (addr);
+	DR_PTR_INFO (dr) = ssa_name_pt_solution (addr);
     }
 }
 
@@ -1540,7 +1538,7 @@ free_data_ref (data_reference_p dr)
 struct data_reference *
 create_data_ref (edge nest, loop_p loop, tree memref, gimple *stmt,
 		 bool is_read, bool is_conditional_in_stmt,
-		 bool record_nowrap_assumptions)
+		 bool record_nowrap_bound)
 {
   struct data_reference *dr;
 
@@ -1557,12 +1555,19 @@ create_data_ref (edge nest, loop_p loop, tree memref, gimple *stmt,
   DR_IS_READ (dr) = is_read;
   DR_IS_CONDITIONAL_IN_STMT (dr) = is_conditional_in_stmt;
 
-  tree nowrap_bound = NULL_TREE;
   dr_analyze_innermost (&DR_INNERMOST (dr), memref,
-			nest != NULL ? loop : NULL, stmt,
-			record_nowrap_assumptions ? &nowrap_bound : nullptr);
+			nest != NULL ? loop : NULL, stmt, nullptr);
+
+  tree nowrap_bound = NULL_TREE;
+  bool need_nowrap_bound = false;
+  if (!DR_STEP (dr) && record_nowrap_bound)
+    {
+      dr_analyze_innermost (&DR_INNERMOST (dr), memref,
+			    nest != NULL ? loop : NULL, stmt, &nowrap_bound);
+      need_nowrap_bound = DR_STEP (dr) != NULL;
+    }
   dr_analyze_indices (&dr->indices, DR_REF (dr), nest, loop,
-		      record_nowrap_assumptions ? &nowrap_bound : nullptr);
+		      need_nowrap_bound ? &nowrap_bound : nullptr);
   dr_analyze_alias (dr);
 
   if (nowrap_bound)
@@ -3109,13 +3114,12 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
   /* Try the points-to information recorded for the base pointers the
      references were originally analyzed from.  DR_BASE_OBJECT can be less
      precise, rooting at another SSA name or at one created after points-to
-     information was computed and thus without SSA_NAME_PTR_INFO.  A
+     information was computed and thus without points-to info.  A
      recorded solution is not revalidated.  It covers every dynamic value
      of its SSA name, so it holds for cross-iteration queries as well.  */
-  struct ptr_info_def *pi_a = DR_PTR_INFO (a);
-  struct ptr_info_def *pi_b = DR_PTR_INFO (b);
-  if (pi_a && pi_b
-      && !pt_solutions_intersect (&pi_a->pt, &pi_b->pt))
+  const pt_solution *pt_a = DR_PTR_INFO (a);
+  const pt_solution *pt_b = DR_PTR_INFO (b);
+  if (pt_a && pt_b && !pt_solutions_intersect (pt_a, pt_b))
     return false;
 
   if ((TREE_CODE (addr_a) == MEM_REF || TREE_CODE (addr_a) == TARGET_MEM_REF)
@@ -3138,7 +3142,8 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 	  || TREE_CODE (TREE_OPERAND (addr_a, 0)) == SSA_NAME))
     {
       /* For true dependences we can apply TBAA.  */
-      if (flag_strict_aliasing
+      if (!loop_nest
+	  && flag_strict_aliasing
 	  && DR_IS_WRITE (a) && DR_IS_READ (b)
 	  && !alias_sets_conflict_p (get_alias_set (DR_REF (a)),
 				     get_alias_set (DR_REF (b))))
@@ -3155,7 +3160,8 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 	       || TREE_CODE (TREE_OPERAND (addr_b, 0)) == SSA_NAME))
     {
       /* For true dependences we can apply TBAA.  */
-      if (flag_strict_aliasing
+      if (!loop_nest
+	  && flag_strict_aliasing
 	  && DR_IS_WRITE (a) && DR_IS_READ (b)
 	  && !alias_sets_conflict_p (get_alias_set (DR_REF (a)),
 				     get_alias_set (DR_REF (b))))
@@ -3174,12 +3180,6 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 	   && ((handled_component_p (addr_a) && contains_ssa_ref_p (addr_a))
 	       || (handled_component_p (addr_b) && contains_ssa_ref_p (addr_b))))
     {
-      /* For true dependences we can apply TBAA.  */
-      if (flag_strict_aliasing
-	  && DR_IS_WRITE (a) && DR_IS_READ (b)
-	  && !alias_sets_conflict_p (get_alias_set (DR_REF (a)),
-				     get_alias_set (DR_REF (b))))
-	return false;
       if (TREE_CODE (addr_a) == MEM_REF)
 	return ptr_derefs_may_alias_p (TREE_OPERAND (addr_a, 0),
 				       build_fold_addr_expr (addr_b));
@@ -3193,11 +3193,9 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 
   /* Otherwise DR_BASE_OBJECT is an access that covers the whole object
      that is being subsetted in the loop nest.  */
-  if (DR_IS_WRITE (a) && DR_IS_WRITE (b))
-    return refs_output_dependent_p (addr_a, addr_b);
-  else if (DR_IS_READ (a) && DR_IS_WRITE (b))
-    return refs_anti_dependent_p (addr_a, addr_b);
-  return refs_may_alias_p (addr_a, addr_b);
+  return refs_may_alias_p (addr_a, addr_b,
+			   /* For true dependences we can apply TBAA.  */
+			   !loop_nest && DR_IS_WRITE (a) && DR_IS_READ (b));
 }
 
 /* REF_A and REF_B both satisfy access_fn_component_p.  Return true
@@ -4274,6 +4272,18 @@ compute_overlap_steps_for_affine_1_2 (tree chrec_a, tree chrec_b,
   step_x = int_cst_value (CHREC_RIGHT (CHREC_LEFT (chrec_a)));
   step_y = int_cst_value (CHREC_RIGHT (chrec_a));
   step_z = int_cst_value (CHREC_RIGHT (chrec_b));
+  bool overflow_p;
+  HOST_WIDE_INT step_xy = add_hwi (step_x, step_y, &overflow_p);
+  if (overflow_p || step_xy == HOST_WIDE_INT_MIN)
+    {
+      if (dump_file && (dump_flags & TDF_DETAILS))
+	fprintf (dump_file, "overlap steps test failed: out of bound "
+		 "combined step.\n");
+      *overlaps_a = conflict_fn_not_known ();
+      *overlaps_b = conflict_fn_not_known ();
+      *last_conflicts = chrec_dont_know;
+      return;
+    }
 
   niter_x = max_stmt_executions_int (get_chrec_loop (CHREC_LEFT (chrec_a)));
   niter_y = max_stmt_executions_int (get_chrec_loop (chrec_a));
@@ -4302,7 +4312,7 @@ compute_overlap_steps_for_affine_1_2 (tree chrec_a, tree chrec_b,
 					   &last_conflicts_yz, 2);
   niter = MIN (niter_x, niter_z);
   niter = MIN (niter_y, niter);
-  compute_overlap_steps_for_affine_univar (niter, step_x + step_y, step_z,
+  compute_overlap_steps_for_affine_univar (niter, step_xy, step_z,
 					   &overlaps_a_xyz,
 					   &overlaps_b_xyz,
 					   &last_conflicts_xyz, 3);
@@ -4977,7 +4987,10 @@ gcd_of_steps_may_divide_p (const_tree chrec, const_tree cst)
       step = CHREC_RIGHT (chrec);
       if (!tree_fits_shwi_p (step))
 	return true;
-      cd = gcd (cd, tree_to_shwi (step));
+      HOST_WIDE_INT step_hwi = tree_to_shwi (step);
+      if (step_hwi == HOST_WIDE_INT_MIN)
+	return true;
+      cd = gcd (cd, step_hwi);
       chrec = CHREC_LEFT (chrec);
     }
 
@@ -5350,13 +5363,19 @@ add_multivariate_self_dist (struct data_dependence_relation *ddr, tree c_2)
   HOST_WIDE_INT v1, v2, cd;
 
   /* Polynomials with more than 2 variables are not handled yet.  When
-     the evolution steps are parameters, it is not possible to
-     represent the dependence using classical distance vectors.  */
+     the evolution steps are parameters or do not fit a HOST_WIDE_INT,
+     it is not possible to represent the dependence using classical
+     distance vectors.  */
   if (TREE_CODE (c_0) != INTEGER_CST
-      || TREE_CODE (CHREC_RIGHT (c_1)) != INTEGER_CST
-      || TREE_CODE (CHREC_RIGHT (c_2)) != INTEGER_CST)
+      || !cst_and_fits_in_hwi (CHREC_RIGHT (c_1))
+      || !cst_and_fits_in_hwi (CHREC_RIGHT (c_2))
+      /* We want to be able to negate without overflow.  */
+      || int_cst_value (CHREC_RIGHT (c_1)) == HOST_WIDE_INT_MIN
+      || int_cst_value (CHREC_RIGHT (c_2)) == HOST_WIDE_INT_MIN)
     {
       DDR_AFFINE_P (ddr) = false;
+      DDR_ARE_DEPENDENT (ddr) = chrec_dont_know;
+      DDR_DIST_VECTS (ddr).release ();
       return;
     }
 
@@ -5407,6 +5426,7 @@ add_other_self_distances (struct data_dependence_relation *ddr)
 	      if (DDR_NUM_SUBSCRIPTS (ddr) != 1)
 		{
 		  DDR_ARE_DEPENDENT (ddr) = chrec_dont_know;
+		  DDR_DIST_VECTS (ddr).release ();
 		  return;
 		}
 
@@ -5415,11 +5435,15 @@ add_other_self_distances (struct data_dependence_relation *ddr)
 	      if (TREE_CODE (CHREC_LEFT (access_fun)) == POLYNOMIAL_CHREC)
 		add_multivariate_self_dist (ddr, access_fun);
 	      else
-		/* The evolution step is not constant: it varies in
-		   the outer loop, so this cannot be represented by a
-		   distance vector.  For example in pr34635.c the
-		   evolution is {0, +, {0, +, 4}_1}_2.  */
-		DDR_AFFINE_P (ddr) = false;
+		{
+		  /* The evolution step is not constant: it varies in
+		     the outer loop, so this cannot be represented by a
+		     distance vector.  For example in pr34635.c the
+		     evolution is {0, +, {0, +, 4}_1}_2.  */
+		  DDR_AFFINE_P (ddr) = false;
+		  DDR_ARE_DEPENDENT (ddr) = chrec_dont_know;
+		  DDR_DIST_VECTS (ddr).release ();
+		}
 
 	      return;
 	    }
@@ -5646,7 +5670,7 @@ build_classic_dist_vector (struct data_dependence_relation *ddr,
    cases that dist is unable to represent.  */
 
 static inline enum data_dependence_direction
-dir_from_dist (int dist)
+dir_from_dist (lambda_int dist)
 {
   if (dist > 0)
     return dir_positive;
@@ -5738,6 +5762,172 @@ subscript_dependence_tester_1 (struct data_dependence_relation *ddr,
   return false;
 }
 
+/* Return true if every distance vector of DDR has, in the loops marked in
+   VARIES, the distances of the first vector or all of them negated.  */
+
+static bool
+dist_vectors_agree_p (const struct data_dependence_relation *ddr,
+		      const vec<bool> &varies)
+{
+  if (DDR_NUM_DIST_VECTS (ddr) == 0)
+    return true;
+  lambda_vector first = DDR_DIST_VECT (ddr, 0);
+  for (lambda_vector v : DDR_DIST_VECTS (ddr))
+    {
+      bool same = true, opposite = true;
+      for (unsigned i = 0; i < DDR_NB_LOOPS (ddr); i++)
+	if (varies[i])
+	  {
+	    same &= v[i] == first[i];
+	    opposite &= v[i] == -first[i];
+	  }
+      if (!same && !opposite)
+	return false;
+    }
+  return true;
+}
+
+/* Set VARIES[I] for each loop I of the nest of DDR in which CHREC has an
+   evolution part, as evolution_part_in_loop_num finds it, walking CHREC
+   once.  The nest is a chain of loops at consecutive depths, as
+   find_loop_nest builds it, so loop I is at the depth of loop 0 plus I.  */
+
+static void
+mark_evolving_loops (const struct data_dependence_relation *ddr, tree chrec,
+		     vec<bool> *varies)
+{
+  unsigned n = DDR_NB_LOOPS (ddr);
+  if (automatically_generated_chrec_p (chrec))
+    for (unsigned i = 0; i < n; i++)
+      (*varies)[i] = true;
+  unsigned depth0 = loop_depth (DDR_LOOP_NEST (ddr)[0]);
+  for (; TREE_CODE (chrec) == POLYNOMIAL_CHREC; chrec = CHREC_LEFT (chrec))
+    {
+      class loop *loop = get_chrec_loop (chrec);
+      unsigned i = loop_depth (loop) - depth0;
+      if (i < n && DDR_LOOP_NEST (ddr)[i] == loop)
+	(*varies)[i] = true;
+    }
+}
+
+/* What the distance vectors of a dependence miss in its free loops.  */
+
+enum free_loop_distances
+{
+  /* They miss nothing.  */
+  FREE_LOOP_DISTANCES_KEPT,
+  /* They miss distances, and agree in the loops the subscripts constrain,
+     so they can be completed.  */
+  FREE_LOOP_DISTANCES_LOST,
+  /* They miss distances and do not agree there.  */
+  FREE_LOOP_DISTANCES_DISAGREE
+};
+
+/* Return whether the distance vectors of DDR miss distances because of a
+   free loop, a loop of the nest that contains both references and in
+   which no compared access function evolves, so that the dependence can
+   have any distance in it.  The vectors give a free loop a distance of
+   its own only when it is the only free loop and lies outside every loop
+   the subscripts constrain, and the vectors agree in the loops the
+   subscripts constrain.  Otherwise its distance is taken as zero, which
+   misses the distances of opposite signs in it and in another free loop
+   or in a loop with a nonzero distance.  Set FREE_LOOPS[I] when loop I of
+   the nest is free and VARIES[I] when a compared access function evolves
+   in it; both have room for DDR_NB_LOOPS (DDR) elements.  */
+
+static enum free_loop_distances
+check_free_loop_distances (const struct data_dependence_relation *ddr,
+			   vec<bool> *free_loops, vec<bool> *varies)
+{
+  unsigned n = DDR_NB_LOOPS (ddr);
+  if (n < 2)
+    return FREE_LOOP_DISTANCES_KEPT;
+  free_loops->quick_grow_cleared (n);
+
+  varies->quick_grow_cleared (n);
+  for (subscript *sub : DDR_SUBSCRIPTS (ddr))
+    for (unsigned k = 0; k < 2; k++)
+      mark_evolving_loops (ddr, SUB_ACCESS_FN (sub, k), varies);
+
+  basic_block bb_a = gimple_bb (DR_STMT (DDR_A (ddr)));
+  basic_block bb_b = gimple_bb (DR_STMT (DDR_B (ddr)));
+  unsigned first_varying = n, nfree = 0, free_idx = 0;
+  for (unsigned i = 0; i < n; i++)
+    if ((*varies)[i])
+      first_varying = MIN (first_varying, i);
+    else if (flow_bb_inside_loop_p (DDR_LOOP_NEST (ddr)[i], bb_a)
+	     && flow_bb_inside_loop_p (DDR_LOOP_NEST (ddr)[i], bb_b))
+      {
+	nfree++;
+	free_idx = i;
+	(*free_loops)[i] = true;
+      }
+  if (nfree == 0)
+    return FREE_LOOP_DISTANCES_KEPT;
+  if (!dist_vectors_agree_p (ddr, *varies))
+    return FREE_LOOP_DISTANCES_DISAGREE;
+  if (nfree == 1 && free_idx < first_varying)
+    return FREE_LOOP_DISTANCES_KEPT;
+  if (nfree > 1)
+    return FREE_LOOP_DISTANCES_LOST;
+
+  unsigned j;
+  lambda_vector v;
+  FOR_EACH_VEC_ELT (DDR_DIST_VECTS (ddr), j, v)
+    for (unsigned i = 0; i < n; i++)
+      if ((*varies)[i] && v[i] != 0)
+	return FREE_LOOP_DISTANCES_LOST;
+  return FREE_LOOP_DISTANCES_KEPT;
+}
+
+/* Add the distance vectors of DDR that its free loops FREE_LOOPS miss,
+   when its vectors agree in the loops the subscripts constrain: every
+   lexicographically positive vector with the distances of the first
+   vector, or their opposite, in the other loops and -1, 0 or 1 in each
+   free loop.  That is not possible when the bases differ and the objects
+   vary in the nest; return false then, when there is no vector to start
+   from, or as soon as more than 32 vectors would be needed.  */
+
+static bool
+add_free_loop_distances (struct data_dependence_relation *ddr,
+			 const vec<bool> &free_loops)
+{
+  if ((DDR_COULD_BE_INDEPENDENT_P (ddr) && !DDR_OBJECT_A (ddr))
+      || DDR_NUM_DIST_VECTS (ddr) == 0)
+    return false;
+  unsigned n = DDR_NB_LOOPS (ddr), nfree = 0, ncomb = 1;
+  for (bool f : free_loops)
+    if (f)
+      {
+	nfree++;
+	ncomb *= 3;
+      }
+  if (nfree > 3)
+    return false;
+
+  lambda_vector first = DDR_DIST_VECT (ddr, 0);
+  for (int sign = 1; sign >= -1; sign -= 2)
+    for (unsigned c = 0; c < ncomb; c++)
+      {
+	lambda_vector v = lambda_vector_new (n);
+	for (unsigned i = 0, rest = c; i < n; i++)
+	  if (free_loops[i])
+	    {
+	      v[i] = (int) (rest % 3) - 1;
+	      rest /= 3;
+	    }
+	  else
+	    v[i] = sign * first[i];
+	if (lambda_vector_lexico_pos (v, n))
+	  {
+	    save_dist_v (ddr, v);
+	    if (DDR_NUM_DIST_VECTS (ddr) > 32)
+	      return false;
+	  }
+      }
+  return true;
+}
+
 /* Computes the conflicting iterations in LOOP_NEST, and initialize DDR.  */
 
 static void
@@ -5750,6 +5940,21 @@ subscript_dependence_tester (struct data_dependence_relation *ddr,
   compute_subscript_distance (ddr);
   if (build_classic_dist_vector (ddr, loop_nest))
     {
+      unsigned n = DDR_NB_LOOPS (ddr);
+      auto_vec<bool, 8> free_loops (n), varies (n);
+      enum free_loop_distances lost
+	= check_free_loop_distances (ddr, &free_loops, &varies);
+      if (lost == FREE_LOOP_DISTANCES_DISAGREE
+	  || (lost == FREE_LOOP_DISTANCES_LOST
+	      && !add_free_loop_distances (ddr, free_loops)))
+	{
+	  if (dump_file && (dump_flags & TDF_DETAILS))
+	    fprintf (dump_file, "(distance vectors miss a free loop)\n");
+	  DDR_ARE_DEPENDENT (ddr) = chrec_dont_know;
+	  DDR_DIST_VECTS (ddr).release ();
+	  return;
+	}
+
       if (dump_file && (dump_flags & TDF_DETAILS))
 	{
 	  unsigned i;
@@ -5952,6 +6157,7 @@ get_references_in_stmt (gimple *stmt, vec<data_ref_loc, va_heap> *references)
 	      break;
 	    }
 	  case IFN_MASK_LOAD:
+	  case IFN_MASK_FF_HSSR_LOAD:
 	  case IFN_MASK_STORE:
 	  break;
 	  case IFN_MASK_CALL:
@@ -6009,6 +6215,7 @@ get_references_in_stmt (gimple *stmt, vec<data_ref_loc, va_heap> *references)
 	switch (gimple_call_internal_fn (stmt))
 	  {
 	  case IFN_MASK_LOAD:
+	  case IFN_MASK_FF_HSSR_LOAD:
 	    if (gimple_call_lhs (stmt) == NULL_TREE)
 	      break;
 	    ref.is_read = true;

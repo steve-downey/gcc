@@ -6,7 +6,7 @@
  *                                                                          *
  *                          C Implementation File                           *
  *                                                                          *
- *          Copyright (C) 1992-2026, Free Software Foundation, Inc.         *
+ *         Copyright (C) 1992-2026, Free Software Foundation, Inc.          *
  *                                                                          *
  * GNAT is free software;  you can  redistribute it  and/or modify it under *
  * terms of the  GNU General Public License as published  by the Free Soft- *
@@ -4629,7 +4629,8 @@ update_pointer_to (tree old_type, tree new_type)
      initial set, and will often end up with OLD_TYPE == NEW_TYPE then.  */
   new_type
     = build_qualified_type (new_type,
-			    TYPE_QUALS (old_type) | TYPE_QUALS (new_type));
+			    ada_type_quals (old_type)
+			    | ada_type_quals (new_type));
 
   /* If old type and new type are identical, there is nothing to do.  */
   if (old_type == new_type)
@@ -6164,6 +6165,19 @@ unchecked_convert (tree type, tree expr, bool notrunc_p)
       return unchecked_convert (type, expr, notrunc_p);
     }
 
+  /* If we are converting the result of a binary operation to an array type,
+     create a temporary to hold the result and convert the temporary.  This
+     will avoid problems downstream when slices of the array are taken.  */
+  else if (!AGGREGATE_TYPE_P (etype)
+	   && code == ARRAY_TYPE
+	   && (tem = remove_conversions (expr, false))
+	   && BINARY_CLASS_P (tem))
+    {
+      expr = build1 (SAVE_EXPR, etype, expr);
+      TREE_SIDE_EFFECTS (expr) = 1;
+      return unchecked_convert (type, expr, notrunc_p);
+    }
+
   /* If we are converting a string constant to a pointer to character, make
      sure that the string is not folded into an integer constant.  */
   else if (TREE_CODE (expr) == STRING_CST
@@ -7424,6 +7438,15 @@ ada_handle_simd_attribute (tree *node, tree name, tree args, int,
     {
       tree t = get_identifier ("omp declare simd");
       tree attr = NULL_TREE;
+
+      /* The SIMD version of floating-point elementary functions does not
+	 generally abide by the same requirements as the default one.  */
+      if (!flag_unsafe_math_optimizations)
+	{
+	  *no_add_attrs = true;
+	  return NULL_TREE;
+	}
+
       if (args)
 	{
 	  tree id = TREE_VALUE (args);
