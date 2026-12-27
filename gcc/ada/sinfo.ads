@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -2255,8 +2255,11 @@ package Sinfo is
    --    to the expander.
 
    --  Selector_Name
-   --    Present in N_Expanded_Name N_Selected_Component,
-   --    N_Generic_Association, and N_Parameter_Association nodes.
+   --    Present in N_Expanded_Name and N_Selected_Component nodes, where it
+   --    references a name that denotes an entity declared in the prefix, as
+   --    well as in N_Generic_Association and N_Parameter_Association nodes,
+   --    where it references a name that denotes a formal parameter of the
+   --    generic unit or callable entity.
 
    --  Shift_Count_OK
    --    A flag present in shift nodes to indicate that the shift count is
@@ -4207,7 +4210,7 @@ package Sinfo is
       --  At most one of (Defining_Identifier, Iterator_Specification)
       --  is present at a time, in which case the other one is empty.
       --  The Reverse_Present flag is present for cases where semantic analysis
-      --  later changes the association to have an N_Iterator_Specification
+      --  later changes the association to have an Iterator_Specification
       --  rather than a Defining_Identifier (due to the "discrete choice"
       --  being resolved as an iterator name), and needs to set that flag on
       --  the N_Iterator_Specification node.

@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -31,6 +31,7 @@ with Elists;         use Elists;
 with Errid;          use Errid;
 with Errout;         use Errout;
 with Expander;       use Expander;
+with Exp_Aggr;       use Exp_Aggr;
 with Exp_Tss;        use Exp_Tss;
 with Exp_Util;       use Exp_Util;
 with Freeze;         use Freeze;
@@ -776,7 +777,6 @@ package body Sem_Aggr is
       Set_Size_Known_At_Compile_Time
         (Itype,
          Is_Fully_Positional
-           and then Comes_From_Source (N)
            and then Size_Known_At_Compile_Time (Component_Type (Typ)));
 
       --  We always need a freeze node for a packed array subtype, so that we
@@ -2064,18 +2064,23 @@ package body Sem_Aggr is
             --  verify legality. We use a copy because the expression will be
             --  analyzed anew when the enclosing aggregate is expanded and the
             --  construct is rewritten as a loop with a new iteration variable.
+            --  However, we need to preanalyze the expression itself inside a
+            --  generic to be able to capture global references present in it.
             --  This does not apply to SPARK mode, where expansion is skipped.
 
             --  If the parent is a component association, we also temporarily
             --  point its Expression field to the copy, because analysis may
             --  expect this invariant to hold.
 
-            if Iterated_Expr and then not GNATprove_Mode then
+            if Iterated_Expr
+              and then not Inside_A_Generic
+              and then not GNATprove_Mode
+            then
                declare
                   In_Assoc : constant Boolean :=
                     Nkind (Parent (Expr)) in N_Component_Association
                                            | N_Iterated_Component_Association;
-                  New_Expr : constant Node_Id := Copy_Separate_Tree (Expr);
+                  New_Expr : constant Node_Id := New_Copy_Tree (Expr);
 
                begin
                   Set_Parent (New_Expr, Parent (Expr));
@@ -2186,6 +2191,10 @@ package body Sem_Aggr is
 
          if Present (Iterator_Specification (N)) then
             Preanalyze (Iterator_Specification (N));
+
+         elsif Reverse_Present (N) then
+            Error_Msg_N ("REVERSE not allowed for a choice list", N);
+            return Failure;
 
          --  Otherwise, analyze discrete choices and make the index visible
 
@@ -2558,18 +2567,8 @@ package body Sem_Aggr is
                      Choice : constant Node_Id :=
                        First (Discrete_Choices (Assoc));
                      Copy   : Node_Id;
+
                   begin
-
-                     --  A copy of Choice is made before it's analyzed,
-                     --  to preserve prefixed calls in their original form,
-                     --  because otherwise the analysis of Choice can transform
-                     --  such calls to normal form, and the later analysis of
-                     --  the iterator_specification created below may trigger
-                     --  an error on the call (in the case where the function
-                     --  is not directly visible).
-
-                     Copy := Copy_Separate_Tree (Choice);
-
                      --  This is an association with a Defining_Identifier and
                      --  Discrete_Choice_List, but if the latter has a single
                      --  choice denoting an object (including a function call)
@@ -2578,6 +2577,16 @@ package body Sem_Aggr is
                      --  association accordingly.
 
                      if No (Next (Choice)) then
+                        --  A copy of Choice is made before it's analyzed,
+                        --  to preserve prefixed calls in their original form,
+                        --  because otherwise the analysis can transform such
+                        --  calls to normal form, and the later analysis of the
+                        --  iterator_specification created below may trigger an
+                        --  error on the call (in the case where the function
+                        --  is not directly visible).
+
+                        Copy := Copy_Separate_Tree (Choice);
+
                         Analyze (Choice);
 
                         if Is_Object_Reference (Choice)
@@ -4512,12 +4521,18 @@ package body Sem_Aggr is
 
                Enter_Name (Id);
 
-               --  Analyze a copy of the expression, to verify legality. We use
-               --  a copy because the expression will be analyzed anew when the
-               --  enclosing aggregate is expanded, and the construct is
-               --  rewritten as a loop with a new index variable.
+               --  Preanalyze a copy of the expression to verify legality. We
+               --  use a copy because the expression will be analyzed anew when
+               --  the enclosing aggregate is expanded and the construct is
+               --  rewritten as a loop with a new iteration variable. However,
+               --  we need to preanalyze the expression itself inside a generic
+               --  to be able to capture global references present in it.
 
-               Expr := Copy_Separate_Tree (Expression (Assoc));
+               if Inside_A_Generic then
+                  Expr := Expression (Assoc);
+               else
+                  Expr := New_Copy_Tree (Expression (Assoc));
+               end if;
                Set_Parent (Expr, Assoc);
                Preanalyze_And_Resolve (Expr, Component_Type (Typ));
                End_Scope;
@@ -5507,10 +5522,10 @@ package body Sem_Aggr is
       --  ancestor part.
       --
       --  If the aggregate is in a context with expansion delayed, it will be
-      --  reanalyzed. The inherited discriminant values must not be reinserted
-      --  in the component list to prevent spurious errors, but they must be
-      --  present on first analysis to build the proper subtype indications.
-      --  The flag Inherited_Discriminant is used to prevent the re-insertion.
+      --  reanalyzed. The inherited discriminant values must not be present in
+      --  the component list the second time to prevent spurious errors and,
+      --  therefore, need to be removed at the end of the first processing.
+      --  The flag Inherited_Discriminant is used to implement this scheme.
 
       function Find_Private_Ancestor (Typ : Entity_Id) return Entity_Id;
       --  AI05-0115: Find earlier ancestor in the derivation chain that is
@@ -5599,38 +5614,18 @@ package body Sem_Aggr is
       --------------------------
 
       function Discriminant_Present (Input_Discr : Entity_Id) return Boolean is
-         Regular_Aggr : constant Boolean := Nkind (N) /= N_Extension_Aggregate;
-
+         Ancestor           : Node_Id;
          Ancestor_Is_Subtyp : Boolean;
-
-         Loc : Source_Ptr;
-
-         Ancestor     : Node_Id;
-         Ancestor_Typ : Entity_Id;
-         Comp_Assoc   : Node_Id;
-         Discr        : Entity_Id;
-         Discr_Expr   : Node_Id;
-         Discr_Val    : Elmt_Id := No_Elmt;
-         Orig_Discr   : Entity_Id;
+         Ancestor_Typ       : Entity_Id;
+         Discr              : Entity_Id;
+         Discr_Expr         : Node_Id;
+         Discr_Val          : Elmt_Id;
+         Loc                : Source_Ptr;
+         Orig_Discr         : Entity_Id;
 
       begin
-         if Regular_Aggr then
+         if Nkind (N) /= N_Extension_Aggregate then
             return True;
-         end if;
-
-         --  Check whether inherited discriminant values have already been
-         --  inserted in the aggregate. This will be the case if we are
-         --  re-analyzing an aggregate whose expansion was delayed.
-
-         if Present (Component_Associations (N)) then
-            Comp_Assoc := First (Component_Associations (N));
-            while Present (Comp_Assoc) loop
-               if Inherited_Discriminant (Comp_Assoc) then
-                  return True;
-               end if;
-
-               Next (Comp_Assoc);
-            end loop;
          end if;
 
          Ancestor     := Ancestor_Part (N);
@@ -5922,33 +5917,6 @@ package body Sem_Aggr is
       -----------------------
 
       procedure Resolve_Aggr_Expr (Expr : Node_Id; Component : Entity_Id) is
-         function Has_Expansion_Delayed (Expr : Node_Id) return Boolean;
-         --  If the expression is an aggregate (possibly qualified) then its
-         --  expansion is delayed until the enclosing aggregate is expanded
-         --  into assignments. In that case, do not generate checks on the
-         --  expression, because they will be generated later, and will other-
-         --  wise force a copy (to remove side effects) that would leave a
-         --  dynamic-sized aggregate in the code, something that gigi cannot
-         --  handle.
-
-         ---------------------------
-         -- Has_Expansion_Delayed --
-         ---------------------------
-
-         function Has_Expansion_Delayed (Expr : Node_Id) return Boolean is
-         begin
-            return
-               (Nkind (Expr) in N_Aggregate | N_Extension_Aggregate
-                 and then Present (Etype (Expr))
-                 and then Is_Record_Type (Etype (Expr))
-                 and then Expansion_Delayed (Expr))
-              or else
-                (Nkind (Expr) = N_Qualified_Expression
-                  and then Has_Expansion_Delayed (Expression (Expr)));
-         end Has_Expansion_Delayed;
-
-         --  Local variables
-
          Expr_Type : Entity_Id := Empty;
          New_C     : Entity_Id := Component;
          New_Expr  : Node_Id;
@@ -6063,17 +6031,30 @@ package body Sem_Aggr is
             Error_Msg_N ("dynamically tagged expression not allowed", Expr);
          end if;
 
-         if not Has_Expansion_Delayed (Expr) then
+         --  If the expression is a (qualified) delayed aggregate, then its
+         --  expansion is delayed until the enclosing aggregate is expanded
+         --  into assignments. In that case, do not generate checks on the
+         --  expression, because they will be generated later, and will other-
+         --  wise force a copy (to remove side effects) that would leave a
+         --  dynamic-sized aggregate in the code, something that gigi cannot
+         --  handle.
+
+         if Is_Delayed_Aggregate (Expr)
+           and then Is_Record_Type (Expr_Type)
+         then
+            null;
+         else
             Aggregate_Constraint_Checks (Expr, Expr_Type);
          end if;
 
-         --  If an aggregate component has a type with predicates, an explicit
-         --  predicate check must be applied, as for an assignment statement,
-         --  because the aggregate might not be expanded into individual
-         --  component assignments.
+         --  If a component has a type with predicates, a predicate check must
+         --  be applied to the expression now, as for an assignment statement,
+         --  because the aggregate might not be expanded into component-wise
+         --  assignments, except for a conditional expression whose expansion
+         --  is delayed, which forces component-wise handling (see Exp_Aggr).
 
          if Has_Predicates (Expr_Type)
-           and then Analyzed (Expr)
+           and then not Is_Delayed_Conditional_Expression (Expr)
          then
             Apply_Predicate_Check (Expr, Expr_Type);
          end if;
@@ -6982,7 +6963,24 @@ package body Sem_Aggr is
       Step_8 : declare
          New_Aggregate : constant Node_Id := New_Copy (N);
 
+         Assoc      : Node_Id;
+         Next_Assoc : Node_Id;
+
       begin
+         --  If this is an extension aggregate, remove the inherited
+         --  discriminants from the list in case it is reanalyzed.
+
+         if Nkind (N) = N_Extension_Aggregate then
+            Assoc := First (New_Assoc_List);
+            while Present (Assoc) loop
+               Next_Assoc := Next (Assoc);
+               if Inherited_Discriminant (Assoc) then
+                  Remove (Assoc);
+               end if;
+               Assoc := Next_Assoc;
+            end loop;
+         end if;
+
          Set_Expressions            (New_Aggregate, No_List);
          Set_Etype                  (New_Aggregate, Etype (N));
          Set_Component_Associations (New_Aggregate, New_Assoc_List);

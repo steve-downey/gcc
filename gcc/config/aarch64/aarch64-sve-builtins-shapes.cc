@@ -112,6 +112,7 @@ apply_predication (function_instance &instance, tree return_type,
    f[01]   - a floating-point type with the same width as type suffix 0 or 1
    B       - bfloat16_t
    c       - a predicate-as-counter
+   d<elt>  - a double-width version of <elt>
    h<elt>  - a half-sized version of <elt>
    M       - mfloat8_t
    p       - a predicate (represented as TYPE_SUFFIX_b)
@@ -168,6 +169,13 @@ parse_element_type (const function_instance &instance, const char *&format)
 			       type_suffixes[suffix].element_bits / 4);
     }
 
+  if (ch == 'd')
+    {
+      type_suffix_index suffix = parse_element_type (instance, format);
+      return find_type_suffix (type_suffixes[suffix].tclass,
+			       type_suffixes[suffix].element_bits * 2);
+    }
+
   if (ch == 'h')
     {
       type_suffix_index suffix = parse_element_type (instance, format);
@@ -202,11 +210,15 @@ parse_element_type (const function_instance &instance, const char *&format)
    t<elt>  - a vector or tuple type with given element suffix [*1]
    T<elt>  - a vector or tuple type with given element suffix [*2]
    u<elt>  - a vector or tuple type with given element suffix [*3]
+   m<elt>  - a vector or tuple type with given element suffix [*4]
+   p<elt>  - a vector or tuple type with given element suffix [*5]
    v<elt>  - a vector with the given element suffix
    D<elt>  - a 64 bit neon vector
    Q<elt>  - a 128 bit neon vector
    D<elt>x<n>  - an n-tuple of 64 bit neon vectors
    Q<elt>x<n>  - an n-tuple of 128 bit neon vectors
+   D<elt>xt    - a tuple of 64 bit neon vectors [*6]
+   Q<elt>xt    - a tuple of 128 bit neon vectors [*6]
 
    where <elt> has the format described above parse_element_type
 
@@ -214,6 +226,9 @@ parse_element_type (const function_instance &instance, const char *&format)
 	be a tuple, and if so, how many vectors it should contain.
    [*2] same as for [*1], but the tuple contains half as many vectors.
    [*3] same as for [*1], but the tuple contains twice as many vectors.
+   [*4] same as for [*1], but the tuple contains one fewer vector.
+   [*5] same as for [*1], but the tuple contains one more vector.
+   [*6] the vectors_per_tuple function indicates how many vectors are in the tuple.
 */
 static tree
 parse_type (const function_instance &instance, const char *&format)
@@ -317,6 +332,24 @@ parse_type (const function_instance &instance, const char *&format)
       return acle_vector_types[num_vectors - 1][vector_type];
     }
 
+  if (ch == 'm')
+    {
+      type_suffix_index suffix = parse_element_type (instance, format);
+      vector_type_index vector_type = type_suffixes[suffix].vector_type;
+      unsigned int num_vectors = instance.vectors_per_tuple ();
+      gcc_assert (num_vectors > 1);
+      return acle_vector_types[num_vectors - 2][vector_type];
+    }
+
+  if (ch == 'p')
+    {
+      type_suffix_index suffix = parse_element_type (instance, format);
+      vector_type_index vector_type = type_suffixes[suffix].vector_type;
+      unsigned int num_vectors = instance.vectors_per_tuple ();
+      gcc_assert (num_vectors < 4);
+      return acle_vector_types[num_vectors][vector_type];
+    }
+
   if (ch == 'v')
     {
       type_suffix_index suffix = parse_element_type (instance, format);
@@ -334,8 +367,13 @@ parse_type (const function_instance &instance, const char *&format)
 	{
 	  int ch = format[1];
 	  format += 2;
-	  gcc_assert (IN_RANGE (ch, '1', '4'));
-	  num_vectors = ch - '0';
+	  if (ch == 't')
+	    num_vectors = instance.vectors_per_tuple ();
+	  else
+	    {
+	      gcc_assert (IN_RANGE (ch, '1', '4'));
+	      num_vectors = ch - '0';
+	    }
 	}
       return num_vectors == 1
 	       ? aarch64_simd_types_trees[neon_index].itype
@@ -970,7 +1008,7 @@ struct load_ext_gather_base : public overloaded_base<1>
    where the final argument is a constant index, the instruction divides
    the vector argument in BITS-bit quantities.  */
 template<unsigned int BITS>
-struct luti_base : public overloaded_base<0>
+struct luti_lane_base : public overloaded_base<0>
 {
   bool explicit_group_suffix_p () const override { return false; }
 
@@ -1003,13 +1041,45 @@ struct luti_base : public overloaded_base<0>
   }
 };
 
-/* Specializations for 2-bit and 4-bit indices.  */
-using luti2_def = luti_base<2>;
-SHAPE (luti2);
+/* Specializations for 2-bit, 4-bit and 6-bit indices.  */
+using luti2_lane_def = luti_lane_base<2>;
+SHAPE (luti2_lane);
 
-using luti4_def = luti_base<4>;
-SHAPE (luti4);
+using luti4_lane_def = luti_lane_base<4>;
+SHAPE (luti4_lane);
 
+using luti6_lane_def = luti_lane_base<6>;
+SHAPE (luti6_lane);
+
+/* sv<v0>_t svluti6[_<t0>](sv<t0>x2_t, svuint8_t)
+
+   note the final argument is not a constant index, the instruction divides
+   the vector argument in 6-bit quantities.  */
+struct luti6_def : public overloaded_base<0>
+{
+  bool explicit_group_suffix_p () const override { return false; }
+
+  void
+  build (function_builder &b, const function_group_info &group) const override
+  {
+    /* Format: return type, table vector, indices vector.  */
+    b.add_overloaded_functions (group, MODE_none);
+    build_all (b, "v0,t0,vu8", group, MODE_none);
+  }
+
+  tree
+  resolve (function_resolver &r) const override
+  {
+    sve_type type;
+    if (!r.check_num_arguments (2)
+	|| !(type = r.infer_sve_type (0))
+	|| !r.require_vector_type (1, VECTOR_TYPE_svuint8_t))
+      return error_mark_node;
+
+    return r.resolve_to (r.mode_suffix_id, type);
+  }
+};
+SHAPE (luti6);
 
 /* sv<t0>x<g>_t svfoo_t0_g(uint64_t, svuint8_t, uint64_t)
 
@@ -1051,6 +1121,126 @@ template <unsigned int BITS> struct luti_zt_base : public nonoverloaded_base
     return c.require_immediate_range (0, 0, 0);
   }
 };
+
+/* svint16x4_t svluti6_lane_s16_x4_<t0>_x2_u8_x2 (sv<t0>_x2_t table,
+						  svuint8x2_t indices,
+						  uint64_t imm_idx) __arm_streaming;
+   svint16x4_t svluti6_lane_s16_x4_<t0>_x2_u8_x3 (sv<t0>_x2_t table,
+						  svuint8x3_t indices,
+						  uint64_t imm_idx) __arm_streaming;
+*/
+
+struct luti6_lane_sme_def : public overloaded_base<1>
+{
+  bool
+  explicit_group_suffix_p () const override
+  {
+    return false;
+  }
+
+  void
+  append_type_and_group_suffixes (function_builder &b, const function_instance &instance,
+				  bool overloaded_p) const override
+  {
+    b.append_name (instance.type_suffix (0).string);
+    b.append_name ("_x4");
+
+    if (!overloaded_p)
+      {
+	b.append_name (instance.type_suffix (0).string);
+	b.append_name ("_x2_u8");
+	b.append_name (instance.group_suffix ().string);
+      }
+  }
+
+  void
+  build (function_builder &b, const function_group_info &group) const override
+  {
+    /* Format: return type, table vector, indices vector, immediate value.  */
+    b.add_overloaded_functions (group, MODE_none);
+    for (unsigned int ti = 0;
+	 ti == 0 || group.types[ti][0] != NUM_TYPE_SUFFIXES; ++ti)
+      {
+	/* The x23 group list has x2 at index 0 and x3 at index 1.  ti loops over
+	   the possible types: u16, s16, f16, bf16.  */
+	build_one (b, "u0,t0,tu8,su64", group, MODE_none, ti, 0, 0, false);
+	build_one (b, "p0,m0,tu8,su64", group, MODE_none, ti, 1, 0, false);
+      }
+  }
+
+  bool
+  check (function_checker &c) const override
+  {
+    return c.require_immediate_range (2, 0, 1);
+  }
+
+  tree
+  resolve (function_resolver &r) const override
+  {
+    if (!r.check_num_arguments (3))
+      return error_mark_node;
+
+    sve_type table = r.infer_sve_type (0);
+    if (!table)
+      return error_mark_node;
+
+    if (table.type != r.type_suffix_ids[0])
+      {
+	r.report_no_such_form (table);
+	return error_mark_node;
+      }
+
+    if (table.num_vectors != 2)
+      {
+	r.report_incorrect_num_vectors (0, table, 2);
+	return error_mark_node;
+      }
+
+    if (!r.require_scalar_type (2, "uint64_t"))
+      return error_mark_node;
+
+    sve_type indices = r.infer_sve_type (1);
+    if (!indices)
+      return error_mark_node;
+
+    if (indices.type != aarch64_acle::TYPE_SUFFIX_u8
+	|| (indices.num_vectors != 2 && indices.num_vectors != 3))
+      {
+	r.report_no_such_form (indices);
+	return error_mark_node;
+      }
+
+    return r.resolve_to (r.mode_suffix_id, table.type, indices.type,
+			 NUM_TYPE_SUFFIXES,
+			 indices.num_vectors == 2 ? GROUP_x2 : GROUP_x3);
+  }
+};
+
+SHAPE (luti6_lane_sme);
+
+struct luti6_zt_def : public nonoverloaded_base
+{
+  void
+  build (function_builder &b, const function_group_info &group) const override
+  {
+    for (unsigned int ti = 0;
+	 ti == 0 || group.types[ti][0] != NUM_TYPE_SUFFIXES; ++ti)
+      {
+	/* The x14 group list has x1 at index 0 and x4 at index 1.  ti loops over
+	   the possible types: u8, s8, mf8.  */
+	build_one (b, "v0,su64,vu8", group, MODE_none, ti, 0, 0, true);
+	build_one (b, "t0,su64,mu8", group, MODE_none, ti, 1, 0, true);
+      }
+  }
+
+  bool
+  check (function_checker &c) const override
+  {
+    return c.require_immediate_range (0, 0, 0);
+  }
+};
+
+SHAPE (luti6_zt);
 
 /* sv<t0>_t svfoo[_t0](sv<t0>_t, sv<t0:quarter>_t,
 		       sv<t0:quarter>_t)  (for integer t0)
@@ -4984,6 +5174,45 @@ struct ternary_uintq_intq_opt_n_def
   }
 };
 SHAPE (ternary_uintq_intq_opt_n);
+
+/* void svfoo_t0[_t1_t2](uint64_t, sv<t1>x2_t, sv<t2>_t, svuint8_t, uint64_t)
+   where the first argument is a ZA tile.
+   and the fifth argument is a control index (0-3)  */
+struct ternary_za_uint_dual_single_def : public overloaded_base<1>
+{
+  void
+  build (function_builder &b, const function_group_info &group) const override
+  {
+    b.add_overloaded_functions (group, MODE_none);
+    build_all (b, "_,su64,u1,v2,vu8,su64", group, MODE_none);
+  }
+
+  bool
+  check (function_checker &c) const override
+  {
+    return (c.require_immediate_range (0, 0, c.num_za_tiles () - 1)
+	    && c.require_immediate_range (4, 0, 3));
+  }
+
+  tree
+  resolve (function_resolver &r) const override
+  {
+    sve_type type1;
+    type_suffix_index type2;
+    if (!r.check_num_arguments (r.fpm_mode == FPM_set ? 6: 5)
+	|| !r.require_integer_immediate (0)
+	|| (type1 = r.infer_vector_or_tuple_type (1, 2)) == NUM_TYPE_SUFFIXES
+	|| (type2 = r.infer_vector_type (2)) == NUM_TYPE_SUFFIXES
+	|| !r.require_vector_type (3, VECTOR_TYPE_svuint8_t)
+	|| !r.require_integer_immediate (4)
+	|| (r.fpm_mode == FPM_set && !r.require_scalar_type (5, "uint64_t")))
+      return error_mark_node;
+
+    return r.resolve_to (r.mode_suffix_id, r.type_suffix_ids[0],
+			 type1.type, type2);
+  }
+};
+SHAPE (ternary_za_uint_dual_single);
 
 /* svbool_t svfoo[_<t0>](sv<t0>_t, sv<t0>_t, uint64_t)
 

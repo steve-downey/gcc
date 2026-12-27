@@ -118,6 +118,9 @@ boz_args_check(gfc_expr *i, gfc_expr *j)
 static bool
 is_boz_constant (gfc_expr *a)
 {
+  if (a->expr_type != EXPR_CONSTANT && a->ts.type == BT_BOZ)
+    gfc_simplify_expr (a, 0);
+
   if (a->expr_type != EXPR_CONSTANT)
     {
       gfc_error ("Invalid use of BOZ literal constant at %L", &a->where);
@@ -208,7 +211,7 @@ hex2bin(int nbits, char *hex)
 static void
 bin2real (gfc_expr *x, int kind)
 {
-  char buf[114], *sp;
+  char buf[114], *sp, *sp0;
   int b, i, ie, t, w;
   bool sgn;
   mpz_t em;
@@ -231,6 +234,9 @@ bin2real (gfc_expr *x, int kind)
   else
     sp = x->boz.str;
 
+  /* Remember start of pattern.  */
+  sp0 = sp;
+
   /* Extract sign bit. */
   sgn = *sp != '0';
 
@@ -247,11 +253,14 @@ bin2real (gfc_expr *x, int kind)
 
   sp += w;		/* Set to first digit in significand. */
   b = (1 << w) - 1;
-  if ((i == 0 && ie == b) || (i == 1 && ie == b)
-      || ((i == 2 || i == 3) && ie == b))
+  if (ie == b)
     {
+      /* IEEE Infinity or NaN.  */
       bool zeros = true;
-      if (i == 2) sp++;
+
+      /* Significand of 80-bit extended precision distinguishes between
+	 pseudo-infinity/NaN values and regular ones.  Ignore for now.  */
+      if (kind == 10) sp++;
       for (; *sp; sp++)
 	{
 	  if (*sp != '0')
@@ -268,12 +277,29 @@ bin2real (gfc_expr *x, int kind)
     }
   else
     {
-      if (i == 2)
-	strncpy (buf, sp, t + 1);
+      if (kind == 10)
+	{
+	  /* 80-bit extended precision with explicit significand.  */
+	  strncpy (buf, sp, t + 1);
+	  /* x86 subnormal (significand '0') and pseudo-subnormal ('1') numbers
+	     need a shift of the exponent by 1.  For examples see:
+	     https://en.wikipedia.org/wiki/Extended_precision#Examples .  */
+	  if (ie == 0 && gfc_real_kinds[i].min_exponent == -16381)
+	    ie = 1;
+	}
       else
 	{
-	  /* Significand with hidden bit. */
- 	  buf[0] = '1';
+	  if (ie == 0)
+	    {
+	      /* IEEE higher precision subnormal number.  */
+	      buf[0] = '0';
+	      ie = 1;
+	    }
+	  else
+	    {
+	      /* Significand with hidden bit. */
+	      buf[0] = '1';
+	    }
 	  strncpy (&buf[1], sp, t);
 	}
 
@@ -286,6 +312,12 @@ bin2real (gfc_expr *x, int kind)
    if (sgn) mpfr_neg (x->value.real, x->value.real, GFC_RND_MODE);
 
    mpz_clear (em);
+
+   if (x->boz.rdx == 16 || x->boz.rdx == 8)
+     free (sp0);
+
+   free (x->boz.str);
+   x->boz.str = NULL;
 }
 
 
@@ -1027,6 +1059,15 @@ same_type_check (gfc_expr *e, int n, gfc_expr *f, int m, bool assoc = false)
 	fts = &f->symtree->n.sym->ts;
     }
 
+  /* Prevent same-type-checks to succeed for Hollerith.  */
+  if (ets->type == BT_HOLLERITH && fts->type == BT_HOLLERITH)
+    {
+      gfc_error ("Arguments of %qs intrinsic at %L and %L cannot both be "
+		 "Hollerith constants", gfc_current_intrinsic,
+		 &e->where, &f->where);
+      return false;
+    }
+
   if (gfc_compare_types (ets, fts))
     return true;
 
@@ -1080,7 +1121,7 @@ allocatable_check (gfc_expr *e, int n)
 {
   symbol_attribute attr;
 
-  attr = gfc_variable_attr (e, NULL);
+  attr = gfc_variable_attr (e);
   if (!attr.allocatable
      || (attr.associate_var && !attr.select_rank_temporary))
     {
@@ -1134,6 +1175,21 @@ check_minrange4 (gfc_expr *e, int n)
 
   gfc_error ("%qs argument of %qs intrinsic at %L must have "
 	     "a decimal exponent range of at least four",
+	     gfc_current_intrinsic_arg[n]->name,
+	     gfc_current_intrinsic, &e->where);
+  return false;
+}
+
+
+/* Check if an argument is not a coindexed variable.  */
+
+static bool
+check_not_coindexed (gfc_expr *e, int n)
+{
+  if (!gfc_is_coindexed (e))
+    return true;
+
+  gfc_error ("%qs argument of %qs intrinsic at %L shall not be coindexed",
 	     gfc_current_intrinsic_arg[n]->name,
 	     gfc_current_intrinsic, &e->where);
   return false;
@@ -1610,6 +1666,19 @@ gfc_check_x_yd (gfc_expr *x, gfc_expr *y)
     return false;
 
   return true;
+}
+
+static bool
+gfc_invalid_hollerith_arg (gfc_expr *x)
+{
+  if (x->ts.type == BT_HOLLERITH)
+    {
+      gfc_error ("Hollerith constant at %L is not permitted as "
+		 "actual argument to %qs intrinsic function", &x->where,
+		 gfc_current_intrinsic);
+      return true;
+    }
+  return false;
 }
 
 bool
@@ -2812,6 +2881,9 @@ gfc_check_cshift (gfc_expr *array, gfc_expr *shift, gfc_expr *dim)
   if (!array_check (array, 0))
     return false;
 
+  if (gfc_invalid_hollerith_arg (array))
+    return false;
+
   if (!type_check (shift, 1, BT_INTEGER))
     return false;
 
@@ -3119,6 +3191,9 @@ gfc_check_eoshift (gfc_expr *array, gfc_expr *shift, gfc_expr *boundary,
   int d;
 
   if (!array_check (array, 0))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (array))
     return false;
 
   if (!type_check (shift, 1, BT_INTEGER))
@@ -4671,6 +4746,10 @@ gfc_check_merge (gfc_expr *tsource, gfc_expr *fsource, gfc_expr *mask)
   if (gfc_invalid_null_arg (fsource))
     return false;
 
+  if (gfc_invalid_hollerith_arg (tsource)
+      || gfc_invalid_hollerith_arg (fsource))
+    return false;
+
   if (!same_type_check (tsource, 0, fsource, 1))
     return false;
 
@@ -4764,11 +4843,42 @@ gfc_check_move_alloc (gfc_expr *from, gfc_expr *to, gfc_expr *stat,
   struct sync_stat sync_stat = {stat, errmsg};
 
   if ((stat || errmsg)
-      && !gfc_notify_std (GFC_STD_F2008, "STAT= or ERRMSG= at %L not supported",
-			  &to->where))
+      && !gfc_notify_std (GFC_STD_F2018, "STAT= or ERRMSG= argument at %L",
+			  stat ? &stat->where : &errmsg->where))
     return false;
 
-  gfc_resolve_sync_stat (&sync_stat);
+  if (stat)
+    {
+      if (!type_check (stat, 2, BT_INTEGER) || !scalar_check (stat, 2))
+	return false;
+      if (!check_minrange4 (stat, 2))
+	return false;
+      if (!variable_check (stat, 2, false))
+	return false;
+      if (!check_not_coindexed (stat, 2))
+	return false;
+      if (!gfc_check_vardef_context (stat, false, false, false,
+				     "argument 'STAT' with INTENT(OUT)"))
+	return false;
+    }
+
+  if (errmsg)
+    {
+      if (!type_check (errmsg, 3, BT_CHARACTER) || !scalar_check (errmsg, 3))
+	return false;
+      if (!kind_value_check (errmsg, 3, gfc_default_character_kind))
+	return false;
+      if (!variable_check (errmsg, 3, false))
+	return false;
+      if (!check_not_coindexed (errmsg, 3))
+	return false;
+      if (!gfc_check_vardef_context (errmsg, false, false, false,
+				     "argument 'ERRMSG' with INTENT(INOUT)"))
+	return false;
+    }
+
+  if (!gfc_resolve_sync_stat (&sync_stat))
+    return false;
 
   if (!variable_check (from, 0, false))
     return false;
@@ -4933,7 +5043,7 @@ gfc_check_null (gfc_expr *mold)
   if (!variable_check (mold, 0, true))
     return false;
 
-  attr = gfc_variable_attr (mold, NULL);
+  attr = gfc_variable_attr (mold);
 
   if (!attr.pointer && !attr.proc_pointer && !attr.allocatable)
     {
@@ -5008,6 +5118,9 @@ bool
 gfc_check_pack (gfc_expr *array, gfc_expr *mask, gfc_expr *vector)
 {
   if (!array_check (array, 0))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (array))
     return false;
 
   if (!type_check (mask, 1, BT_LOGICAL))
@@ -5361,6 +5474,9 @@ gfc_check_reshape (gfc_expr *source, gfc_expr *shape,
   bool shape_is_const;
 
   if (!array_check (source, 0))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (source))
     return false;
 
   if (!rank_check (shape, 1, 1))
@@ -5897,6 +6013,12 @@ is_c_interoperable (gfc_expr *expr, const char **msg, bool c_loc, bool c_f_ptr)
   if (expr->ts.type == BT_BOZ)
     {
       *msg = _("BOZ literal constant");
+      return false;
+    }
+
+  if (expr->ts.type == BT_HOLLERITH)
+    {
+      *msg = _("Hollerith constant");
       return false;
     }
 
@@ -6462,7 +6584,7 @@ gfc_check_c_funloc (gfc_expr *x)
 
   attr = gfc_expr_attr (x);
 
-  if (attr.function && !attr.proc_pointer && x->expr_type == EXPR_VARIABLE
+  if (!attr.proc_pointer && x->expr_type == EXPR_VARIABLE
       && x->symtree->n.sym == x->symtree->n.sym->result)
     for (gfc_namespace *ns = gfc_current_ns; ns; ns = ns->parent)
       if (x->symtree->n.sym == ns->proc_name)
@@ -6591,6 +6713,9 @@ bool
 gfc_check_spread (gfc_expr *source, gfc_expr *dim, gfc_expr *ncopies)
 {
   if (gfc_invalid_null_arg (source))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (source))
     return false;
 
   if (source->rank >= GFC_MAX_DIMENSIONS)
@@ -6895,10 +7020,54 @@ gfc_check_stat_sub (gfc_expr *name, gfc_expr *values, gfc_expr *status)
 }
 
 
-bool
-gfc_check_image_index (gfc_expr *coarray, gfc_expr *sub,
-		       gfc_expr *team_or_team_number)
+/* Check the TEAM and TEAM_NUMBER arguments of IMAGE_INDEX and NUM_IMAGES,
+   moving a positional INTEGER argument to TEAM_NUMBER.  N is the formal
+   index of TEAM.  */
+
+static bool
+check_team_or_team_number (gfc_actual_arglist *team_arg,
+			   gfc_actual_arglist *team_number_arg, int n)
 {
+  gfc_expr *team = team_arg->expr, *team_number = team_number_arg->expr;
+
+  if (team && team_number)
+    {
+      gfc_error ("%qs and %qs arguments of %qs intrinsic at %L are mutually "
+		 "exclusive", gfc_current_intrinsic_arg[n]->name,
+		 gfc_current_intrinsic_arg[n + 1]->name, gfc_current_intrinsic,
+		 &team->where);
+      return false;
+    }
+
+  if (team && !team_arg->name && team->ts.type == BT_INTEGER)
+    {
+      team_number_arg->expr = team;
+      team_arg->expr = NULL;
+      team_number = team;
+      team = NULL;
+    }
+
+  if (!team && !team_number)
+    return true;
+
+  if (!gfc_notify_std (GFC_STD_F2018,
+		       "%<team%> or %<team_number%> argument to %qs at %L",
+		       gfc_current_intrinsic,
+		       team ? &team->where : &team_number->where))
+    return false;
+
+  if (team)
+    return scalar_check (team, n) && team_type_check (team, n);
+
+  return type_check (team_number, n + 1, BT_INTEGER)
+	 && scalar_check (team_number, n + 1);
+}
+
+
+bool
+gfc_check_image_index (gfc_actual_arglist *args)
+{
+  gfc_expr *coarray = args->expr, *sub = args->next->expr;
   mpz_t nelems;
 
   if (flag_coarray == GFC_FCOARRAY_NONE)
@@ -6934,23 +7103,12 @@ gfc_check_image_index (gfc_expr *coarray, gfc_expr *sub,
       mpz_clear (nelems);
     }
 
-  if (team_or_team_number)
-    {
-      if (!type_check2 (team_or_team_number, 2, BT_DERIVED, BT_INTEGER)
-	  || !scalar_check (team_or_team_number, 2))
-	return false;
-
-      /* Check team is of team_type.  */
-      if (team_or_team_number->ts.type == BT_DERIVED
-	  && !team_type_check (team_or_team_number, 2))
-	return false;
-    }
-
-  return true;
+  return check_team_or_team_number (args->next->next,
+				    args->next->next->next, 2);
 }
 
 bool
-gfc_check_num_images (gfc_expr *team_or_team_number)
+gfc_check_num_images (gfc_actual_arglist *args)
 {
   if (flag_coarray == GFC_FCOARRAY_NONE)
     {
@@ -6959,23 +7117,7 @@ gfc_check_num_images (gfc_expr *team_or_team_number)
       return false;
     }
 
-  if (!team_or_team_number)
-    return true;
-
-  if (!gfc_notify_std (GFC_STD_F2008,
-		       "%<team%> or %<team_number%> argument to %qs at %L",
-		       gfc_current_intrinsic, &team_or_team_number->where))
-    return false;
-
-  if (!type_check2 (team_or_team_number, 0, BT_DERIVED, BT_INTEGER)
-      || !scalar_check (team_or_team_number, 0))
-    return false;
-
-  if (team_or_team_number->ts.type == BT_DERIVED
-      && !team_type_check (team_or_team_number, 0))
-    return false;
-
-  return true;
+  return check_team_or_team_number (args, args->next, 0);
 }
 
 
@@ -7332,6 +7474,9 @@ gfc_check_unpack (gfc_expr *vector, gfc_expr *mask, gfc_expr *field)
   mpz_t vector_size;
 
   if (!rank_check (vector, 0, 1))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (vector))
     return false;
 
   if (!array_check (mask, 1))

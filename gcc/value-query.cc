@@ -26,7 +26,6 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree.h"
 #include "gimple.h"
 #include "ssa.h"
-#include "tree-pretty-print.h"
 #include "tree-ssanames.h"
 #include "fold-const.h"
 #include "value-query.h"
@@ -280,18 +279,17 @@ range_query::destroy_infer_oracle ()
 }
 
 // Create dominance based range oracle for the current query if dom info is
-// available.  DO_TRANS_P indicates whether transitive relations should
-// be created.  This can cost more in compile time.
+// available.
 
 void
-range_query::create_relation_oracle (bool do_trans_p)
+range_query::create_relation_oracle ()
 {
   gcc_checking_assert (this != &global_ranges);
   gcc_checking_assert (m_relation == &default_relation_oracle);
 
   if (!dom_info_available_p (CDI_DOMINATORS))
     return;
-  m_relation = new dom_oracle (do_trans_p);
+  m_relation = new dom_oracle ();
   gcc_checking_assert (m_relation);
 }
 
@@ -435,7 +433,7 @@ range_query::get_tree_range (vrange &r, tree expr, gimple *stmt,
 	// Set points to field.
 	gcc_checking_assert (is_a <prange> (r));
 	prange &ptr = as_a <prange> (r);
-	ptr.set_pt (expr, true);
+	ptr.set_addr (expr, true);
 	return true;
       }
 
@@ -584,7 +582,6 @@ static inline void
 get_ssa_name_range_info (vrange &r, const_tree name)
 {
   tree type = TREE_TYPE (name);
-  gcc_checking_assert (!POINTER_TYPE_P (type));
   gcc_checking_assert (TREE_CODE (name) == SSA_NAME);
 
   vrange_storage *ri = SSA_NAME_RANGE_INFO (name);
@@ -593,26 +590,6 @@ get_ssa_name_range_info (vrange &r, const_tree name)
     ri->get_vrange (r, TREE_TYPE (name));
   else
     r.set_varying (type);
-}
-
-// Return nonnull attribute of pointer NAME from SSA_NAME_PTR_INFO.
-
-static inline bool
-get_ssa_name_ptr_info_nonnull (const_tree name)
-{
-  gcc_assert (POINTER_TYPE_P (TREE_TYPE (name)));
-  struct ptr_info_def *pi = SSA_NAME_PTR_INFO (name);
-  if (pi == NULL)
-    return false;
-  /* TODO Now pt->null is conservatively set to true in PTA
-     analysis. vrp is the only pass (including ipa-vrp)
-     that clears pt.null via set_ptr_nonnull when it knows
-     for sure. PTA will preserves the pt.null value set by VRP.
-
-     When PTA analysis is improved, pt.anything, pt.nonlocal
-     and pt.escaped may also has to be considered before
-     deciding that pointer cannot point to NULL.  */
-  return !pi->pt.null;
 }
 
 // Update the global range for NAME into the SSA_RANGE_NAME_INFO and
@@ -635,21 +612,19 @@ gimple_range_global (vrange &r, tree name, struct function *fun)
       // Use a range from an SSA_NAME's available range.
       if (TREE_CODE (sym) == PARM_DECL)
 	{
-	  // Try to use the "nonnull" attribute to create ~[0, 0]
-	  // anti-ranges for pointers.  Note that this is only valid with
-	  // default definitions of PARM_DECLs.
-	  if (POINTER_TYPE_P (type)
-	      && ((cfun && fun == cfun && nonnull_arg_p (sym))
-		  || get_ssa_name_ptr_info_nonnull (name)))
-	    r.set_nonzero (type);
-	  else if (!POINTER_TYPE_P (type))
-	    {
-	      get_ssa_name_range_info (r, name);
-	      if (r.undefined_p ())
-		r.set_varying (type);
-	    }
-	  else
+	  get_ssa_name_range_info (r, name);
+	  if (r.undefined_p ())
 	    r.set_varying (type);
+	  // Try to use the "nonnull" attribute to refine a pointer to
+	  // ~[0, 0].  Note that this is only valid with default definitions
+	  // of PARM_DECLs
+	  if (POINTER_TYPE_P (type)
+	      && ((cfun && fun == cfun && nonnull_arg_p (sym))))
+	   {
+	     prange nz (type);
+	     nz.set_nonzero (type);
+	     r.intersect (nz);
+	   }
 	}
       // If this is a local automatic with no definition, use undefined.
       else if (TREE_CODE (sym) != RESULT_DECL)
@@ -657,17 +632,10 @@ gimple_range_global (vrange &r, tree name, struct function *fun)
       else
 	r.set_varying (type);
    }
-  else if (!POINTER_TYPE_P (type) && SSA_NAME_RANGE_INFO (name))
+  else if (SSA_NAME_RANGE_INFO (name))
     {
       get_ssa_name_range_info (r, name);
       if (r.undefined_p ())
-	r.set_varying (type);
-    }
-  else if (POINTER_TYPE_P (type) && SSA_NAME_PTR_INFO (name))
-    {
-      if (get_ssa_name_ptr_info_nonnull (name))
-	r.set_nonzero (type);
-      else
 	r.set_varying (type);
     }
   else

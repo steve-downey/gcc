@@ -122,7 +122,8 @@ am__aclocal_m4_deps = $(top_srcdir)/ax_python_interpreter.m4 \
 	$(top_srcdir)/../ltversion.m4 $(top_srcdir)/../lt~obsolete.m4 \
 	$(top_srcdir)/acinclude.m4 $(top_srcdir)/../config/gc++filt.m4 \
 	$(top_srcdir)/../config/tls.m4 $(top_srcdir)/../config/gthr.m4 \
-	$(top_srcdir)/../config/cet.m4 $(top_srcdir)/configure.ac
+	$(top_srcdir)/../config/cet.m4 $(top_srcdir)/../config/mmap.m4 \
+	$(top_srcdir)/configure.ac
 am__configure_deps = $(am__aclocal_m4_deps) $(CONFIGURE_DEPENDENCIES) \
 	$(ACLOCAL_M4)
 DIST_COMMON = $(srcdir)/Makefile.am
@@ -165,9 +166,10 @@ LTLIBRARIES = $(toolexeclib_LTLIBRARIES)
 @BUILD_PIMLIB_TRUE@	Break.lo CmdArgs.lo Scan.lo StrCase.lo \
 @BUILD_PIMLIB_TRUE@	FIO.lo StrIO.lo StrLib.lo TimeString.lo \
 @BUILD_PIMLIB_TRUE@	Environment.lo FpuIO.lo Debug.lo \
-@BUILD_PIMLIB_TRUE@	SysStorage.lo Storage.lo StdIO.lo \
-@BUILD_PIMLIB_TRUE@	SEnvironment.lo DynamicStrings.lo SFIO.lo \
-@BUILD_PIMLIB_TRUE@	SArgs.lo SCmdArgs.lo PushBackInput.lo \
+@BUILD_PIMLIB_TRUE@	SysStorage.lo Storage.lo LongSysStorage.lo \
+@BUILD_PIMLIB_TRUE@	LongStorage.lo StdIO.lo SEnvironment.lo \
+@BUILD_PIMLIB_TRUE@	DynamicStrings.lo SFIO.lo SArgs.lo \
+@BUILD_PIMLIB_TRUE@	SCmdArgs.lo PushBackInput.lo \
 @BUILD_PIMLIB_TRUE@	StringConvert.lo FormatStrings.lo \
 @BUILD_PIMLIB_TRUE@	Builtins.lo MathLib0.lo M2EXCEPTION.lo \
 @BUILD_PIMLIB_TRUE@	RTExceptions.lo SMathLib0.lo RTint.lo \
@@ -297,7 +299,7 @@ ECHO_T = @ECHO_T@
 EGREP = @EGREP@
 EXEEXT = @EXEEXT@
 FGREP = @FGREP@
-GLIBCXX_LIBS = @GLIBCXX_LIBS@
+GLIBGM2_LIBS = @GLIBGM2_LIBS@
 GM2_FOR_TARGET = @GM2_FOR_TARGET@
 GREP = @GREP@
 INSTALL = @INSTALL@
@@ -370,8 +372,8 @@ enable_shared = @enable_shared@
 enable_static = @enable_static@
 exec_prefix = @exec_prefix@
 get_gcc_base_ver = @get_gcc_base_ver@
-glibcxx_builddir = @glibcxx_builddir@
-glibcxx_srcdir = @glibcxx_srcdir@
+glibgm2_builddir = @glibgm2_builddir@
+glibgm2_srcdir = @glibgm2_srcdir@
 host = @host@
 host_alias = @host_alias@
 host_cpu = @host_cpu@
@@ -441,7 +443,6 @@ AM_MAKEFLAGS = \
 	"CC_FOR_BUILD=$(CC_FOR_BUILD)" \
 	"CC_FOR_TARGET=$(CC_FOR_TARGET)" \
 	"GM2_FOR_TARGET=$(GM2_FOR_TARGET)" \
-        "GM2_FOR_TARGET_ESC=$(GM2_FOR_TARGET_ESC)" \
 	"CFLAGS=$(CFLAGS)" \
 	"CXXFLAGS=$(CXXFLAGS)" \
 	"CFLAGS_FOR_BUILD=$(CFLAGS_FOR_BUILD)" \
@@ -500,6 +501,7 @@ FLAGS_TO_PASS = $(AM_MAKEFLAGS)
 @BUILD_PIMLIB_TRUE@       TimeString.mod Environment.mod \
 @BUILD_PIMLIB_TRUE@       FpuIO.mod Debug.mod \
 @BUILD_PIMLIB_TRUE@       SysStorage.mod Storage.mod \
+@BUILD_PIMLIB_TRUE@       LongSysStorage.mod LongStorage.mod \
 @BUILD_PIMLIB_TRUE@       StdIO.mod SEnvironment.mod \
 @BUILD_PIMLIB_TRUE@       DynamicStrings.mod SFIO.mod \
 @BUILD_PIMLIB_TRUE@       SArgs.mod SCmdArgs.mod \
@@ -535,6 +537,7 @@ FLAGS_TO_PASS = $(AM_MAKEFLAGS)
 @BUILD_PIMLIB_TRUE@         IO.def  ldtoa.def \
 @BUILD_PIMLIB_TRUE@         LegacyReal.def  libc.def \
 @BUILD_PIMLIB_TRUE@         libm.def  LMathLib0.def \
+@BUILD_PIMLIB_TRUE@         LongSysStorage.def LongStorage.def \
 @BUILD_PIMLIB_TRUE@         M2Dependent.def \
 @BUILD_PIMLIB_TRUE@         M2Diagnostic.def \
 @BUILD_PIMLIB_TRUE@         M2EXCEPTION.def \
@@ -939,9 +942,9 @@ uninstall-am: uninstall-toolexeclibLTLIBRARIES
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -M=$(GM2_SRC)/gm2-libs-pim-common/SYSTEM.mod \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs-pim-common \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs \
-@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET)" -o $@
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@SYSTEM.def: Makefile
-@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@	bash $(GM2_SRC)/tools-src/makeSystem -fpim \
+@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@	$(SHELL) $(GM2_SRC)/tools-src/makeSystem -fpim \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@             $(GM2_SRC)/gm2-libs-pim-common/SYSTEM.def \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@             $(GM2_SRC)/gm2-libs-pim-common/SYSTEM.mod \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@             -I$(GM2_SRC)/gm2-libs-pim-common \
@@ -954,7 +957,7 @@ uninstall-am: uninstall-toolexeclibLTLIBRARIES
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -M=$(GM2_SRC)/gm2-libs-pim-common/Builtins.mod \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs-pim-common \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs \
-@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET)" -o $@
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@Builtins.def: Makefile
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@	cp $(GM2_SRC)/gm2-libs-pim-common/Builtins.def $@
 
@@ -963,7 +966,7 @@ uninstall-am: uninstall-toolexeclibLTLIBRARIES
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -M=$(GM2_SRC)/gm2-libs-pim-common/Builtins.mod \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs-pim-common \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs \
-@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET)" -o $@
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@Builtins.mod: Makefile
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@	cp $(GM2_SRC)/gm2-libs-pim-common/Builtins.mod $@
 
@@ -973,7 +976,7 @@ uninstall-am: uninstall-toolexeclibLTLIBRARIES
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -M=$(GM2_SRC)/gm2-libs-pim-common/Builtins.mod \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs-pim-common \
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -I=$(GM2_SRC)/gm2-libs \
-@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+@BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_TRUE@             -C="$(GM2_FOR_TARGET)" -o $@
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@cbuiltin.def: Makefile
 @BUILD_PIMLIB_TRUE@@HAVE_PYTHON_INTERPRETER_FALSE@	cp $(GM2_SRC)/gm2-libs-pim-common/cbuiltin.def $@
 

@@ -1154,7 +1154,7 @@ find_and_merge_options (int fd, off_t file_offset, const char *prefix,
   char *fopts;
   const char *errmsg;
   int err;
-  vec<cl_decoded_option> fdecoded_options;
+  vec<cl_decoded_option> fdecoded_options = vNULL;
 
   if (!first)
     fdecoded_options = *opts;
@@ -2149,6 +2149,9 @@ cont:
 	  argv_ptr[6] = NULL;
 	  if (parallel)
 	    {
+	      /* Saved LTRANS outputs can exist from an earlier link.  */
+	      if (save_temps && !ltrans_cache)
+		fprintf (mstream, ".PHONY: %s\n", output_name);
 	      fprintf (mstream, "%s:\n\t@%s ", output_name, new_argv[0]);
 	      for (j = 1; new_argv[j] != NULL; ++j)
 		fprintf (mstream, " '%s'", new_argv[j]);

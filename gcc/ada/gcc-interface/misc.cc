@@ -6,7 +6,7 @@
  *                                                                          *
  *                           C Implementation File                          *
  *                                                                          *
- *          Copyright (C) 1992-2026, Free Software Foundation, Inc.         *
+ *         Copyright (C) 1992-2026, Free Software Foundation, Inc.          *
  *                                                                          *
  * GNAT is free software;  you can  redistribute it  and/or modify it under *
  * terms of the  GNU General Public License as published  by the Free Soft- *
@@ -202,6 +202,12 @@ gnat_init_options_struct (struct gcc_options *opts)
      call the libm function rather than do it inline.  */
   opts->x_flag_errno_math = 0;
   opts->frontend_set_flag_errno_math = true;
+
+  /* Prevent -funsafe-math-optimizations from changing these settings
+     because they will be overridden by gnat_init_gcc_fp anyway.  */
+  opts->frontend_set_flag_signed_zeros = true;
+  opts->frontend_set_flag_trapping_math = true;
+  opts->frontend_set_flag_associative_math = true;
 }
 
 /* Initialize for option processing.  */
@@ -788,7 +794,7 @@ gnat_get_array_descr_info (const_tree const_type,
 {
   tree type = const_cast<tree> (const_type);
   tree first_dimen, dimen;
-  bool is_array;
+  bool is_array, reverse_storage_order;
   int i;
 
   /* Temporaries created in the first pass and used in the second one for thin
@@ -877,15 +883,19 @@ gnat_get_array_descr_info (const_tree const_type,
 		    : array_descr_ordering_row_major);
   info->rank = NULL_TREE;
 
-  /* Count the number of dimensions and determine the element type.  */
+  /* Count the number of dimensions, determine the element type and whether
+     it is stored in reverse storage order.  */
   i = 1;
+  reverse_storage_order = TYPE_REVERSE_STORAGE_ORDER (first_dimen);
   dimen = TREE_TYPE (first_dimen);
   while (TREE_CODE (dimen) == ARRAY_TYPE && TYPE_MULTI_ARRAY_P (dimen))
     {
       i++;
+      reverse_storage_order = TYPE_REVERSE_STORAGE_ORDER (dimen);
       dimen = TREE_TYPE (dimen);
     }
   info->ndimensions = i;
+  info->reverse_storage_order = reverse_storage_order;
   info->element_type = dimen;
 
   /* Too many dimensions?  Give up generating proper description: yield instead

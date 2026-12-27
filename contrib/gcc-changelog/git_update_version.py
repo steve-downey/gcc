@@ -33,7 +33,11 @@ current_timestamp = datetime.datetime.now().strftime('%Y%m%d\n')
 # Skip the following commits, they cannot be correctly processed
 ignored_commits = {
         '843b49269eaca82860ab4171f9644b5c411f05fc',
-        '5c0785d62ca44b9073e543b2b3dbb04f0aca83af'}
+        '5c0785d62ca44b9073e543b2b3dbb04f0aca83af',
+        'ea3a617121455260ffff00a3b3744548ea45b6e1',
+        'c2eee09d92ddf1b676efd756e9f82c12f3e0a767',
+        '0f53285c51b2bc98427fc5e1f6e0c7fe47360a2c',
+        'a95848b02089e5fd3f0f5a56ff152af6a5bee8d7'}
 
 FORMAT = '%(asctime)s:%(levelname)s:%(name)s:%(message)s'
 logging.basicConfig(level=logging.INFO, format=FORMAT,
@@ -71,7 +75,7 @@ def prepend_to_changelog_files(repo, folder, git_commit, add_to_git):
             repo.git.add(full_path)
 
 
-active_refs = ['master', 'releases/gcc-13',
+active_refs = ['master',
                'releases/gcc-14', 'releases/gcc-15', 'releases/gcc-16']
 
 parser = argparse.ArgumentParser(description='Update DATESTAMP and generate '

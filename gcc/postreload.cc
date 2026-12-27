@@ -249,18 +249,22 @@ reload_cse_regs_1 (void)
 	      if (!condjump || ! any_condjump_p (condjump))
 		break;
 
+	      /* get_condition reverses the condition only when the else arm
+		 is a LABEL_REF, so a jump that returns in one arm would give
+		 the condition of the other edge.  */
+	      if (!JUMP_LABEL (condjump) || !LABEL_P (JUMP_LABEL (condjump)))
+		break;
+
 	      /* This predecessor ends with a possible equivalence
 		 producing conditional branch.  Extract the condition
 		 and try to use it to create an equivalence.  */
-	      rtx pat = pc_set (condjump);
-	      rtx i_t_e = SET_SRC (pat);
-	      gcc_assert (GET_CODE (i_t_e) == IF_THEN_ELSE);
-	      rtx cond = XEXP (i_t_e, 0);
+	      rtx cond = get_condition (condjump, NULL, false, true);
+	      if (!cond)
+		break;
 
-	      if ((((e->flags & EDGE_FALLTHRU) != 0)
-		   == (XEXP (i_t_e, 1) == pc_rtx))
-		  ? GET_CODE (cond) == EQ
-		  : GET_CODE (cond) == NE)
+	      if ((e->flags & EDGE_FALLTHRU) != 0
+		  ? GET_CODE (cond) == NE
+		  : GET_CODE (cond) == EQ)
 		{
 		  /* If this is the first time through record
 		     the source and destination.  */
@@ -300,7 +304,27 @@ reload_cse_regs_1 (void)
 	     It will be entered into the cselib tables before
 	     we process the first real insn in this block.  */
 	  if (dest && ei_end_p (ei))
-	    implicit_set = make_insn_raw (gen_rtx_SET (dest, src));
+	    {
+	      rtx_insn *i;
+	      bool useful = false;
+	      FOR_BB_INSNS (bb, i)
+		{
+		  if (!NONDEBUG_INSN_P (i))
+		    continue;
+		  rtx s = single_set (i);
+		  if (s
+		      && rtx_equal_p (SET_DEST (s), dest)
+		      && rtx_equal_p (SET_SRC (s), src))
+		    {
+		      useful = true;
+		      break;
+		    }
+		  if (reg_set_p (dest, i))
+		    break;
+		}
+	      if (useful)
+		implicit_set = make_insn_raw (gen_rtx_SET (dest, src));
+	    }
 	}
 
       FOR_BB_INSNS (bb, insn)
@@ -329,6 +353,29 @@ reload_cse_regs_1 (void)
   cselib_finish ();
   if (cfg_changed)
     cleanup_cfg (0);
+}
+
+/* Add to LOCS the hard registers that hold the contents of MEM, a memory
+   reference, in other modes of the same size.  Express each register
+   in the mode of MEM.  */
+
+static void
+reload_cse_add_mem_regs (rtx mem, vec<rtx> &locs)
+{
+  auto_vec<cselib_val *, 4> values;
+  cselib_lookup_mem_other_modes (mem, values);
+  for (cselib_val *v : values)
+    for (elt_loc_list *l = v->locs; l; l = l->next)
+      if (REG_P (l->loc)
+	  /* The target must allow the bitcast in the register.  */
+	  && REG_CAN_CHANGE_MODE_P (REGNO (l->loc), GET_MODE (l->loc),
+				    GET_MODE (mem)))
+	{
+	  rtx reg = simplify_subreg (GET_MODE (mem), l->loc,
+				     GET_MODE (l->loc), 0);
+	  if (reg && REG_P (reg))
+	    locs.safe_push (reg);
+	}
 }
 
 /* Try to simplify a single SET instruction.  SET is the set pattern.
@@ -370,7 +417,13 @@ reload_cse_simplify_set (rtx set, rtx_insn *insn)
     return 0;
 
   val = cselib_lookup (src, GET_MODE (SET_DEST (set)), 0, VOIDmode);
-  if (! val)
+  auto_vec<rtx, 8> locs;
+  if (val)
+    for (l = val->locs; l; l = l->next)
+      locs.safe_push (l->loc);
+  if (MEM_P (src))
+    reload_cse_add_mem_regs (src, locs);
+  if (locs.is_empty ())
     return 0;
 
   /* If memory loads are cheaper than register copies, don't change them.  */
@@ -382,9 +435,8 @@ reload_cse_simplify_set (rtx set, rtx_insn *insn)
   else
     old_cost = set_src_cost (src, GET_MODE (SET_DEST (set)), speed);
 
-  for (l = val->locs; l; l = l->next)
+  for (rtx this_rtx : locs)
     {
-      rtx this_rtx = l->loc;
       int this_cost;
 
       if (CONSTANT_P (this_rtx) && ! references_value_p (this_rtx))
@@ -1436,10 +1488,10 @@ reload_combine (void)
 
       note_stores (insn, reload_combine_note_store, NULL);
 
-      if (CALL_P (insn))
+      if (auto call = dyn_cast<rtx_call_insn *> (insn))
 	{
 	  rtx link;
-	  HARD_REG_SET used_regs = insn_callee_abi (insn).full_reg_clobbers ();
+	  HARD_REG_SET used_regs = insn_callee_abi (call).full_reg_clobbers ();
 
 	  hard_reg_set_iterator hrsi2;
 	  EXECUTE_IF_SET_IN_HARD_REG_SET (used_regs, 0, r, hrsi2)
@@ -1448,7 +1500,7 @@ reload_combine (void)
 	      reg_state[r].store_ruid = reload_combine_ruid;
 	    }
 
-	  for (link = CALL_INSN_FUNCTION_USAGE (insn); link;
+	  for (link = CALL_INSN_FUNCTION_USAGE (call); link;
 	       link = XEXP (link, 1))
 	    {
 	      rtx setuse = XEXP (link, 0);
@@ -2058,9 +2110,9 @@ reload_cse_move2add_invalidate (rtx_insn *insn)
 
   /* If this is a CALL_INSN, all call used registers are stored with
      unknown values.  */
-  if (CALL_P (insn))
+  if (auto call = dyn_cast<rtx_call_insn *> (insn))
     {
-      function_abi callee_abi = insn_callee_abi (insn);
+      function_abi callee_abi = insn_callee_abi (call);
       for (int i = FIRST_PSEUDO_REGISTER - 1; i >= 0; i--)
 	if (reg_mode[i] != VOIDmode
 	    && reg_mode[i] != BLKmode

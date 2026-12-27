@@ -1,4 +1,4 @@
-! { dg-do run )
+! { dg-do run }
 ! { dg-options "-fdump-tree-original" }
 !
 ! Test the fix for PR90218. The errors that occurred are indicated by the comments below.
@@ -66,4 +66,4 @@ contains
 
 end                                                              ! 160bytes/1 block was lost here
 ! { dg-final { scan-tree-dump-times "__builtin_malloc" 30 "original" } }
-! { dg-final { scan-tree-dump-times "__builtin_free" 33 "original" } }
+! { dg-final { scan-tree-dump-times "__builtin_free" 29 "original" } }

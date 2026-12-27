@@ -115,7 +115,7 @@ extern int riscv_address_insns (rtx, machine_mode, bool);
 extern int riscv_const_insns (rtx, bool);
 extern int riscv_split_const_insns (rtx);
 extern int riscv_load_store_insns (rtx, rtx_insn *);
-extern rtx riscv_emit_move (rtx, rtx);
+extern rtx_insn *riscv_emit_move (rtx, rtx);
 extern bool riscv_split_symbol (rtx, rtx, machine_mode, rtx *);
 extern bool riscv_split_symbol_type (enum riscv_symbol_type);
 extern rtx riscv_unspec_address (rtx, enum riscv_symbol_type);
@@ -154,6 +154,7 @@ extern void riscv_expand_float_scc (rtx, enum rtx_code, rtx, rtx,
 extern void riscv_expand_conditional_branch (rtx, enum rtx_code, rtx, rtx);
 extern rtx riscv_emit_unary (enum rtx_code code, rtx dest, rtx x);
 extern rtx riscv_emit_binary (enum rtx_code code, rtx dest, rtx x, rtx y);
+extern enum rtx_code riscv_flag_select_code (rtx, rtx, rtx);
 #endif
 extern bool riscv_expand_conditional_move (rtx, rtx, rtx, rtx);
 extern rtx riscv_legitimize_call_address (rtx, bool);
@@ -168,6 +169,7 @@ extern void riscv_expand_epilogue (int);
 extern bool riscv_epilogue_uses (unsigned int);
 extern bool riscv_can_use_return_insn (void);
 extern rtx riscv_function_value (const_tree, const_tree, enum machine_mode);
+extern bool riscv_ras_return_bypass_p (rtx_insn *, rtx_insn *);
 extern bool riscv_store_data_bypass_p (rtx_insn *, rtx_insn *);
 extern rtx riscv_gen_gpr_save_insn (struct riscv_frame_info *);
 extern bool riscv_gpr_save_operation_p (rtx);
@@ -181,6 +183,9 @@ extern bool riscv_shamt_matches_mask_p (int, HOST_WIDE_INT);
 extern void riscv_subword_address (rtx, rtx *, rtx *, rtx *, rtx *);
 extern void riscv_lshift_subword (machine_mode, rtx, rtx, rtx *);
 extern enum memmodel riscv_union_memmodels (enum memmodel, enum memmodel);
+extern bool riscv_zalasr_load_p (HOST_WIDE_INT);
+extern int riscv_atomic_load_length (HOST_WIDE_INT);
+extern bool riscv_zalasr_store_p (HOST_WIDE_INT);
 extern bool riscv_reg_frame_related (rtx);
 extern void riscv_split_sum_of_two_s12 (HOST_WIDE_INT, HOST_WIDE_INT *,
 					HOST_WIDE_INT *);
@@ -224,21 +229,10 @@ extern bool vsetvl_insn_p (rtx_insn *);
 
 /* Routines implemented in riscv-string.c.  */
 extern bool riscv_expand_block_compare (rtx, rtx, rtx, rtx);
-extern bool riscv_expand_block_move (rtx, rtx, rtx);
-extern bool riscv_expand_block_clear (rtx, rtx);
+extern bool riscv_expand_block_move (rtx, rtx, rtx, bool);
 
-/* Information about one CPU we know about.  */
-struct riscv_cpu_info {
-  /* This CPU's canonical name.  */
-  const char *name;
-
-  /* Default arch for this CPU, could be NULL if no default arch.  */
-  const char *arch;
-
-  /* Which automaton to use for tuning.  */
-  const char *tune;
-};
-
+/* See riscv-cores.h.  */
+struct riscv_cpu_info;
 extern const riscv_cpu_info *riscv_find_cpu (const char *);
 
 /* Common vector costs in any kind of vectorization (e.g VLA and VLS).  */
@@ -252,7 +246,7 @@ struct common_vector_cost
      specially below.  */
   const int fp_stmt_cost;
 
-  /* Gather/scatter vectorization cost.  */
+  /* Gather/scatter vectorization cost per element.  */
   const int gather_load_cost;
   const int scatter_store_cost;
 
@@ -271,8 +265,8 @@ struct common_vector_cost
   /* Cost of a scalar-to-vector operation.  */
   const int scalar_to_vec_cost;
 
-  /* Cost of a permute operation.  */
-  const int permute_cost;
+  /* Cost of a permute operation for LMUL 1, 2, 4, 8.  */
+  const int permute_cost[4];
 
   /* Cost of an aligned vector load.  */
   const int align_load_cost;
@@ -616,6 +610,24 @@ enum avl_type
   VLMAX = 1,
   VLS = 2,
 };
+
+enum vec_perm_op_type
+{
+  VEC_PERM_OP_SLIDE,
+  VEC_PERM_OP_GATHER,
+  VEC_PERM_OP_MERGE,
+  VEC_PERM_OP_COMPRESS,
+  VEC_PERM_OP_INTERLEAVE,
+  VEC_PERM_OP_ZIP,
+  VEC_PERM_OP_ALU
+};
+
+struct vec_perm_op
+{
+  enum vec_perm_op_type type;
+  machine_mode mode;
+};
+
 /* Routines implemented in riscv-vector-builtins.cc.  */
 void init_builtins (void);
 void reinit_builtins (void);
@@ -625,7 +637,8 @@ bool builtin_type_p (const_tree);
 #ifdef GCC_TARGET_H
 bool verify_type_context (location_t, type_context_kind, const_tree, bool);
 bool expand_vec_perm_const (machine_mode, machine_mode, rtx, rtx, rtx,
-			    const vec_perm_indices &);
+			    const vec_perm_indices &,
+			    vec<vec_perm_op> * = nullptr);
 #endif
 void handle_pragma_vector (void);
 tree builtin_decl (unsigned, bool);
@@ -667,10 +680,10 @@ enum mask_policy
 };
 
 /* Values for the VTYPE altfmt field.  Instructions that do not care about
-   altfmt leave the "altfmt" insn attribute at its default (INVALID_ATTRIBUTE);
-   FP8 instructions select between standard (ALTFMT_NONE, E4M3) and the
-   alternate format (ALTFMT_ALT, E5M2) by setting the attribute via an
-   operand.  */
+   altfmt leave the "altfmt" insn attribute at its default (INVALID_ATTRIBUTE).
+   FP8 instructions select between standard (ALTFMT_NONE, E4M3) and alternate
+   (ALTFMT_ALT, E5M2) formats.  Dot-product instructions use distinct UNSPECs
+   to select the signedness or FP8 format of vs1 statically.  */
 enum altfmt_type
 {
   ALTFMT_NONE = 0,
@@ -692,6 +705,7 @@ bool neg_simm5_p (rtx);
 #ifdef RTX_CODE
 bool has_vi_variant_p (rtx_code, rtx);
 void expand_vec_cmp (rtx, rtx_code, rtx, rtx, rtx = nullptr, rtx = nullptr);
+void expand_vwsll_trunc (rtx, rtx, rtx);
 bool expand_vec_cmp_float (rtx, rtx_code, rtx, rtx, bool, rtx = nullptr,
 			   rtx = nullptr);
 void expand_cond_len_unop (unsigned, rtx *);
@@ -768,7 +782,7 @@ void expand_popcount (rtx *);
 void expand_rawmemchr (machine_mode, rtx, rtx, rtx, bool = false);
 bool expand_strcmp (rtx, rtx, rtx, rtx, unsigned HOST_WIDE_INT, bool);
 void emit_vec_extract (rtx, rtx, rtx);
-bool expand_vec_setmem (rtx, rtx, rtx);
+bool expand_vec_setmem (rtx, rtx, rtx, bool);
 bool expand_vec_cmpmem (rtx, rtx, rtx, rtx);
 void expand_strided_load (machine_mode, rtx *);
 void expand_strided_store (machine_mode, rtx *);
@@ -829,6 +843,8 @@ bool splat_to_scalar_move_p (rtx *);
 rtx get_fp_rounding_coefficient (machine_mode);
 bool riscv_v_widen_constraint_ok (unsigned int, machine_mode, unsigned int,
 				  machine_mode);
+bool riscv_v_widen_non_overlap_constraint_ok (unsigned int, machine_mode,
+					      unsigned int, machine_mode);
 }
 
 /* We classify builtin types into two classes:
@@ -849,28 +865,33 @@ const unsigned int RISCV_BUILTIN_CLASS = (1 << RISCV_BUILTIN_SHIFT) - 1;
 /* Routines implemented in riscv-string.cc.  */
 extern bool riscv_expand_strcmp (rtx, rtx, rtx, rtx, rtx);
 extern bool riscv_expand_strlen (rtx, rtx, rtx, rtx);
+extern bool riscv_expand_setmem (rtx, rtx, rtx, bool);
 
 /* Routines implemented in riscv-fusion.cc.  */
+namespace riscv_tune {
+
+/* Macro-op fusion pairs, see RISCV_FUSION in riscv-cores.def.  */
+enum class fusion
+{
+#define RISCV_FUSION(NAME, MASK) NAME,
+#include "riscv-cores.def"
+};
+
+} // namespace riscv_tune
+
 enum riscv_fusion_pairs
 {
   RISCV_FUSE_NOTHING = 0,
-  RISCV_FUSE_ZEXTW = HOST_WIDE_INT_1U << 0,
-  RISCV_FUSE_ZEXTH = HOST_WIDE_INT_1U << 1,
-  RISCV_FUSE_ZEXTWS = HOST_WIDE_INT_1U << 2,
-  RISCV_FUSE_LDINDEXED = HOST_WIDE_INT_1U << 3,
-  RISCV_FUSE_LUI_ADDI = HOST_WIDE_INT_1U << 4,
-  RISCV_FUSE_AUIPC_ADDI = HOST_WIDE_INT_1U << 5,
-  RISCV_FUSE_LUI_LD = HOST_WIDE_INT_1U << 6,
-  RISCV_FUSE_AUIPC_LD = HOST_WIDE_INT_1U << 7,
-  RISCV_FUSE_LDPREINCREMENT = HOST_WIDE_INT_1U << 8,
-  RISCV_FUSE_ALIGNED_STD = HOST_WIDE_INT_1U << 9,
-  RISCV_FUSE_BFEXT = HOST_WIDE_INT_1U << 10,
-  RISCV_FUSE_EXPANDED_LD = HOST_WIDE_INT_1U << 11,
-  RISCV_FUSE_B_ALUI = HOST_WIDE_INT_1U << 12,
+#define RISCV_FUSION(NAME, MASK)					\
+  MASK = HOST_WIDE_INT_1U << static_cast<int> (riscv_tune::fusion::NAME),
+#include "riscv-cores.def"
 };
 
 extern bool riscv_macro_fusion_p (void);
 extern bool riscv_macro_fusion_pair_p (rtx_insn *, rtx_insn *);
+extern enum riscv_fusion_pairs riscv_get_fusion_pair_type (rtx_insn *,
+						    rtx_insn *);
+extern void riscv_sched_fusion_priority (rtx_insn *, int, int *, int *);
 extern unsigned HOST_WIDE_INT riscv_get_fusible_ops (void);
 
 /* Routines implemented in thead.cc.  */
@@ -941,6 +962,8 @@ struct riscv_tune_info {
 const struct riscv_tune_info *
 riscv_parse_tune (const char *, bool);
 const cpu_vector_cost *get_vector_costs ();
+unsigned int get_vector_units ();
+unsigned int get_scalar_units ();
 int get_gr2vr_cost ();
 int get_vr2gr_cost ();
 int get_fr2vr_cost ();

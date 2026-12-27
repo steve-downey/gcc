@@ -81,9 +81,8 @@ source_format_t::indicated( char *bol, const char *eol, char ch ) {
   auto ind = bol + left_margin();
   if( eol <= ind ) return NULL; // left margin would be after end of line
   // If TAB is in the line-number region, nothing is in the indicator column.
-  bool has_tab = std::any_of(bol, ind,
-                             [](const char ch) { return ch == '\t'; } );
-  if( has_tab ) return NULL;
+  auto ptab = std::find(bol, ind, '\t');
+  if( ptab != ind) return ptab;
   if( (bol += left_margin()) > eol ) return NULL;
   return ch == '\0' || ch == *bol? bol : NULL;
 }
@@ -446,20 +445,28 @@ struct buffer_t : public bytespan_t {
   }
 };
 
-static inline bool is_p( char ch ) { return TOUPPER(ch) == 'P'; }
+static inline bool is_pf( char ch ) { return TOUPPER(ch) == 'P' || TOUPPER(ch) == 'F'; }
 
 static bool
 is_program_id( const char *p, const char *eol ) {
-  static const std::string program_id("PROGRAM-ID");
-  auto eop = p + program_id.size();
-  if( eop < eol ) {
-    // PROGRAM-ID must be followed by a dot, perhaps with intervening whitespace.
-    for( const char *dot=eop; dot < eol && *dot != '.'; dot++ ) {
-      if( !ISSPACE(*dot) ) return false;
+  static const std::vector<std::string> ids { "PROGRAM-ID", "FUNCTION-ID" };
+  for( const auto& id : ids ) {
+    auto eop = p + id.size();
+    if( eop < eol ) {
+      bool valid = true;
+      // PROGRAM-ID must be followed by a dot, perhaps with intervening whitespace.
+      for( const char *dot=eop; dot < eol && *dot != '.'; dot++ ) {
+        if( !ISSPACE(*dot) ) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid)
+        continue;
+      std::string line (p, eop);
+      std::transform(line.begin(), line.end(), line.begin(), ::toupper);
+      return line == id;
     }
-    std::string line (p, eop);
-    std::transform(line.begin(), line.end(), line.begin(), ::toupper);
-    return line == program_id;
   }
   return false;
 }
@@ -802,7 +809,7 @@ parse_replace_pairs( const char *stmt, const char *estmt,
   std::list<replace_t> pairs ;
 
   static const char     any_ch[] = "";
-  // lexio replaces 'D' with 0x8D for a Debug indicator, which scan.l recognizes. 
+  // lexio replaces 'D' with 0x8D for a Debug indicator, which scan.l recognizes.
   static const char nonword_ch[] = "[^[:alnum:]\x8D\"'$_-]";
 
   // Pattern to find one REPLACE pseudo-text pair
@@ -980,7 +987,7 @@ parse_copy_directive( filespan_t& mfile, const source_format_t& source_format ) 
         size_t nst = 1 + count_newlines(copy_stmt.p, copy_stmt.pend);
         dbgmsg("%s:%d: %s:" HOST_SIZE_T_PRINT_UNSIGNED
                ": COPY directive is " HOST_SIZE_T_PRINT_UNSIGNED " lines '%.*s'",
-               __func__, __LINE__, cobol_filename(), 
+               __func__, __LINE__, cobol_filename(),
                (fmt_size_t)nnl, (fmt_size_t)nst, copy_stmt.size(), copy_stmt.p);
       }
     }
@@ -1147,7 +1154,7 @@ parse_replace_text( filespan_t& mfile, const source_format_t& source_format ) {
       replace_directives.pop();
     }
   } else {
-    gcc_assert(TOUPPER(cm[1].first[0]) == 'A');
+    gcc_assert(TOUPPER(cm[1].first[0]) == 'A' || TOUPPER(cm[1].first[1]) == 'A');
   }
 
   span_t replace_stmt(cm[0].first, cm[0].second);
@@ -1275,14 +1282,15 @@ bytespan_t::append( const char *input, const char *eoinput ) {
 
 const char * cobol_filename();
 
+static std::map<int, filespan_t> lexer_inputs;
+
 static filespan_t&
 mapped_file( FILE *input ) {
-  static std::map<int, filespan_t> inputs;
 
   int fd = fileno(input);
   gcc_assert(fd > 0);
 
-  filespan_t& mfile = inputs[fd];
+  filespan_t& mfile = lexer_inputs[fd];
   if( mfile.data ) {
     return mfile;
   }
@@ -1316,6 +1324,16 @@ static void unmap_file( filespan_t& mfile  ) {
     munmap(mfile.data, mfile.size() - 1);
   }
   mfile = filespan_t();
+}
+
+int
+lexer_input_close( FILE *input ) {
+  auto p = lexer_inputs.find(fileno(input));
+  if( p != lexer_inputs.end() ) {
+    if( p->second.data ) unmap_file(p->second);
+    lexer_inputs.erase(p);
+  }
+  return fclose(input);
 }
 
 extern int yylineno;
@@ -1355,7 +1373,14 @@ lexer_input( char buf[], int max_size, FILE *input ) {
   filespan_t& mfile( mapped_file(input) );
 
   if( mfile.cur == mfile.eodata ) {
-    if( mfile.cur ) unmap_file(mfile);
+    if( mfile.cur && !mfile.nada() ) {
+      unmap_file(mfile);
+      // Lookahead can reach EOF before Flex finishes consuming pushed-back
+      // characters.  Keep an exhausted sentinel so a subsequent read does
+      // not map the same input again and restart it from the beginning.
+      mfile.use_nada();
+      mfile.cur = mfile.eodata;
+    }
     return 0;
   }
 
@@ -1491,28 +1516,21 @@ inode_of( int fd ) {
   return sb.st_ino;
 }
 
+namespace cmd_line {
+  static source_format_t source_format;
+}
+
 FILE *
 cdftext::lex_open( const char filename[] ) {
-  /*
-   * The source_format stack should be instantiated here with one element, the
-   * source format that lexio determined from the command-line options and
-   * heuristics.  The recently added command_line_indicator_column is probably
-   * redundant.
-   */
-
   source_format_stack_t source_format;
-  source_format_t format;  // free-form by default
-  if( command_line_indicator_column ) {
-    format.indicator_column_set(command_line_indicator_column);
-  }
-  source_format.push(format);
+  source_format.push(cmd_line::source_format);
 
   int input = open_input( filename );
   if( input == -1 ) return NULL;
 
   int output = open_output();
-  size_t n =0;
-  
+  size_t n = 0;
+
   // Process any files supplied by the -include command-line option.
   for( auto name : included_files ) {
     int input; // cppcheck-suppress shadowVariable
@@ -1532,6 +1550,8 @@ cdftext::lex_open( const char filename[] ) {
   }
   included_files.clear();
   dbgmsg("lex_open: '%s'", filename);
+
+  source_format.top() = cmd_line::source_format;
 
   cobol_filename(filename, inode_of(input));
   filespan_t mfile( free_form_reference_format( input, source_format ) );
@@ -1607,8 +1627,6 @@ cdftext::open_input( const char filename[] ) {
     auto erc(errno);
     dbgmsg( "could not open '%s': %s", filename, xstrerror(erc) );
   }
-
-  cbl_message(LexInputN, "opening %s for input", filename);
 
   return fd;
 }
@@ -1692,11 +1710,11 @@ static const char *
 valid_sequence_area( const char *data, const char *eodata ) {
 
   for( const char *p = data; // find every 'P' to try Program-ID
-       (p = std::find_if(p, eodata, is_p)) != eodata;
+       (p = std::find_if(p, eodata, is_pf)) != eodata;
        p++ )
   {
     auto eol = std::find(p, eodata, '\n');
-    if( p == data || ISSPACE(p[-1]) ) { // start-of-buffer or preceded by space. 
+    if( p == data || ISSPACE(p[-1]) ) { // start-of-buffer or preceded by space.
       if( is_program_id(p, eol) ) {     // found program-id token
 	const char *bol = p;
 	for( ; data <= bol-1 && bol[-1] != '\n'; --bol )
@@ -1767,8 +1785,8 @@ cdftext::free_form_reference_format( int input,
 
     if( mfile.is_blank_line() ) continue;
 
-    char *indcol = format.top().indicated(mfile.cur, mfile.eol); // true only for fixed
-    //                                              // format
+    // indcol is true only for fixed format
+    char *indcol = format.top().indicated(mfile.cur, mfile.eol);
 
     if( format.top().is_fixed() && !indcol ) { // short line
       erase_source(mfile.cur, mfile.eol);
@@ -1784,7 +1802,7 @@ cdftext::free_form_reference_format( int input,
         }
       }
 
-      switch( TOUPPER(*indcol) ) {
+      switch(*indcol) {
       case '-':
         gcc_assert(0 < current.line.size());
         /*
@@ -1807,8 +1825,10 @@ cdftext::free_form_reference_format( int input,
         }
         gcc_assert( ! mfile.line_contains_nul() );
         continue;
+      case TAB:
       case SPACE:
         break;
+      case 'd':
       case 'D':
         /*
          * Pass the D to the lexer as 0x8D, because WITH DEBUGGING MODE is
@@ -1859,14 +1879,31 @@ cdftext::free_form_reference_format( int input,
 }
 
 bool cdftext::please_push_filename = false;
-int cdftext::command_line_indicator_column = 0;
 
 void
 cobol_set_indicator_column( int column ) {
-  cdftext::command_line_indicator_column = column;
-  source_format_t local;
-  local.indicator_column_set(column);
-  dbgmsg("%s: format now %s", __func__, local.description());
+  source_format_t& format( cmd_line::source_format );
+
+  format.indicator_column_set(column);
+  dbgmsg("%s: format now %s", __func__, format.description());
+}
+
+static inline void
+output_segment(const char *beg, const char *end,
+               std::ostream_iterator<char> ofs )
+{
+#if 1
+  std::copy(beg, end, ofs);
+#else
+  // Replace each tab with 8 spaces.
+  for (auto p = beg; p < end; ++p) {
+    if (*p == '\t') {
+      std::generate_n(ofs, 8, [](){ return ' '; });
+      continue;
+    }
+    *ofs = *p;
+  }
+#endif
 }
 
 void
@@ -1913,12 +1950,12 @@ cdftext::output_push_directive( const char filename[],
  * cobol filename and yylineno.
  */
 void
-cdftext::process_file( filespan_t mfile, int output, 
-                       source_format_stack_t source_format, 
+cdftext::process_file( filespan_t mfile, int output,
+                       source_format_stack_t source_format,
                        bool second_pass )
 {
   static size_t nfiles = 0;
-  
+
   __gnu_cxx::stdio_filebuf<char> outbuf(fdopen(output, "a"), std::ios::out);
   std::ostream out(&outbuf);
   std::ostream_iterator<char> ofs(out);
@@ -1959,7 +1996,7 @@ cdftext::process_file( filespan_t mfile, int output,
       copy.mfile = free_form_reference_format( copy.in, source_format );
 
       if( copied.partial_line.size() ) {
-        std::copy(copied.partial_line.p, copied.partial_line.pend, ofs);
+        output_segment(copied.partial_line.p, copied.partial_line.pend, ofs);
       }
       out.flush();
 
@@ -1986,7 +2023,7 @@ cdftext::process_file( filespan_t mfile, int output,
        */
       cobol_filename_restore();
       unsigned long n = std::count(copied.erased_lines.p, copied.erased_lines.pend, '\n');
-      std::copy_if(copied.erased_lines.p, copied.erased_lines.pend, ofs, 
+      std::copy_if(copied.erased_lines.p, copied.erased_lines.pend, ofs,
                    []( char ch ) { return ch == '\n'; } );
       dbgmsg("%s:%d: %lu blank lines erased", __func__, __LINE__, n);
     }
@@ -1997,14 +2034,14 @@ cdftext::process_file( filespan_t mfile, int output,
                     []( char ch ) { return ch == '\n'; } );
     }
     if( replace_directives.empty() ) {
-      std::copy(mfile.cur, mfile.eol, ofs);
+      output_segment(mfile.cur, mfile.eol, ofs);
       continue; // No active REPLACE directive.
     }
 
     std::list<span_t> segments = segment_line(mfile);
 
     for( const auto& segment : segments ) {
-      std::copy(segment.p, segment.pend, ofs);
+      output_segment(segment.p, segment.pend, ofs);
     }
 
     out.flush();
@@ -2012,7 +2049,7 @@ cdftext::process_file( filespan_t mfile, int output,
   // end of file
   if( !second_pass && --nfiles ) {
     static const char file_pop[] = "\f#FILE POP\f";
-    std::copy(file_pop, file_pop + strlen(file_pop), ofs);
+    output_segment(file_pop, file_pop + strlen(file_pop), ofs);
     out.flush();
   }
   if( !included_files.empty() ) { --nfiles; };

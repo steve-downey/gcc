@@ -1004,9 +1004,11 @@ extern GTY(()) section * darwin_sections[NUM_DARWIN_SECTIONS];
   do {							\
     if (strcmp ("LC", PREFIX) == 0)			\
       sprintf (LABEL, "*%s%ld", "lC", (long)(NUM));	\
-    else if (strcmp ("Lubsan_data", PREFIX) == 0)	\
+    else if (strlen (PREFIX) >= strlen ("Lubsan_data") \
+	    && (strcmp ("Lubsan_data", PREFIX) == 0))	\
       sprintf (LABEL, "*%s%ld", "lubsan_data", (long)(NUM));\
-    else if (strcmp ("Lubsan_type", PREFIX) == 0)	\
+    else if (strlen (PREFIX) >= strlen ("Lubsan_type") \
+	     && (strcmp ("Lubsan_type", PREFIX) == 0))	\
       sprintf (LABEL, "*%s%ld", "lubsan_type", (long)(NUM));\
     else if (strcmp ("LASAN", PREFIX) == 0)	\
       sprintf (LABEL, "*%s%ld", "lASAN", (long)(NUM));\
@@ -1017,9 +1019,8 @@ extern GTY(()) section * darwin_sections[NUM_DARWIN_SECTIONS];
     else if (strlen (PREFIX) == 19 \
 	     && strncmp ("Lcontract_violation", PREFIX, 19) == 0)	\
       sprintf (LABEL, "*%s%ld", "lcontract_violation", (long)(NUM));\
-    else if (strlen (PREFIX) == 13 \
-	     && strncmp ("Lsrc_loc_impl", PREFIX, 13) == 0)	\
-      sprintf (LABEL, "*%s%ld", "lsrc_loc_impl", (long)(NUM));\
+    else if (strlen (PREFIX) == 8  && strncmp ("Lsrc_loc", PREFIX, 8) == 0) \
+      sprintf (LABEL, "*%s%ld", "lsrc_loc", (long)(NUM));\
     else						\
       sprintf (LABEL, "*%s%ld", PREFIX, (long)(NUM));	\
   } while (0)

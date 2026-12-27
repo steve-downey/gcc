@@ -289,7 +289,7 @@ enum auto_init_type {
   AUTO_INIT_UNINITIALIZED = 0,
   AUTO_INIT_PATTERN = 1,
   AUTO_INIT_ZERO = 2,
-  AUTO_INIT_CXX26 = 3
+  AUTO_INIT_CXX26 = 4
 };
 
 /* Initialization of padding bits with zeros.  */
@@ -461,6 +461,16 @@ enum gfc_fcoarray
 };
 
 
+/* gfortran -fdo-concurrent-to-openmp= values.  */
+
+enum gfc_dc_to_omp
+{
+  GFC_DC_OMP_NONE = 0,
+  GFC_DC_OMP_HOST,
+  GFC_DC_OMP_DEVICE
+};
+
+
 /* gfortran -fconvert= values; used for unformatted I/O.
    Keep in sync with GFC_CONVERT_* in gcc/fortran/libgfortran.h.   */
 enum gfc_convert
@@ -549,10 +559,12 @@ enum ranger_debug
   RANGER_DEBUG_TRACE = 1,
   RANGER_DEBUG_CACHE = 2,
   RANGER_DEBUG_GORI = 4,
+  RANGER_DEBUG_RELATION = 8,
   RANGER_DEBUG_TRACE_GORI = (RANGER_DEBUG_TRACE | RANGER_DEBUG_GORI),
   RANGER_DEBUG_TRACE_CACHE = (RANGER_DEBUG_TRACE | RANGER_DEBUG_CACHE),
+  RANGER_DEBUG_TRACE_RELATION = (RANGER_DEBUG_TRACE | RANGER_DEBUG_RELATION),
   RANGER_DEBUG_ALL = (RANGER_DEBUG_GORI | RANGER_DEBUG_CACHE
-		      | RANGER_DEBUG_TRACE)
+		      | RANGER_DEBUG_TRACE | RANGER_DEBUG_RELATION)
 };
 
 /* Jump threader verbose dumps.  */

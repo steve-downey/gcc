@@ -1299,16 +1299,17 @@ scan_rtx_reg (rtx_insn *insn, rtx *loc, enum reg_class cl, enum scan_actions act
 }
 
 /* A wrapper around base_reg_class which returns ALL_REGS if INSN is a
-   DEBUG_INSN.  The arguments MODE, AS, CODE and INDEX_CODE are as for
-   base_reg_class.  */
+   DEBUG_INSN.  The arguments MODE, AS, CODE, INDEX_CODE and MEM are as
+   for base_reg_class.  */
 
 static reg_class
 base_reg_class_for_rename (rtx_insn *insn, machine_mode mode, addr_space_t as,
-			   rtx_code code, rtx_code index_code)
+			   rtx_code code, rtx_code index_code,
+			   rtx mem = NULL_RTX)
 {
   if (DEBUG_INSN_P (insn))
     return ALL_REGS;
-  return base_reg_class (mode, as, code, index_code);
+  return base_reg_class (mode, as, code, index_code, mem, insn);
 }
 
 /* Adapted from find_reloads_address_1.  CL is INDEX_REG_CLASS or
@@ -1421,6 +1422,12 @@ scan_rtx_address (rtx_insn *insn, rtx *loc, enum reg_class cl,
 	    index_code = GET_CODE (*locI);
 	  }
 
+	/* An address form not recognized above, e.g. a vector address
+	   with a CONST_VECTOR offset; scan all operands rather than
+	   missing the registers in it.  */
+	if (!locI && !locB)
+	  break;
+
 	if (locI)
 	  {
 	    reg_class iclass = DEBUG_INSN_P (insn) ? ALL_REGS : INDEX_REG_CLASS;
@@ -1452,7 +1459,7 @@ scan_rtx_address (rtx_insn *insn, rtx *loc, enum reg_class cl,
       {
 	reg_class bclass = base_reg_class_for_rename (insn, GET_MODE (x),
 						      MEM_ADDR_SPACE (x),
-						      MEM, SCRATCH);
+						      MEM, SCRATCH, x);
 	scan_rtx_address (insn, &XEXP (x, 0), bclass, action, GET_MODE (x),
 			  MEM_ADDR_SPACE (x));
       }
@@ -1503,7 +1510,7 @@ scan_rtx (rtx_insn *insn, rtx *loc, enum reg_class cl, enum scan_actions action,
       {
 	reg_class bclass = base_reg_class_for_rename (insn, GET_MODE (x),
 						      MEM_ADDR_SPACE (x),
-						      MEM, SCRATCH);
+						      MEM, SCRATCH, x);
 
 	scan_rtx_address (insn, &XEXP (x, 0), bclass, action, GET_MODE (x),
 			  MEM_ADDR_SPACE (x));
@@ -1814,8 +1821,9 @@ build_def_use (basic_block bb)
 	  restore_operands (insn, n_ops, old_operands, old_dups);
 
 	  /* Step 2B: Can't rename function call argument registers.  */
-	  if (CALL_P (insn) && CALL_INSN_FUNCTION_USAGE (insn))
-	    scan_rtx (insn, &CALL_INSN_FUNCTION_USAGE (insn),
+	  auto call = dyn_cast<rtx_call_insn *> (insn);
+	  if (call && CALL_INSN_FUNCTION_USAGE (call))
+	    scan_rtx (call, &CALL_INSN_FUNCTION_USAGE (call),
 		      NO_REGS, mark_all_read, OP_IN);
 
 	  /* Step 2C: Can't rename asm operands that were originally
@@ -1888,9 +1896,9 @@ build_def_use (basic_block bb)
 
 	  /* Step 4B: If this is a call, any chain live at this point
 	     requires a caller-saved reg.  */
-	  if (CALL_P (insn))
+	  if (auto call = dyn_cast<rtx_call_insn *> (insn))
 	    {
-	      function_abi callee_abi = insn_callee_abi (insn);
+	      function_abi callee_abi = insn_callee_abi (call);
 	      class du_head *p;
 	      for (p = open_chains; p; p = p->next_chain)
 		{

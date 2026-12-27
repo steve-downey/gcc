@@ -5879,6 +5879,7 @@ trees_out::core_bools (tree t, bits_out& bits)
       WB (t->decl_common.decl_read_flag);
       WB (t->decl_common.decl_nonshareable_flag);
       WB (t->decl_common.decl_not_flexarray);
+      WB (t->decl_common.decl_field_is_base);
     }
   else
     return;
@@ -6036,6 +6037,7 @@ trees_in::core_bools (tree t, bits_in& bits)
       RB (t->decl_common.decl_read_flag);
       RB (t->decl_common.decl_nonshareable_flag);
       RB (t->decl_common.decl_not_flexarray);
+      RB (t->decl_common.decl_field_is_base);
     }
   else
     goto done;
@@ -9801,6 +9803,17 @@ trees_out::type_node (tree type)
 	}
       break;
 
+    case BITINT_TYPE:
+      tree_node (BITINT_PREC (type));
+      if (streaming_p ())
+	{
+	  unsigned prec = TYPE_PRECISION (type);
+	  bool unsigned_p = TYPE_UNSIGNED (type);
+
+	  u ((prec << 1) | unsigned_p);
+	}
+      break;
+
     case METHOD_TYPE:
     case FUNCTION_TYPE:
       {
@@ -9890,8 +9903,11 @@ trees_out::type_node (tree type)
 	}
       break;
 
-    case META_TYPE:
-      /* No additional data.  */
+    case OPAQUE_TYPE:
+      /* No additional data.  OPAQUE_TYPEs created by the rs6000 backend
+	 are registered as built-in types and are recorded in fixed_trees
+	 so they will not get here.  */
+      gcc_checking_assert (REFLECTION_TYPE_P (type));
       break;
 
     case SPLICE_SCOPE:
@@ -10608,6 +10624,26 @@ trees_in::tree_node (bool is_use)
 	      }
 	    break;
 
+	  case BITINT_TYPE:
+	    {
+	      tree prec = tree_node ();
+	      unsigned enc = u ();
+	      if (!get_overrun ())
+		{
+		  if ((enc & ~1) != 0)
+		    res = build_bitint_type (enc >> 1, enc & 1);
+		  else
+		    {
+		      res = make_node (BITINT_TYPE);
+		      TYPE_PRECISION (res) = 0;
+		      TYPE_UNSIGNED (res) = enc & 1;
+		      BITINT_PREC (res) = prec;
+		      SET_TYPE_STRUCTURAL_EQUALITY (res);
+		    }
+		}
+	    }
+	    break;
+
 	  case FUNCTION_TYPE:
 	  case METHOD_TYPE:
 	    {
@@ -10745,7 +10781,10 @@ trees_in::tree_node (bool is_use)
 	    }
 	    break;
 
-	  case META_TYPE:
+	  /* OPAQUE_TYPE can be more things, but here we assume it represents
+	     std::meta::info.  Unfortunately here it's not possible to check
+	     REFLECTION_TYPE_P.  */
+	  case OPAQUE_TYPE:
 	    if (!get_overrun ())
 	      res = meta_info_type_node;
 	    break;
@@ -10813,7 +10852,8 @@ trees_in::tree_node (bool is_use)
 
 	int quals = i ();
 	if (quals >= 0 && !get_overrun ())
-	  res = cp_build_qualified_type (res, quals);
+	  res = cp_build_qualified_type (res,
+					 static_cast<cv_qualifier> (quals));
 
 	int tag = i ();
 	if (!tag)
@@ -13966,7 +14006,7 @@ trees_in::read_class_def (tree defn, tree maybe_template)
 
   /* Propagate to all variants.  */
   if (installing)
-    fixup_type_variants (type);
+    fixup_type_variants (type, /*update_align=*/true);
 
   /* IS_FAKE_BASE_TYPE is inaccurate at this point, because if this is
      the fake base, we've not hooked it into the containing class's
@@ -18768,7 +18808,7 @@ module_state::write_location (bytes_out &sec, location_t loc)
 		hwm = mid;
 	    }
 	  offset = loc - MAP_START_LOCATION (info->src);
-	  if (offset > info->src->n_tokens)
+	  if (offset >= info->src->n_tokens)
 	    info = nullptr;
 	}
 
@@ -18829,7 +18869,7 @@ module_state::write_location (bytes_out &sec, location_t loc)
 		hwm = mid;
 	    }
 	  offset = loc - MAP_START_LOCATION (info->src) - info->offset;
-	  if (offset > info->span)
+	  if (offset >= info->span)
 	    info = nullptr;
 	}
 
@@ -22216,6 +22256,37 @@ set_originating_module (tree decl, bool friend_p ATTRIBUTE_UNUSED)
     DECL_MODULE_EXPORT_P (decl) = true;
 }
 
+/* True if it's OK to redefine DECL under P1811 because it is attached to the
+   global module and its definition was imported; [basic.def.odr]/12 "there can
+   be more than one definition...provided that each definition appears in a
+   different translation unit"
+
+   This does not depend on whether DECL was already defined, so that for
+   instance it can affect redefinition of default arguments.  This should only
+   be used when we notice a redefinition.  */
+
+bool
+redefinable_import_p (tree decl)
+{
+  if (!modules_p () || named_module_attach_p ())
+    return false;
+
+  decl = STRIP_TEMPLATE (decl);
+
+  if (TREE_CODE (decl) == TYPE_DECL
+      && !DECL_IMPLICIT_TYPEDEF_P (decl)
+      && !TYPE_DECL_FOR_LINKAGE_PURPOSES_P (decl))
+    /* Typedefs are always redefinable, use normal handling.  */
+    return false;
+
+  return (DECL_LANG_SPECIFIC (decl)
+	  && DECL_MODULE_ENTITY_P (decl)
+	  /* Use this instead of DECL_MODULE_IMPORT_P so we don't get confused
+	     by partitions or set_instantiating_module.  */
+	  /* FIXME this also means we allow multiple redefinitions.  */
+	  && get_importing_module (decl, /*flexible*/true) > 0);
+}
+
 /* Checks whether DECL within a module unit has valid linkage for its kind.
    Must be called after visibility for DECL has been finalised.  */
 
@@ -22680,7 +22751,6 @@ lazy_load_binding (unsigned mod, tree ns, tree id, binding_slot *mslot)
   /* Make sure lazy loading from a template context behaves as if
      from a non-template context.  */
   processing_template_decl_sentinel ptds;
-
   /* Stop GC happening, even in outermost loads (because our caller
      could well be building up a lookup set).  */
   function_depth++;
@@ -22733,7 +22803,6 @@ lazy_load_pendings (tree ns, tree name)
   /* Make sure lazy loading from a template context behaves as if
      from a non-template context.  */
   processing_template_decl_sentinel ptds;
-
   pending_key key;
   key.ns = ns;
   key.id = name;
@@ -23167,7 +23236,7 @@ static char *
 maybe_translate_include (cpp_reader *reader, line_maps *lmaps, location_t loc,
 			 _cpp_file *file, bool angle, const char **alternate)
 {
-  if (!modules_p ())
+  if (!modules_p () || !flag_module_include_translate)
     {
       /* Turn off.  */
       cpp_get_callbacks (reader)->translate_include = NULL;

@@ -131,8 +131,8 @@ void input_file_status_notify();
 
 static void
 yylocation_print(FILE* file, const cbl_loc_t& loc) {
-  fprintf(file, "%d.%d-%d.%d", 
-          loc.first_line, loc.first_column, 
+  fprintf(file, "%d.%d-%d.%d",
+          loc.first_line, loc.first_column,
           loc.last_line, loc.last_column);
 }
 
@@ -604,7 +604,7 @@ struct arith_t {
     : format(format), on_error(NULL), not_error(NULL)
   {}
   arith_t( const cbl_loc_t& loc,
-           cbl_arith_format_t format, refer_list_t * refers );
+           cbl_arith_format_t format, const refer_list_t& refers );
 
   bool corresponding() const { return format == corresponding_e; }
 
@@ -638,39 +638,60 @@ struct arith_t {
     return "???";
   }
 
-  void numeric_ok() {
-    are_numeric(locs.A, A);
-    are_numeric(locs.B, B);
-    are_numeric(locs.tgts, tgts);
-    is_numeric(locs.remainder, cbl_num_result_t{prohibited_e,remainder});
+  bool numeric_ok( bool index_acceptable = false ) {
+    bool ok = are_numeric(locs.A, A, false);
+    ok = are_numeric(locs.B, B, index_acceptable) && ok;
+    for( const auto& tgt : tgts ) {
+      // Without GIVING, a receiving field also supplies an input value.
+      if( format != giving_e && tgt.refer.field
+          && !::is_numeric(tgt.refer.field) ) {
+        ok = is_numeric(tgt.refer.loc, tgt.refer, index_acceptable) && ok;
+      } else {
+        ok = is_numeric(tgt.refer.loc, tgt, index_acceptable) && ok;
+      }
+    }
+    return is_numeric(locs.remainder,
+                      cbl_num_result_t{prohibited_e,remainder}, false) && ok;
   }
 
  protected:
-  static bool is_numeric( const cbl_loc_t& loc, const cbl_refer_t& r ) {
-    if( r.field && ! ::is_numeric(r.field) ) {
-      error_msg(loc, "%qs (%s) is not numeric",
-                nice_name_of(r.field),
-                cbl_field_type_name(r.field->type));
-      return false;
+  static bool is_numeric( const cbl_loc_t& loc,
+                          const cbl_refer_t& r, bool index_acceptable ) {
+    if( r.field ) {
+      bool operand_ok = ::is_numeric(r.field);
+
+      if( operand_ok && r.field->type == FldIndex  ) {
+        operand_ok = index_acceptable;
+      }
+
+      if( ! operand_ok ) {
+        if( r.field->type != FldInvalid ) {
+          error_msg(loc, "%qs (%s) is not numeric",
+                    nice_name_of(r.field),
+                    cbl_field_type_name(r.field->type));
+        }
+        return false;
+      }
     }
     return true;
   }
-  static bool is_numeric( const cbl_loc_t& loc, const cbl_num_result_t& res ) {
+  static bool is_numeric( const cbl_loc_t& loc,
+                          const cbl_num_result_t& res, bool index_acceptable ) {
     // only targets have rounding, and may be numeric-edited
     bool edited = res.refer.field && res.refer.field->type == FldNumericEdited;
-    return edited || is_numeric( loc, res.refer );
+    return edited || is_numeric( loc, res.refer, index_acceptable );
   }
   template <typename T>
-  static bool are_numeric( const cbl_loc_t& loc, const T& args ) {
+  static bool are_numeric( const cbl_loc_t& loc, const T& args, bool index_acceptable ) {
     bool ok = true;
     for (const auto& elem : args) {
-      ok = ok && is_numeric(loc, elem);
+      ok = is_numeric(loc, elem, index_acceptable) && ok;
     }
     return ok;
   }
 };
 
-static void 
+static void
 ast_relop( const cbl_loc_t& loc, cbl_field_t *tgt,
            cbl_refer_t lhs, relop_t op, cbl_refer_t rhs );
 
@@ -680,7 +701,7 @@ ast_relop( const cbl_loc_t& loc, cbl_field_t *tgt,
  * parser_compute to processes the stack to a target.  Alternatively, the
  * COMPUTE statement calls parser_compute with a list of one or more targets.
  */
-struct ast_op_t : private std::stack<rpn_t>{  
+struct ast_op_t : private std::stack<rpn_t>{
   cbl_label_t *lbl; // the COMPUTE error label
  public:
   ast_op_t() : lbl(nullptr) {}
@@ -691,6 +712,10 @@ struct ast_op_t : private std::stack<rpn_t>{
   }
 
   static bool op_ok( const cbl_loc_t& loc, char op, const ast_op_t *rhs );
+
+  void mark_arithmetic_expression() {
+    if( c.size() == 1 ) top().term.arithmetic_expression = true;
+  }
 
   cbl_refer_t * expr( cbl_refer_t * term ) {
     dbgmsg("ast_op_t::%s:%d: %s", __func__, __LINE__, field_str(term->field));
@@ -712,11 +737,13 @@ struct ast_op_t : private std::stack<rpn_t>{
     }
     return tgt;
   }
-  
+
   cbl_refer_t * compute( ast_op_t *operand ) {
-    return c.size() == 1 ? &operand->top().term : compute();
+    auto result = c.size() == 1 ? &operand->top().term : compute();
+    result->arithmetic_expression |= c.size() != 1;
+    return result;
   }
-  
+
   /*
    * choose_intermediate_type is a functor that defaults to FldNumericBin5.  If
    * while iterating over the operands it determines that one is FldFloat, or
@@ -759,7 +786,7 @@ struct ast_op_t : private std::stack<rpn_t>{
       rpn_dump(c);
     }
   }
-                
+
   bool rpn_sanity_check() {
     auto n = std::accumulate( c.rbegin(), c.rend(), 0,
                               []( int n, const rpn_t& rpn ) {
@@ -797,12 +824,12 @@ struct ast_op_t : private std::stack<rpn_t>{
     gcc_assert( valid_size() );
     rpn_dump(c); // for now
     rpn_sanity_check();
-    
+
     parser_compute(tgt, c, lbl);
-    
+
     this->c.clear();
     dbgmsg("ast_op_t::%s:%d: output %s %s capacity %u", __func__, __LINE__,
-           cbl_field_type_str(tgt->field->type), nice_name_of(tgt->field), 
+           cbl_field_type_str(tgt->field->type), nice_name_of(tgt->field),
            tgt->field->data.capacity());
     return tgt;
   }
@@ -878,6 +905,9 @@ class eval_subject_t {
   cbl_field_t *subject() const {
     if( pcol == columns.end() ) return nullptr;
     return pcol->field;
+  }
+  const cbl_refer_t *subject_reference() const {
+    return pcol == columns.end() ? nullptr : &*pcol;
   }
   size_t subject_count() const { return columns.size(); }
   size_t  object_count() { return  std::distance(columns.begin(), pcol); }
@@ -1075,9 +1105,18 @@ perform_current(void) {
 
 static inline perform_t *
 perform_tgt_set( cbl_label_t *from, cbl_label_t *to = NULL ) {
+  cbl_label_t * current_section();
   struct perform_t *perf = perform_current();
   perf->tgt = cbl_perform_tgt_t(from, to);
-  match_proc::statement_add();
+  size_t isection = symbol_index(symbol_elem_of(current_section()));
+  for(  auto label : {from, to} ) {
+    if( label ) {
+      const char *qual = label->parent?
+        cbl_label_of(symbol_at(label->parent))->name : nullptr;
+      match_proc::statement_compose( label->line, isection, label->name, qual );
+      match_proc::statement_add();
+    }
+  }
   return perf;
 }
 
@@ -1207,8 +1246,8 @@ teed_up_names() {
 #define cdf_tokens cdf_current_tokens()
 
 int
-redefined_token( const cbl_name_t name ) {
-  return cdf_tokens.redefined_as(name);
+redefined_token( const cbl_name_t name, int token ) {
+  return cdf_tokens.redefined_as(name, token);
 }
 
 static bool
@@ -1308,9 +1347,8 @@ struct refer_list_t {
     }
   }
   // the source is not always to be deleted
-  explicit refer_list_t( const cbl_refer_t& refer ) {
-    refers.push_back(refer);
-  }
+  explicit refer_list_t( const cbl_refer_t& refer ) : refers(1, refer) {}
+
   refer_list_t * push_back( cbl_refer_t *refer ) {
     refers.push_back(*refer);
     delete refer;
@@ -1333,10 +1371,9 @@ struct refer_list_t {
   }
   std::vector<cbl_refer_t>
   vectorize() {
-    std::vector<cbl_refer_t> tgt(refers.size());
-    std::copy(refers.begin(), refers.end(), tgt.begin());
+    std::vector<cbl_refer_t> output(refers.begin(), refers.end());
     refers.clear();
-    return tgt;
+    return output;
   }
 };
 
@@ -1387,6 +1424,30 @@ struct refer_collection_t {
       n += p->refers.size();
     }
     return n;
+  }
+
+  bool dump() const {
+    int nerr = 0;
+    fprintf(stderr, "%lu lists, ", (unsigned long)lists.size());
+    for( const auto& marked : lists ) {
+      const char *sep = "";
+      if( marked.marker ) {
+        fprintf( stderr, "marked: %s, ", marked.marker->name() );
+        sep = "\t";
+      }
+      fprintf(stderr, "%lu refers, ", (unsigned long)marked.refers.size());
+      int i=0;
+      for( const cbl_refer_t& refer : marked.refers ) {
+        if( refer.field ) {
+          fprintf( stderr, "%s[%d] %s\n", sep, i, refer.name() );
+        } else {
+          fprintf( stderr, "%s[%d] field is NULL\n", sep, i );
+          nerr++;
+        }
+        ++i;
+      }
+    }
+    return 0 == nerr;
   }
 };
 
@@ -2401,6 +2462,7 @@ static class current_t {
     if( enabled_exceptions.size() ) {
       declaratives_evaluate();
     }
+    parser_check_fatal_exception();
 
     assert(!programs.empty());
 
@@ -2840,6 +2902,70 @@ static relop_t relop_invert(relop_t op);
 
 static enum classify_t classify_of( int token );
 
+static bool
+valid_sign_condition( const cbl_loc_t& loc, const cbl_refer_t& operand ) {
+  const auto field = operand.field;
+  // The field overload of is_numeric also recognizes figurative ZERO.
+  // INDEX is computable, but is not a numeric sign-condition operand.
+  if( !operand.is_pointer() && !operand.is_refmod_reference()
+      && field->level != 88 && field->type != FldIndex
+      && is_numeric(field) ) {
+    return true;
+  }
+  error_msg(loc, "%qs (%s) is not a valid operand for a sign condition; "
+            "a numeric operand is required",
+            nice_name_of(field), cbl_field_type_name(field->type));
+  return false;
+}
+
+static bool
+valid_class_condition( const cbl_loc_t& loc, const cbl_refer_t& operand,
+                       classify_t type ) {
+  const char *name;
+  switch( type ) {
+  case ClassNumericType:    name = "NUMERIC"; break;
+  case ClassAlphabeticType: name = "ALPHABETIC"; break;
+  case ClassLowerType:      name = "ALPHABETIC-LOWER"; break;
+  case ClassUpperType:      name = "ALPHABETIC-UPPER"; break;
+  default: return true; // Preserve DBCS and KANJI handling.
+  }
+
+  auto field = operand.field;
+  if( operand.arithmetic_expression ) {
+    error_msg(loc, "arithmetic expression is not a valid operand for IS %s",
+              name);
+    return false;
+  }
+  bool invalid = is_literal(field)
+    || operand.is_pointer() || field->type == FldIndex;
+  if( operand.is_refmod_reference() ) {
+    // Only character representations can supply a character reference.
+    switch( field->type ) {
+    case FldGroup:
+    case FldAlphanumeric:
+    case FldAlphaEdited:
+    case FldNumericDisplay:
+    case FldNumericEdited:
+      break;
+    default:
+      invalid = true;
+      break;
+    }
+  }
+  if( type != ClassNumericType ) {
+    // Reference modification supplies character data, including when the
+    // underlying item is numeric-edited.  is_numeric handles numeric DISPLAY
+    // reference modification as well.
+    invalid |= !operand.is_refmod_reference()
+      && (is_numeric(operand) || field->type == FldNumericEdited);
+  }
+  if( invalid ) {
+    error_msg(loc, "%qs (%s) is not a valid operand for IS %s",
+              field->name, cbl_field_type_str(field->type) + 3, name);
+  }
+  return !invalid;
+}
+
 static void subscript_dimension_error( cbl_loc_t loc, size_t, const cbl_refer_t *name );
 
 /*
@@ -3271,11 +3397,18 @@ void
 by_content_ok( const cbl_loc_t& loc,
                const std::list<cbl_ffi_arg_t>& args ) {
   for( const auto& arg : args ) {
-    if( arg.by_content() && arg.field()->has_attr(intermediate_e) ) {
-      auto e = symbol_program( 0, arg.field()->name, true ); // seek prototoype
+    const cbl_field_t *field = arg.field();
+    if( arg.by_content() && field->has_attr(intermediate_e) ) {
+      auto e = symbol_program( 0, field->name, true ); // seek prototoype
       if( ! e ) {
-        dialect_ok(loc, IbmContentExpr, "BY CONTENT expression");
+        auto argloc = symbol_temporary_location(arg.field());
+        dialect_ok(argloc, IbmContentExpr, "BY CONTENT expression");
       }
+    }
+    if( arg.crv == by_value_e &&
+        ! (is_literal(field->type) || is_elementary(field->type)) ) {
+      error_msg(loc, "%qs must be an elementary data item",
+                nice_name_of(field));
     }
   }
 }
@@ -3311,6 +3444,13 @@ group_attr( const cbl_field_t * field ) {
   return p->attr;
 }
 
+/*
+ * 13.16.3 Syntax rules
+ * a) if the literal is alphanumeric, 'PICTURE X(length)'
+ * b) if the literal is boolean, 'PICTURE 1(length)'
+ * c) if the literal is national, 'PICTURE N(length)'
+ * (We don't support boolean yet.)
+ */
 static struct cbl_field_t *
 field_add( const cbl_loc_t& loc, cbl_field_t *field ) {
   switch(current_data_section) {
@@ -3346,6 +3486,9 @@ field_add( const cbl_loc_t& loc, cbl_field_t *field ) {
       break;
     }
   }
+
+  update_prior_invalid_field(field);
+
   return field;
 }
 
@@ -3468,21 +3611,13 @@ cbl_field_t::blank_initial( size_t nchar, cbl_figconst_t figconst ) {
     *space = char_from_figconst(figconst);
   }
 
-  // Convert that character to the encoded version:
-  size_t nbytes;
-  const char *converted =  __gg__iconverter(DEFAULT_SOURCE_ENCODING,
-                                            codeset.encoding,
-                                            space,
-                                            1,
-                                            &nbytes);
+  charmap_t *charmap = __gg__get_charmap(codeset.encoding);
+  cbl_char_t fill = charmap->mapped_character(space[0]);
+
   // Duplicate that encoded character throughout the target range:
   size_t nbyte = nchar * codeset.stride();
   char *init = static_cast<char *>(xmalloc(nbyte+4));
-  char *d = init;
-  for(size_t i=0; i<nchar; i++) {
-    memcpy(d, converted, codeset.stride());
-    d += codeset.stride();
-  }
+  charmap->memset(init, fill, nbyte);
   data.initial = init;
 }
 
@@ -3677,12 +3812,13 @@ parser_move_carefully( const char */*F*/, int /*L*/,
   for( const auto& num_result : tgt_list->targets ) {
     const cbl_refer_t& tgt = num_result.refer;
 
-    if( was_fd_name(tgt.field) ) { 
+    if( was_fd_name(tgt.field) ) {
       error_msg(src.loc, "cannot compare anything to FD %qs", tgt.field->name);
       return false;
     }
 
-    if( is_index ) {
+    // Neither operand is FldInvalid.
+    if( is_index ) { // index move
       if( tgt.field->type != FldIndex && src.field->type != FldIndex) {
         auto msg = xasprintf("invalid SET %s (%s) TO %s (%s): not a field index",
                              name_of(tgt.field), cbl_field_type_name(tgt.field->type),
@@ -3696,25 +3832,39 @@ parser_move_carefully( const char */*F*/, int /*L*/,
             tgt.field->type == FldPointer ) {
           dialect_ok(src.loc, MfMovePointer, "MOVE POINTER");
         } else {
+          // other invalid move
+          const char * src_type = src.field->type == FldInvalid?
+            "undefined" : cbl_field_type_name(src.field->type);
+          const char * tgt_type = tgt.field->type == FldInvalid?
+            "undefined" : cbl_field_type_name(tgt.field->type);
+
+          if( 0 < src.field->data.rdigits ) src_type = "non-integer";
+          if( 0 < src.field->has_attr(all_alpha_e) ) src_type = "ALPHABETIC";
+
           error_msg(src.loc, "cannot MOVE %qs (%s) TO %qs (%s)",
-                    nice_name_of(src.field), cbl_field_type_name(src.field->type),
-                    nice_name_of(tgt.field), cbl_field_type_name(tgt.field->type));
+                    nice_name_of(src.field), src_type,
+                    nice_name_of(tgt.field), tgt_type);
         }
       }
     }
-  }
+  } // end target list
+
   size_t ntgt = tgt_list->targets.size();
   std::vector <cbl_refer_t>  tgts(ntgt);
   std::transform( tgt_list->targets.begin(), tgt_list->targets.end(), tgts.begin(),
                   []( const cbl_num_result_t& res ) { return res.refer; } );
-  parser_move(ntgt, tgts.data(), src);
+  if( is_index ) {
+    parser_set_indices(ntgt, tgts.data(), src);
+  } else {
+    parser_move(ntgt, tgts.data(), src);
+  }
   delete tgt_list;
   return true;
 }
-#define parser_move2(P, S) \
-        parser_move_carefully(__func__, __LINE__, (P), (S), false)
-#define parser_index(P, S) \
-        parser_move_carefully(__func__, __LINE__, (P), (S), true)
+#define parser_move2(P, S)                                      \
+  parser_move_carefully(__func__, __LINE__, (P), (S), false)
+#define parser_index(P, S)                                      \
+  parser_move_carefully(__func__, __LINE__, (P), (S), true)
 
 static void
 ast_set_pointers( const list<cbl_num_result_t>& tgts, cbl_refer_t src ) {
@@ -3737,13 +3887,12 @@ ast_save_locale( cbl_refer_t refer, int /* token */ ) {
   cbl_unimplemented("SET identifier-11 TO LOCALE");
 }
 
-void
-stringify( refer_collection_t *inputs,
-           const cbl_refer_t& into, const cbl_refer_t& pointer,
-           cbl_label_t  *on_error = NULL,
-           cbl_label_t *not_error = NULL);
+bool stringify( refer_collection_t *inputs,
+                const cbl_refer_t& into, const cbl_refer_t& pointer,
+                cbl_label_t  *on_error = NULL,
+                cbl_label_t *not_error = NULL);
 
-void unstringify( const cbl_refer_t& src, refer_list_t *delimited,
+bool unstringify( const cbl_refer_t& src, refer_list_t *delimited,
                   unstring_into_t * into,
                   cbl_label_t  *on_error = NULL,
                   cbl_label_t *not_error = NULL );
@@ -3786,13 +3935,13 @@ ast_enter_exit_section( cbl_label_t * section ) {
     paragraph = implicit_paragraph();
     prior.para = current.new_paragraph(paragraph);
   }
-  
+
   dbgmsg( "%s:%d: leaving section %s paragraph %s (line %d)",
           __func__, __LINE__,
           prior.sect? prior.sect->name : "''",
           prior.para? prior.para->name : "''",
           yylineno );
-  
+
   if( prior.exists() ) {
     parser_leave_paragraph(prior.para);
     parser_leave_section(prior.sect);

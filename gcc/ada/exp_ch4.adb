@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -196,6 +196,10 @@ package body Exp_Ch4 is
    --  N is an expression whose type is an access. When the type of the
    --  associated storage pool is derived from Checked_Pool, generate a
    --  call to the 'Dereference' primitive operation.
+
+   function Is_Copy_Type (Typ : Entity_Id) return Boolean;
+   --  Return True if we can copy objects of this type when expanding an EWA
+   --  or a conditional expression.
 
    function Make_Array_Comparison_Op
      (Typ : Entity_Id;
@@ -873,13 +877,26 @@ package body Exp_Ch4 is
             return;
          end if;
 
-         --  For a class wide allocation generate the following code:
+         --  If the designated type is a mutably tagged type, then allocate
+         --  the specified maximum size by means of the CW-equivalent type.
+
+         if Is_Mutably_Tagged_Type (DesigT) then
+            declare
+               CW_Equiv : constant Entity_Id :=
+                            Class_Wide_Equivalent_Type (DesigT);
+            begin
+               Rewrite (Indic, New_Occurrence_Of (CW_Equiv, Loc));
+               Rewrite (Exp, Unchecked_Convert_To (CW_Equiv, Exp));
+               Analyze_And_Resolve (Expression (N), CW_Equiv);
+            end;
+
+         --  For a regular class-wide allocation generate the following code:
 
          --    type Equiv_Record is record ... end record;
-         --    implicit subtype CW is <Class_Wide_Subytpe>;
+         --    [subtype CW is <Class_Wide_Subtype>];
          --    Temp : PtrT := new CW'(CW!(expr));
 
-         if Is_Class_Wide_Type (T) then
+         elsif Is_Class_Wide_Type (T) then
             Expand_Subtype_From_Expr (Empty, T, Indic, Exp);
 
             --  Ada 2005 (AI-251): If the expression is a class-wide interface
@@ -908,7 +925,6 @@ package body Exp_Ch4 is
             end if;
 
             Analyze_And_Resolve (Expression (N), Entity (Indic));
-         end if;
 
          --  If the designated type is class-wide, then the alignment and the
          --  controlled nature of the expression are computed dynamically by
@@ -917,7 +933,7 @@ package body Exp_Ch4 is
          --  test on Exp needs to have its final form to decide whether or not
          --  to generate an Adjust call, so we preventively remove them here.
 
-         if Is_Class_Wide_Type (DesigT)
+         elsif Is_Class_Wide_Type (DesigT)
            and then Nkind (Exp) = N_Function_Call
            and then not Special_Pool
          then
@@ -1376,6 +1392,12 @@ package body Exp_Ch4 is
                Comp_Op : Node_Id;
 
             begin
+               if Component_Size (Typ1) /= 8 then
+                  Append_To (Parameter_Associations (Comp_Call),
+                    New_Occurrence_Of
+                      (Boolean_Literals (Reverse_Storage_Order (Typ1)), Loc));
+               end if;
+
                case Nkind (N) is
                   when N_Op_Lt =>
                      Comp_Op := Make_Op_Lt (Loc, Comp_Call, Zero);
@@ -2521,6 +2543,9 @@ package body Exp_Ch4 is
       Atyp : constant Entity_Id := Base_Type (Etype (Cnode));
       --  Result type of concatenation
 
+      Rtyp : constant Entity_Id := First_Subtype (Root_Type (Atyp));
+      --  First subtype of ultimate ancestor of result type
+
       Ctyp : constant Entity_Id := Base_Type (Component_Type (Etype (Cnode)));
       --  Component type. Elements of this component type can appear as one
       --  of the operands of concatenation as well as arrays.
@@ -2840,7 +2865,7 @@ package body Exp_Ch4 is
                Result_May_Be_Null := False;
             end if;
 
-            --  Capture last operand low and high bound if result could be null
+            --  Capture last operand's bounds if result could be null
 
             if J = N and then Result_May_Be_Null then
                Last_Opnd_Low_Bound :=
@@ -2894,7 +2919,7 @@ package body Exp_Ch4 is
                      Result_May_Be_Null := False;
                   end if;
 
-                  --  Capture last operand bounds if result could be null
+                  --  Capture last operand's bounds if result could be null
 
                   if J = N and then Result_May_Be_Null then
                      Last_Opnd_Low_Bound :=
@@ -2955,7 +2980,7 @@ package body Exp_Ch4 is
                       Attribute_Name => Name_First);
                end if;
 
-               --  Capture last operand bounds if result could be null
+               --  Capture last operand's bounds if result could be null
 
                if J = N and Result_May_Be_Null then
                   Last_Opnd_Low_Bound :=
@@ -3089,24 +3114,20 @@ package body Exp_Ch4 is
 
       --  Cases where we have a real concatenation
 
-      --  Next step is to find the low bound for the result array that we
-      --  will allocate. The rules for this are in (RM 4.5.6(5-7)).
+      --  The next step is to find the lower bound for the result array that
+      --  we will allocate. The rules for this are in RM 4.5.3(5-7).
 
-      --  If the ultimate ancestor of the index subtype is a constrained array
-      --  definition, then the lower bound is that of the index subtype as
-      --  specified by (RM 4.5.3(6)).
+      --  If the ultimate ancestor of the array type comes from a constrained
+      --  array definition, then the lower bound is that of the index subtype
+      --  as specified by RM 4.5.3(6).
 
-      --  The right test here is to go to the root type, and then the ultimate
-      --  ancestor is the first subtype of this root type.
-
-      if Is_Constrained (First_Subtype (Root_Type (Atyp))) then
+      if Is_Constrained (Rtyp) then
          Low_Bound :=
            Make_Attribute_Reference (Loc,
-             Prefix         =>
-               New_Occurrence_Of (First_Subtype (Root_Type (Atyp)), Loc),
+             Prefix         => New_Occurrence_Of (Rtyp, Loc),
              Attribute_Name => Name_First);
 
-      --  If the first operand in the list has known length we know that
+      --  If the first operand in the list has known length, then we know that
       --  the lower bound of the result is the lower bound of this operand.
 
       elsif Is_Fixed_Length (1) then
@@ -3126,7 +3147,7 @@ package body Exp_Ch4 is
       --  The nesting ends either when we hit an operand whose length is known
       --  at compile time, or on reaching the last operand, whose low bound we
       --  take unconditionally whether or not it is null. It's easiest to do
-      --  this with a recursive procedure:
+      --  this with a recursive procedure.
 
       --  We fold the common case where all the low bounds are the same
 
@@ -3234,17 +3255,22 @@ package body Exp_Ch4 is
 
       --  Handle the exceptional case where the result is null, in which case
       --  case the bounds come from the last operand (so that we get the proper
-      --  bounds if the last operand is superflat).
+      --  bounds if the last operand is superflat). Note that, if the ultimate
+      --  ancestor comes from an unconstrained array definition, then the lower
+      --  bound has already been computed above as being that of the leftmost
+      --  nonnull operand, so there is no need for anything more in this case.
 
       if Result_May_Be_Null then
-         Low_Bound :=
-           Make_If_Expression (Loc,
-             Expressions => New_List (
-               Make_Op_Eq (Loc,
-                 Left_Opnd  => New_Copy_Tree (Aggr_Length (NN)),
-                 Right_Opnd => Make_Artyp_Literal (Uint_0)),
-               Last_Opnd_Low_Bound,
-               Low_Bound));
+         if Is_Constrained (Rtyp) then
+            Low_Bound :=
+              Make_If_Expression (Loc,
+                Expressions => New_List (
+                  Make_Op_Eq (Loc,
+                    Left_Opnd  => New_Copy_Tree (Aggr_Length (NN)),
+                    Right_Opnd => Make_Artyp_Literal (Uint_0)),
+                  Last_Opnd_Low_Bound,
+                  Low_Bound));
+         end if;
 
          High_Bound :=
            Make_If_Expression (Loc,
@@ -3276,7 +3302,7 @@ package body Exp_Ch4 is
                    (Expr_Value (Low_Bound) +  Max_Aggr_Length - 1));
 
          begin
-            if not Is_Out_Of_Range (Known_High_Bound, Ityp) then
+            if not Is_Out_Of_Range (Known_High_Bound, Istyp) then
                Slice_Rng  := Make_Range (Loc, Low_Bound, High_Bound);
                High_Bound := Known_High_Bound;
 
@@ -4835,13 +4861,22 @@ package body Exp_Ch4 is
       if Nkind (Expression (N)) = N_Qualified_Expression then
          Expand_Allocator_Expression (N);
 
-      --  If no initialization is necessary, just create a custom Allocate if
-      --  the context requires it; that is the case only for allocators built
-      --  for the special return objects because, in other cases, the custom
-      --  Allocate will be created later during the expansion of the original
-      --  allocator without the No_Initialization flag.
+      --  If no initialization is necessary, perform minimal processing
 
       elsif No_Initialization (N) then
+         --  If the designated type is a mutably tagged type, then allocate
+         --  the specified maximum size by means of the CW-equivalent type.
+
+         if Is_Mutably_Tagged_Type (Dtyp) then
+            Rewrite (Expression (N),
+              New_Occurrence_Of (Class_Wide_Equivalent_Type (Dtyp), Loc));
+         end if;
+
+         --  Create a custom Allocate if the context requires it; that is the
+         --  case only for the allocators built for the special return objects
+         --  because, in other cases, the custom Allocate will be created later
+         --  during the expansion of the original allocator.
+
          if For_Special_Return_Object (N) then
             Build_Allocate_Deallocate_Proc (Parent (N));
          end if;
@@ -5040,7 +5075,12 @@ package body Exp_Ch4 is
 
             Temp := Make_Temporary (Loc, 'P');
 
+            --  If the designated type is a mutably tagged type, then allocate
+            --  the specified maximum size by means of the CW-equivalent type.
+
             if Is_Mutably_Tagged_Type (Dtyp) then
+               Rewrite (Expression (N),
+                 New_Occurrence_Of (Class_Wide_Equivalent_Type (Dtyp), Loc));
                Init_Stmts :=
                  Build_Default_Initialization (N, Etype (Etyp), Temp,
                    For_CW     => False,
@@ -5140,21 +5180,6 @@ package body Exp_Ch4 is
       Par  : constant Node_Id    := Parent (N);
       Scop : constant Entity_Id  := Current_Scope;
       Typ  : constant Entity_Id  := Etype (N);
-
-      function Is_Copy_Type (Typ : Entity_Id) return Boolean;
-      --  Return True if we can copy objects of this type when expanding a case
-      --  expression.
-
-      ------------------
-      -- Is_Copy_Type --
-      ------------------
-
-      function Is_Copy_Type (Typ : Entity_Id) return Boolean is
-      begin
-         return Is_Elementary_Type (Underlying_Type (Typ));
-      end Is_Copy_Type;
-
-      --  Local variables
 
       Acts       : List_Id;
       Alt        : Node_Id;
@@ -5597,37 +5622,6 @@ package body Exp_Ch4 is
       Loc  : constant Source_Ptr := Sloc (N);
       Typ  : constant Entity_Id  := Etype (N);
 
-      function Is_Copy_Type (Typ : Entity_Id) return Boolean;
-      --  Return True if we can copy objects of this type when expanding the
-      --  node. The function must return False for limited types for semantic
-      --  reasons, and more generally should do so for all by-reference types.
-      --  Of course the run-time performance of the copy operation should also
-      --  be taken into account, but the expansion of conditional expressions
-      --  may choose to create EWA nodes instead of conditional statements to
-      --  deal with the actions, in which case these EWA nodes also need to be
-      --  preserved for semantic reasons. In practice, this means that the
-      --  subset of types accepted by this Is_Copy_Type predicate must contain
-      --  the union of the subsets of types accepted by its homonyms in the
-      --  Expand_N_Case_Expression and Expand_N_If_Expression procedures, in
-      --  other words must return True when at least one of them returns true.
-      --  This implementation is that of Expand_N_If_Expression.Is_Copy_Type,
-      --  which already accepts a superset of the types accepted by its twin
-      --  Expand_N_Case_Expression.Is_Copy_Type predicate.
-
-      ------------------
-      -- Is_Copy_Type --
-      ------------------
-
-      function Is_Copy_Type (Typ : Entity_Id) return Boolean is
-         Utyp : constant Entity_Id := Underlying_Type (Typ);
-
-      begin
-         return Is_Definite_Subtype (Utyp)
-           and then not Is_By_Reference_Type (Utyp);
-      end Is_Copy_Type;
-
-      --  Local variables
-
       Temp_Decl : Node_Id;
       Temp_Id   : Entity_Id;
       Temp_Ref  : Node_Id;
@@ -5742,8 +5736,6 @@ package body Exp_Ch4 is
    -- Expand_N_If_Expression --
    ----------------------------
 
-   --  Deal with limited types and condition actions
-
    procedure Expand_N_If_Expression (N : Node_Id) is
       Cond  : constant Node_Id    := First (Expressions (N));
       Loc   : constant Source_Ptr := Sloc (N);
@@ -5752,37 +5744,10 @@ package body Exp_Ch4 is
       Par   : constant Node_Id    := Parent (N);
       Typ   : constant Entity_Id  := Etype (N);
 
-      Force_Expand : constant Boolean
-        := Needs_Accessibility_Level_Temp_Or_Check (N);
-      --  Determine if we are dealing with a special case of a conditional
-      --  expression used as an actual for an anonymous access type which
-      --  forces us to transform the if expression into an expression with
-      --  actions in order to create a temporary to capture the level of the
-      --  expression in each branch. Also True if the conditional
-      --  expression is the RHS of an assignment to a saooaaat (so the
-      --  accessibility level temp associated with the saooaaat also needs
-      --  to be updated as part of the assignment).
-
-      function Is_Copy_Type (Typ : Entity_Id) return Boolean;
-      --  Return True if we can copy objects of this type when expanding an if
-      --  expression.
-
       function OK_For_Single_Subtype (T1, T2 : Entity_Id) return Boolean;
       --  Return true if it is acceptable to use a single subtype for two
       --  dependent expressions of subtype T1 and T2 respectively, which are
       --  unidimensional arrays whose index bounds are known at compile time.
-
-      ------------------
-      -- Is_Copy_Type --
-      ------------------
-
-      function Is_Copy_Type (Typ : Entity_Id) return Boolean is
-         Utyp : constant Entity_Id := Underlying_Type (Typ);
-
-      begin
-         return Is_Definite_Subtype (Utyp)
-           and then not Is_By_Reference_Type (Utyp);
-      end Is_Copy_Type;
 
       ---------------------------
       -- OK_For_Single_Subtype --
@@ -6158,12 +6123,12 @@ package body Exp_Ch4 is
       --         Cnn (<else low bound .. else high-bound>) := else-expr;
       --      end if;
 
-      --  and replace the if expression by a slice of Cnn, provided that Txx
+      --  and replace the if_expression by a slice of Cnn, provided that Txx
       --  is not too large. This will create a static temporary instead of the
       --  dynamic one of the next case and thus help the code generator.
 
-      --  Note that we need to deal with the case where the else expression is
-      --  itself such a slice, in order to catch if expressions with more than
+      --  Note that we need to deal with the case where the else_expression is
+      --  itself such a slice, in order to catch if_expressions with more than
       --  two dependent expressions in the source code.
 
       --  Also note that this creates variables on branches without an explicit
@@ -6270,15 +6235,23 @@ package body Exp_Ch4 is
             end To_Ityp;
 
             Ent                  : Node_Id;
+            Rng                  : Node_Id;
             Slice_Lo, Slice_Hi   : Node_Id;
             Subtyp_Ind           : Node_Id;
             Else_Lo, Else_Hi     : Uint;
             Min_Lo, Max_Hi       : Uint;
             Then_Lo, Then_Hi     : Uint;
-            Then_List, Else_List : List_Id;
+            Else_List            : List_Id;
+            Then_List            : List_Id;
+
+            Range_Cannot_Be_Superflat : Boolean := True;
+            --  Whether the range of the slice to be built cannot be superflat
 
          begin
             Get_First_Index_Bounds (Etype (Thenx), Then_Lo, Then_Hi);
+            if Then_Hi < Then_Lo - 1 then
+               Range_Cannot_Be_Superflat := False;
+            end if;
 
             --  See the rationale in Build_New_Bound
 
@@ -6287,6 +6260,9 @@ package body Exp_Ch4 is
             then
                Slice_Lo := Low_Bound (Discrete_Range (Elsex));
                Slice_Hi := High_Bound (Discrete_Range (Elsex));
+               if not Cannot_Be_Superflat (Discrete_Range (Elsex)) then
+                  Range_Cannot_Be_Superflat := False;
+               end if;
                Get_First_Index_Bounds
                  (Etype (Prefix (Elsex)), Else_Lo, Else_Hi);
 
@@ -6294,6 +6270,9 @@ package body Exp_Ch4 is
                Slice_Lo := Empty;
                Slice_Hi := Empty;
                Get_First_Index_Bounds (Etype (Elsex), Else_Lo, Else_Hi);
+               if Else_Hi < Else_Lo - 1 then
+                  Range_Cannot_Be_Superflat := False;
+               end if;
             end if;
 
             Min_Lo := UI_Min (Then_Lo, Else_Lo);
@@ -6380,12 +6359,16 @@ package body Exp_Ch4 is
                 Then_Statements => Then_List,
                 Else_Statements => Else_List);
 
+            Rng :=
+              Make_Range (Loc,
+                Low_Bound  => Build_New_Bound (Then_Lo, Else_Lo, Slice_Lo),
+                High_Bound => Build_New_Bound (Then_Hi, Else_Hi, Slice_Hi));
+            Set_Cannot_Be_Superflat (Rng, Range_Cannot_Be_Superflat);
+
             New_N :=
               Make_Slice (Loc,
                 Prefix         => New_Occurrence_Of (Ent, Loc),
-                Discrete_Range => Make_Range (Loc,
-                  Low_Bound  => Build_New_Bound (Then_Lo, Else_Lo, Slice_Lo),
-                  High_Bound => Build_New_Bound (Then_Hi, Else_Hi, Slice_Hi)));
+                Discrete_Range => Rng);
          end;
 
       --  If the type cannot be copied, then we expand as follows to avoid the
@@ -6486,16 +6469,9 @@ package body Exp_Ch4 is
                 Prefix => New_Occurrence_Of (Target, Loc));
          end;
 
-      --  For other types, we only need to expand if there are other actions
-      --  associated with either branch or we need to force expansion to deal
-      --  with if expressions used as an actual of an anonymous access type.
+      --  For other types,  we just wrap the actions into an EWA node, if any
 
-      elsif Present (Then_Actions (N))
-        or else Present (Else_Actions (N))
-        or else Force_Expand
-      then
-         --  We now wrap the actions into the appropriate expression
-
+      elsif Present (Then_Actions (N)) or else Present (Else_Actions (N)) then
          --  We do not need to call Process_Transients_In_Expression on
          --  the list of actions in this case, because the expansion of
          --  Expression_With_Actions will do it.
@@ -6518,62 +6494,6 @@ package body Exp_Ch4 is
 
             Set_Else_Actions (N, No_List);
             Analyze_And_Resolve (Elsex, Typ);
-         end if;
-
-         --  We must force expansion into an expression with actions when
-         --  an if expression gets used directly as an actual for an
-         --  anonymous access type.
-
-         if Force_Expand then
-            declare
-               Cnn  : constant Entity_Id := Make_Temporary (Loc, 'C');
-               Acts : List_Id;
-            begin
-               Acts := New_List;
-
-               --  Generate:
-               --    Cnn : Ann;
-
-               Decl :=
-                 Make_Object_Declaration (Loc,
-                   Defining_Identifier => Cnn,
-                   Object_Definition   => New_Occurrence_Of (Typ, Loc));
-               Append_To (Acts, Decl);
-
-               Set_No_Initialization (Decl);
-
-               --  Generate:
-               --    if Cond then
-               --       Cnn := <Thenx>;
-               --    else
-               --       Cnn := <Elsex>;
-               --    end if;
-
-               If_Stmt :=
-                 Make_Implicit_If_Statement (N,
-                   Condition       => Relocate_Node (Cond),
-                   Then_Statements => New_List (
-                     Make_Assignment_Statement (Sloc (Thenx),
-                       Name       => New_Occurrence_Of (Cnn, Sloc (Thenx)),
-                       Expression => Relocate_Node (Thenx))),
-
-                   Else_Statements => New_List (
-                     Make_Assignment_Statement (Sloc (Elsex),
-                       Name       => New_Occurrence_Of (Cnn, Sloc (Elsex)),
-                       Expression => Relocate_Node (Elsex))));
-               Append_To (Acts, If_Stmt);
-
-               --  Generate:
-               --    do
-               --       ...
-               --    in Cnn end;
-
-               Rewrite (N,
-                 Make_Expression_With_Actions (Loc,
-                   Expression => New_Occurrence_Of (Cnn, Loc),
-                   Actions    => Acts));
-               Analyze_And_Resolve (N, Typ);
-            end;
          end if;
 
          return;
@@ -6625,11 +6545,11 @@ package body Exp_Ch4 is
          return;
       end if;
 
-      --  Fall through here for either the limited expansion, or the case of
-      --  inserting actions for nonlimited types. In both these cases, we must
-      --  move the SLOC of the parent If statement to the newly created one and
-      --  change it to the SLOC of the expression which, after expansion, will
-      --  correspond to what is being evaluated.
+      --  Fall through here when the if_expression is to be replaced with an
+      --  if_statement. If the parent itself is an if_statement, we move the
+      --  SLOC of the parent to the newly created one, and replace it by the
+      --  SLOC of the expression which, after expansion, will correspond to
+      --  what is being evaluated.
 
       if Present (Par) and then Nkind (Par) = N_If_Statement then
          Set_Sloc (If_Stmt, Sloc (Par));
@@ -6646,7 +6566,7 @@ package body Exp_Ch4 is
          Prepend_List (Else_Actions (N), Else_Statements (If_Stmt));
       end if;
 
-      --  Rewrite the parent statement as an if statement
+      --  Rewrite the parent statement as an if statement in specific cases
 
       if Optimize_Assignment_Stmt or else Optimize_Return_Stmt then
          Rewrite (Par, If_Stmt);
@@ -7211,9 +7131,9 @@ package body Exp_Ch4 is
               and then Ekind (Ltyp) = E_Anonymous_Access_Type
             then
                declare
-                  New_N       : Node_Id;
-                  Param_Level : Node_Id;
-                  Type_Level  : Node_Id;
+                  New_N      : Node_Id;
+                  Expr_Level : Node_Id;
+                  Type_Level : Node_Id;
 
                begin
                   --  When restriction No_Dynamic_Accessibility_Checks is in
@@ -7224,9 +7144,9 @@ package body Exp_Ch4 is
                      Rewrite (N,
                        New_Occurrence_Of
                          (Boolean_Literals
-                            (Static_Accessibility_Level
-                               (Lop, Object_Decl_Level) <=
-                                        Type_Access_Level (Rtyp)),
+                           (Static_Accessibility_Level
+                             (Lop, Object_Decl_Level => True)
+                               <= Static_Type_Access_Level (Rtyp)),
                           Loc));
                      Analyze_And_Resolve (N, Restyp);
 
@@ -7239,28 +7159,23 @@ package body Exp_Ch4 is
                      Rewrite (N, New_Occurrence_Of (Standard_False, Loc));
                      Analyze_And_Resolve (N, Restyp);
 
-                  --  Apply an accessibility check if the access object has an
-                  --  associated access level and when the level of the type is
-                  --  less deep than the level of the access parameter. This
-                  --  can only occur for access parameters and stand-alone
-                  --  objects of an anonymous access type.
+                  --  Otherwise perform a dynamic accessibility test
 
                   else
-                     Param_Level := Accessibility_Level (Lop, Dynamic_Level);
-
-                     Type_Level :=
-                       Make_Integer_Literal (Loc, Type_Access_Level (Rtyp));
+                     Expr_Level := Dynamic_Accessibility_Level (Lop);
+                     Type_Level := Dynamic_Type_Access_Level (Rtyp);
 
                      --  Return True only if the accessibility level of the
                      --  expression entity is not deeper than the level of
-                     --  the tested access type.
+                     --  the tested access type (RM 4.5.2(30.3)).
 
                      Rewrite (N,
                        Make_And_Then (Loc,
                          Left_Opnd  => Relocate_Node (N),
-                         Right_Opnd => Make_Op_Le (Loc,
-                                         Left_Opnd  => Param_Level,
-                                         Right_Opnd => Type_Level)));
+                         Right_Opnd =>
+                           Make_Op_Le (Loc,
+                             Left_Opnd  => Expr_Level,
+                             Right_Opnd => Type_Level)));
 
                      Analyze_And_Resolve (N);
 
@@ -13845,6 +13760,44 @@ package body Exp_Ch4 is
                       N_Op_Abs   | N_Op_Add      | N_Op_Divide | N_Op_Expon |
                       N_Op_Minus | N_Op_Multiply | N_Op_Subtract;
    end Integer_Promotion_Possible;
+
+   ------------------
+   -- Is_Copy_Type --
+   ------------------
+
+   function Is_Copy_Type (Typ : Entity_Id) return Boolean is
+   begin
+      --  Objects of a by-copy type can always be copied
+
+      if Is_By_Copy_Type (Typ) then
+         return True;
+
+      --  Objects of a by-reference type can never be (easily) copied
+
+      elsif Is_By_Reference_Type (Typ) then
+         return False;
+
+      --  For other objects, we consider that we can copy them if they
+      --  are small enough, the main case being small arrays of scalars.
+
+      else
+         declare
+            Utyp : constant Entity_Id := Underlying_Type (Typ);
+
+         begin
+            --  If the Object_Size is not set in the source code, then it
+            --  cannot be much larger than the Value_Size in the end.
+
+            if Known_Esize (Utyp) then
+               return Esize (Utyp) <= System_Max_Integer_Size;
+            elsif Known_RM_Size (Utyp) then
+               return RM_Size (Utyp) <= System_Max_Integer_Size;
+            else
+               return False;
+            end if;
+         end;
+      end if;
+   end Is_Copy_Type;
 
    ------------------------------
    -- Make_Array_Comparison_Op --

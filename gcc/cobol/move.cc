@@ -201,7 +201,8 @@ mh_source_is_literalN(cbl_refer_t &destref,
                       tree         size_error)
   {
   bool moved = false;
-  if( sourceref.field->type == FldLiteralN )
+  if(    sourceref.field->type == FldLiteralN
+      && destref.field->type != FldNumericEdited )
     {
     Analyze();
     switch( destref.field->type )
@@ -348,7 +349,6 @@ mh_source_is_literalN(cbl_refer_t &destref,
 
       case FldNumericDisplay:
       case FldNumericBinary:
-      case FldNumericEdited:
       case FldPacked:
         {
         SHOW_PARSE1
@@ -865,6 +865,8 @@ mh_numeric_display( const cbl_refer_t &destref,
       &&  !(sourceref.field->attr & scaled_e)
       &&  charmap_source->stride() == 1
       &&  sourceref.field->codeset.encoding == destref.field->codeset.encoding
+      &&  !destref.refmod.from
+      &&  !sourceref.refmod.from
       )
     {
     // We can do simple moves of single-byte same-encoding numeric display.
@@ -1656,6 +1658,109 @@ mh_binary_to_packed(const cbl_refer_t &destref,
   return moved;
   }
 
+static bool
+mh_to_numeric_edited(const cbl_refer_t &destref,
+                     const cbl_refer_t &sourceref,
+                           cbl_round_t  rounded,
+                           tree         size_error)
+  {
+  bool moved = false;
+
+  if(      destref.field->type  == FldNumericEdited
+      &&   destref.field->codeset.stride() == 1
+      && !(destref.field->attr   & scaled_e)
+      && (!(sourceref.field->attr & intermediate_e) || sourceref.field->type == FldLiteralN)
+
+      &&  (    sourceref.field->type == FldNumericBinary
+            || sourceref.field->type == FldNumericBin5
+            || sourceref.field->type == FldNumericDisplay
+            || sourceref.field->type == FldLiteralN
+            || sourceref.field->type == FldIndex
+            || sourceref.field->type == FldPointer ) )
+    {
+    const charmap_t *charmap = __gg__get_charmap(destref.field->codeset.encoding);
+    if( !charmap->is_like_ebcdic() )
+      {
+      tree value = get_binary_value(sourceref, INT128);
+
+      int scaler  = 0;
+      int rdigits = sourceref.field->data.rdigits;
+      if( sourceref.field->attr & scaled_e)
+        {
+        if( sourceref.field->data.rdigits < 0 )
+          {
+          // This is like 9999PPP, where rdigits = -3
+          scaler = sourceref.field->data.rdigits;
+          rdigits = 0;
+          }
+        else
+          {
+          // This is like PPP9999, where rdigits=3 and digits=4
+          rdigits =   sourceref.field->data.digits
+                    + sourceref.field->data.rdigits;
+          }
+        }
+      // We have to make the source decimal point position line up with that of
+      // the destination.
+      scaler = destref.field->data.rdigits - rdigits - scaler;
+
+      // To line up the decimal points we multiply value by 10**scaler
+      if( scaler > 0 )
+        {
+        FIXED_WIDE_INT(128) power_of_ten = get_power_of_ten( scaler );
+        tree pot = wide_int_to_tree(INT128, power_of_ten);
+        value = gg_multiply(value, pot);
+        }
+      else if( scaler < 0 )
+        {
+        FIXED_WIDE_INT(128) power_of_ten = get_power_of_ten( -scaler );
+        tree pot = wide_int_to_tree(INT128, power_of_ten);
+        value =   gg_call_expr(INT128,
+                               "__gg__int128_to_int128_rounded",
+                               build_int_cst_type(INT, rounded),
+                               value,
+                               pot,
+                               NULL_TREE);
+        }
+      // The decimal points are lined up.
+      if( size_error )
+        {
+        FIXED_WIDE_INT(128) power_of_ten =
+                              get_power_of_ten( destref.field->data.digits );
+        tree mask = wide_int_to_tree(INT128, power_of_ten);
+        IF( gg_abs(value), ge_op, mask )
+          {
+          gg_assign(gg_indirect(size_error),
+                    gg_bitwise_or(gg_indirect(size_error),
+                                  integer_one_node));
+          }
+        ELSE
+          {
+          gg_call(INT,
+                  "__gg__int128_to_ascii_numeric_display",
+                  gg_get_address_of(destref.field->var_decl_node),
+                  get_location(destref),
+                  value,
+                  NULL_TREE);
+          }
+        ENDIF
+        }
+      else
+        {
+        gg_call(INT,
+                "__gg__int128_to_ascii_numeric_display",
+                gg_get_address_of(destref.field->var_decl_node),
+                get_location(destref),
+                value,
+                NULL_TREE);
+        }
+      moved = true;
+      }
+    }
+
+  return moved;
+  }
+
 static void
 copy_native_into_place(cbl_field_t *dest,
                               tree         dest_offset,
@@ -2256,6 +2361,10 @@ mh_alpha_to_alpha(const cbl_refer_t &destref,
      && !sourceref.all
      )
     {
+    charmap_t  *charmap =__gg__get_charmap(destref.field->codeset.encoding);
+    cbl_char_t space = charmap->mapped_character(ascii_space);
+    int stride = charmap->stride();
+
     void (*mover)(tree, tree, tree); // dest, source, count
     mover = have_common_parent(destref, sourceref) ? gg_memmove : gg_memcpy;
 
@@ -2275,26 +2384,41 @@ mh_alpha_to_alpha(const cbl_refer_t &destref,
         {
         // This is a tad more complicated.  The source is too short, so we need
         // to copy over what we can...
-        mover(member(  destref.field->var_decl_node, "data"),
-                 member(sourceref.field->var_decl_node, "data"),
-                 build_int_cst_type(SIZE_T, sourceref.field->data.capacity()));
-        // And then space-fill the rest:
-        size_t fill_bytes =
-            destref.field->data.capacity() - sourceref.field->data.capacity();
+        tree source_len = build_int_cst_type(SIZE_T,
+                                             sourceref.field->data.capacity());
+        mover(member(destref.field->var_decl_node, "data"),
+              member(sourceref.field->var_decl_node, "data"),
+              source_len);
 
-        // ...and then create a memory area with the fill spaces...
-        char *spaces = static_cast<char *>(xmalloc(fill_bytes));
-        charmap_t *charmap =__gg__get_charmap(destref.field->codeset.encoding);
-        charmap->memset(spaces,
-                        charmap->mapped_character(ascii_space),
-                        fill_bytes);
-        // ...and then copy those spaces into place.
-        mover(
-          gg_add(member(destref.field->var_decl_node, "data"),
-                 build_int_cst_type(SIZE_T, sourceref.field->data.capacity())),
-          build_string_literal(fill_bytes, spaces),
-          build_int_cst_type(SIZE_T, fill_bytes));
-        free(spaces);
+        // And then space-fill the rest:
+        if( stride == 1 )
+          {
+          tree dest_len = build_int_cst_type(SIZE_T,
+                                               destref.field->data.capacity());
+          gg_memset(gg_add(member(destref.field->var_decl_node, "data"),
+                           source_len),
+                    build_int_cst_type(INT, space),
+                    gg_subtract(dest_len, source_len));
+          }
+        else
+          {
+          // And then space-fill the rest:
+          size_t fill_bytes =
+              destref.field->data.capacity() - sourceref.field->data.capacity();
+
+          // ...and then create a memory area with the fill spaces...
+          char *spaces = static_cast<char *>(xmalloc(fill_bytes));
+          charmap->memset(spaces,
+                          space,
+                          fill_bytes);
+          // ...and then copy those spaces into place.
+          mover(
+            gg_add(member(destref.field->var_decl_node, "data"),
+                   build_int_cst_type(SIZE_T, sourceref.field->data.capacity())),
+            build_string_literal(fill_bytes, spaces),
+            build_int_cst_type(SIZE_T, fill_bytes));
+          free(spaces);
+          }
         moved = true;
         }
       }
@@ -2325,19 +2449,27 @@ mh_alpha_to_alpha(const cbl_refer_t &destref,
         // The source data is too short.  We need to copy over what we have...
         mover(dest_data, source_data, source_len);
 
-        // And then right-fill the remainder with spaces. Create a buffer with
-        // more than enough spaces for our purposes:
-        size_t fill_bytes = destref.field->data.capacity();
-        char *spaces = static_cast<char *>(xmalloc(fill_bytes));
-        charmap_t *charmap =__gg__get_charmap(destref.field->codeset.encoding);
-        charmap->memset(spaces,
-                        charmap->mapped_character(ascii_space),
-                        fill_bytes);
-        // And then copy enough of those spaces into place.
-        mover(gg_add(dest_data, source_len),
-                  build_string_literal(fill_bytes, spaces),
-                  gg_subtract(dest_len, source_len));
-        free(spaces);
+        // And then right-fill the remainder with spaces.
+        if( stride == 1 )
+          {
+          gg_memset(gg_add(dest_data, source_len),
+                    build_int_cst_type(INT, space),
+                    gg_subtract(dest_len, source_len));
+          }
+        else
+          {
+          // Create a buffer with more than enough spaces for our purposes:
+          size_t fill_bytes = destref.field->data.capacity();
+          char *spaces = static_cast<char *>(xmalloc(fill_bytes));
+          charmap->memset(spaces,
+                          space,
+                          fill_bytes);
+          // And then copy enough of those spaces into place.
+          mover(gg_add(dest_data, source_len),
+                    build_string_literal(fill_bytes, spaces),
+                    gg_subtract(dest_len, source_len));
+          free(spaces);
+          }
         }
       ENDIF
       moved = true;
@@ -2367,19 +2499,27 @@ mh_alpha_to_alpha(const cbl_refer_t &destref,
         // The source data is too short.  We need to copy over what we have...
         mover(dest_data, source_data, source_len);
 
-        // And then right-fill the remainder with spaces. Create a buffer with
-        // more than enough spaces for our purposes:
-        size_t fill_bytes = destref.field->data.capacity();
-        char *spaces = static_cast<char *>(xmalloc(fill_bytes));
-        charmap_t *charmap =__gg__get_charmap(destref.field->codeset.encoding);
-        charmap->memset(spaces,
-                        charmap->mapped_character(ascii_space),
-                        fill_bytes);
-        // And then copy enough of those spaces into place.
-        mover(gg_add(dest_data, source_len),
-                  build_string_literal(fill_bytes, spaces),
-                  gg_subtract(dest_len, source_len));
-        free(spaces);
+        // And then right-fill the remainder with spaces.
+        if( stride == 1 )
+          {
+          gg_memset(gg_add(dest_data, source_len),
+                    build_int_cst_type(INT, space),
+                    gg_subtract(dest_len, source_len));
+          }
+        else
+          {
+          // Create a buffer with more than enough spaces for our purposes:
+          size_t fill_bytes = destref.field->data.capacity();
+          char *spaces = static_cast<char *>(xmalloc(fill_bytes));
+          charmap->memset(spaces,
+                          space,
+                          fill_bytes);
+          // And then copy enough of those spaces into place.
+          mover(gg_add(dest_data, source_len),
+                    build_string_literal(fill_bytes, spaces),
+                    gg_subtract(dest_len, source_len));
+          free(spaces);
+          }
         }
       ENDIF
 
@@ -2413,19 +2553,27 @@ mh_alpha_to_alpha(const cbl_refer_t &destref,
         // The source data is too short.  We need to copy over what we have...
         mover(dest_data, source_data, source_len);
 
-        // And then right-fill the remainder with spaces. Create a buffer with
-        // more than enough spaces for our purposes:
-        size_t fill_bytes = destref.field->data.capacity();
-        char *spaces = static_cast<char *>(xmalloc(fill_bytes));
-        charmap_t *charmap =__gg__get_charmap(destref.field->codeset.encoding);
-        charmap->memset(spaces,
-                        charmap->mapped_character(ascii_space),
-                        fill_bytes);
-        // And then copy enough of those spaces into place.
-        mover(gg_add(dest_data, source_len),
-                  build_string_literal(fill_bytes, spaces),
-                  gg_subtract(dest_len, source_len));
-        free(spaces);
+        // And then right-fill the remainder with spaces.
+        if( stride == 1 )
+          {
+          gg_memset(gg_add(dest_data, source_len),
+                    build_int_cst_type(INT, space),
+                    gg_subtract(dest_len, source_len));
+          }
+        else
+          {
+          // Create a buffer with more than enough spaces for our purposes:
+          size_t fill_bytes = destref.field->data.capacity();
+          char *spaces = static_cast<char *>(xmalloc(fill_bytes));
+          charmap->memset(spaces,
+                          space,
+                          fill_bytes);
+          // And then copy enough of those spaces into place.
+          mover(gg_add(dest_data, source_len),
+                    build_string_literal(fill_bytes, spaces),
+                    gg_subtract(dest_len, source_len));
+          free(spaces);
+          }
         }
       ENDIF
 
@@ -3632,6 +3780,14 @@ move_helper(tree size_error,        // This is an INT
                                 sourceref,
                                 rounded,
                                 size_error);
+    }
+
+  if( !moved )
+    {
+    moved = mh_to_numeric_edited(destref,
+                                 sourceref,
+                                 rounded,
+                                 size_error);
     }
 
   if( !moved )

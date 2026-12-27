@@ -27,10 +27,8 @@ module;
 
 // stdc++.h doesn't include <execution> because of TBB issues;
 // FIXME for now let's avoid the problem by suppressing TBB.
-#ifdef _PSTL_PAR_BACKEND_TBB
-#undef _PSTL_PAR_BACKEND_TBB
-#define _PSTL_PAR_BACKEND_SERIAL
-#endif
+#undef _GLIBCXX_USE_TBB_PAR_BACKEND
+#define _GLIBCXX_USE_TBB_PAR_BACKEND 0
 #include <execution>
 
 // Module std does include deprecated library interfaces.
@@ -695,6 +693,16 @@ export namespace std
 #if __cpp_lib_byteswap // >= C++23
   using std::byteswap;
 #endif
+#if __cpp_lib_bitops >= 202606L // >= C++29
+  using std::shl;
+  using std::shr;
+#endif
+#if __cpp_lib_bitops >= 202607L // >= C++29
+  using std::bit_reverse;
+  using std::bit_repeat;
+  using std::bit_compress;
+  using std::bit_expand;
+#endif
 }
 
 // 22.9 <bitset>
@@ -1032,6 +1040,10 @@ export namespace std::contracts
   using std::contracts::detection_mode;
   using std::contracts::contract_violation;
   using std::contracts::invoke_default_contract_violation_handler;
+  namespace controls
+  {
+    using std::contracts::controls::enforced;
+  }
 }
 #endif // __cpp_lib_contracts
 
@@ -2074,6 +2086,9 @@ export namespace std
 #ifdef __glibcxx_allocate_at_least
   using std::allocation_result;
 #endif
+#if __cpp_lib_start_lifetime
+  using std::start_lifetime;
+#endif
 }
 
 // 20.4 <memory_resource>
@@ -2345,6 +2360,11 @@ export namespace std
     using std::meta::unwrap_ref_decay;
     using std::meta::tuple_size;
     using std::meta::tuple_element;
+#if __glibcxx_apply >= 202506L
+    using std::meta::is_applicable_type;
+    using std::meta::is_nothrow_applicable_type;
+    using std::meta::apply_result;
+#endif
     using std::meta::variant_size;
     using std::meta::variant_alternative;
     using std::meta::type_order;
@@ -2469,6 +2489,11 @@ export namespace std
   using std::saturating_mul;
   using std::saturating_div;
   using std::saturating_cast;
+#endif
+#if __cpp_lib_clmul
+  using std::wide_result;
+  using std::widening_clmul;
+  using std::clmul;
 #endif
 }
 
@@ -3612,6 +3637,14 @@ export namespace std
 #endif
 #if __cpp_lib_within_lifetime >= 202306L
   using std::is_within_lifetime;
+#endif
+#if __cpp_lib_apply >= 202506L
+  using std::apply_result;
+  using std::apply_result_t;
+  using std::is_applicable;
+  using std::is_applicable_v;
+  using std::is_nothrow_applicable;
+  using std::is_nothrow_applicable_v;
 #endif
 }
 

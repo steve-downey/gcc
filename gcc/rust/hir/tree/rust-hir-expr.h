@@ -1413,6 +1413,7 @@ class CallExpr : public ExprWithoutBlock
 {
   std::unique_ptr<Expr> function;
   std::vector<std::unique_ptr<Expr>> params;
+  std::vector<size_t> const_argument_indexes;
   location_t locus;
 
 public:
@@ -1439,6 +1440,22 @@ public:
 
   void accept_vis (HIRFullVisitor &vis) override;
   void accept_vis (HIRExpressionVisitor &vis) override;
+
+  void set_const_argument_indexes (const std::vector<size_t> &indexes)
+  {
+    const_argument_indexes = indexes;
+  }
+
+  bool is_const_argument (size_t index) const
+  {
+    for (auto const_index : const_argument_indexes)
+      {
+	if (index == const_index)
+	  return true;
+      }
+
+    return false;
+  }
 
   bool has_fnexpr () const { return function != nullptr; }
   Expr &get_fnexpr () { return *function; }
@@ -3297,18 +3314,18 @@ public:
   AST::AttrVec outer_attrs;
   std::vector<LlvmOperand> inputs;
   std::vector<LlvmOperand> outputs;
-  std::vector<AST::TupleTemplateStr> templates;
+  AST::TupleTemplateStr template_str;
   std::vector<AST::TupleClobber> clobbers;
   Options options;
 
   LlvmInlineAsm (location_t locus, std::vector<LlvmOperand> inputs,
 		 std::vector<LlvmOperand> outputs,
-		 std::vector<AST::TupleTemplateStr> templates,
+		 AST::TupleTemplateStr template_str,
 		 std::vector<AST::TupleClobber> clobbers, Options options,
 		 AST::AttrVec outer_attrs, Analysis::NodeMapping mappings)
     : ExprWithoutBlock (mappings, std::move (outer_attrs)), locus (locus),
       inputs (std::move (inputs)), outputs (std::move (outputs)),
-      templates (std::move (templates)), clobbers (std::move (clobbers)),
+      template_str (std::move (template_str)), clobbers (std::move (clobbers)),
       options (options)
   {}
 
@@ -3326,7 +3343,7 @@ public:
     return new LlvmInlineAsm (*this);
   }
 
-  std::vector<AST::TupleTemplateStr> &get_templates () { return templates; }
+  AST::TupleTemplateStr &get_template () { return template_str; }
 
   Expr::ExprType get_expression_type () const override
   {

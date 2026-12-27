@@ -64,6 +64,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "gimple-fold.h"
 #include "rtx-vector-builder.h"
 #include "tree-pretty-print.h"
+#include "tree-eh.h"
 #include "flags.h"
 #include "internal-fn.h"
 #include "gimple-range.h"
@@ -104,8 +105,8 @@ static rtx do_store_flag (const_sepops, rtx, machine_mode);
 #ifdef PUSH_ROUNDING
 static void emit_single_push_insn (machine_mode, rtx, tree);
 #endif
-static void do_tablejump (rtx, machine_mode, rtx, rtx, rtx,
-			  profile_probability);
+static void do_tablejump (rtx, machine_mode, rtx, rtx_code_label *,
+			  rtx_code_label *, profile_probability);
 static rtx const_vector_from_tree (tree);
 static tree tree_expr_size (const_tree);
 static void convert_mode_scalar (rtx, rtx, int);
@@ -2451,7 +2452,7 @@ emit_block_move_via_loop (rtx x, rtx y, rtx size,
 
   iter_mode = GET_MODE (size);
   if (iter_mode == VOIDmode)
-    iter_mode = word_mode;
+    iter_mode = TYPE_MODE (sizetype);
 
   top_label = gen_label_rtx ();
   cmp_label = gen_label_rtx ();
@@ -2705,7 +2706,7 @@ emit_block_cmp_via_loop (rtx x, rtx y, rtx len, tree len_type, rtx target,
 
   iter_mode = GET_MODE (len);
   if (iter_mode == VOIDmode)
-    iter_mode = word_mode;
+    iter_mode = TYPE_MODE (sizetype);
 
   rtx iter_init = const0_rtx;
   rtx_code iter_cond = LTU;
@@ -3845,17 +3846,15 @@ use_group_regs (rtx *call_fusage, rtx regs)
    assignment and the code of the expression on the RHS is CODE.  Return
    NULL otherwise.  */
 
-static gimple *
+static gassign *
 get_def_for_expr (tree name, enum tree_code code)
 {
-  gimple *def_stmt;
 
   if (TREE_CODE (name) != SSA_NAME)
     return NULL;
 
-  def_stmt = get_gimple_for_ssa_name (name);
+  auto def_stmt = safe_dyn_cast<gassign *> (get_gimple_for_ssa_name (name));
   if (!def_stmt
-      || !is_gimple_assign (def_stmt)
       || gimple_assign_rhs_code (def_stmt) != code)
     return NULL;
 
@@ -3866,17 +3865,15 @@ get_def_for_expr (tree name, enum tree_code code)
    assignment and the class of the expression on the RHS is CLASS.  Return
    NULL otherwise.  */
 
-static gimple *
+gassign *
 get_def_for_expr_class (tree name, enum tree_code_class tclass)
 {
-  gimple *def_stmt;
 
   if (TREE_CODE (name) != SSA_NAME)
     return NULL;
 
-  def_stmt = get_gimple_for_ssa_name (name);
+  auto def_stmt = safe_dyn_cast<gassign *> (get_gimple_for_ssa_name (name));
   if (!def_stmt
-      || !is_gimple_assign (def_stmt)
       || TREE_CODE_CLASS (gimple_assign_rhs_code (def_stmt)) != tclass)
     return NULL;
 
@@ -5695,7 +5692,6 @@ optimize_bitfield_assignment_op (poly_uint64 pbitsize,
   tree op0, op1;
   rtx value, result;
   optab binop;
-  gimple *srcstmt;
   enum tree_code code;
 
   unsigned HOST_WIDE_INT bitsize, bitpos, bitregion_start, bitregion_end;
@@ -5717,9 +5713,8 @@ optimize_bitfield_assignment_op (poly_uint64 pbitsize,
   if (TREE_CODE (TREE_TYPE (src)) != INTEGER_TYPE)
     return false;
 
-  srcstmt = get_gimple_for_ssa_name (src);
+  auto srcstmt = safe_dyn_cast<gassign *> (get_gimple_for_ssa_name (src));
   if (!srcstmt
-      || !is_gimple_assign (srcstmt)
       || TREE_CODE_CLASS (gimple_assign_rhs_code (srcstmt)) != tcc_binary)
     return false;
 
@@ -5732,12 +5727,11 @@ optimize_bitfield_assignment_op (poly_uint64 pbitsize,
      be from a bitfield load.  */
   if (TREE_CODE (op0) == SSA_NAME)
     {
-      gimple *op0stmt = get_gimple_for_ssa_name (op0);
+      auto *op0stmt = safe_dyn_cast<gassign *> (get_gimple_for_ssa_name (op0));
 
       /* We want to eventually have OP0 be the same as TO, which
 	 should be a bitfield.  */
       if (!op0stmt
-	  || !is_gimple_assign (op0stmt)
 	  || gimple_assign_rhs_code (op0stmt) != TREE_CODE (to))
 	return false;
       op0 = gimple_assign_rhs1 (op0stmt);
@@ -6328,7 +6322,7 @@ expand_assignment (tree to, tree from, bool nontemporal)
 	      /* If the field is at offset zero, we could have been given the
 		 DECL_RTX of the parent struct.  Don't munge it.  */
 	      to_rtx = shallow_copy_rtx (to_rtx);
-	      set_mem_attributes_minus_bitpos (to_rtx, to, 0, bitpos);
+	      set_mem_attributes_minus_bitpos (to_rtx, to, 0, bitpos, true);
 	      if (volatilep)
 		MEM_VOLATILE_P (to_rtx) = 1;
 	    }
@@ -7106,8 +7100,7 @@ count_type_elements (const_tree type, bool for_ctor_p)
 	      m = count_type_elements (TREE_TYPE (f), false);
 	      /* If the field doesn't span the whole union, add an extra
 		 scalar for the rest.  */
-	      if (simple_cst_equal (TYPE_SIZE (TREE_TYPE (f)),
-				    TYPE_SIZE (type)) != 1)
+	      if (simple_cst_equal (DECL_SIZE (f), TYPE_SIZE (type)) != 1)
 		m++;
 	      if (n < m)
 		n = m;
@@ -7135,6 +7128,8 @@ count_type_elements (const_tree type, bool for_ctor_p)
     case POINTER_TYPE:
     case OFFSET_TYPE:
     case REFERENCE_TYPE:
+    /* This could represent the C++ std::meta::info type.  */
+    case LANG_TYPE:
     case NULLPTR_TYPE:
     case OPAQUE_TYPE:
     case BITINT_TYPE:
@@ -7146,7 +7141,6 @@ count_type_elements (const_tree type, bool for_ctor_p)
     case VOID_TYPE:
     case METHOD_TYPE:
     case FUNCTION_TYPE:
-    case LANG_TYPE:
     default:
       gcc_unreachable ();
     }
@@ -7222,9 +7216,17 @@ categorize_ctor_elements_1 (const_tree ctor, HOST_WIDE_INT *p_nz_elts,
 	  break;
 
 	case STRING_CST:
-	  nz_elts += mult * TREE_STRING_LENGTH (value);
-	  unique_nz_elts += TREE_STRING_LENGTH (value);
-	  init_elts += mult * TREE_STRING_LENGTH (value);
+	  {
+	    HOST_WIDE_INT len = TREE_STRING_LENGTH (value);
+	    nz_elts += mult * len;
+	    unique_nz_elts += len;
+	    /* Count implicit trailing zeros as well, so that the density
+	       heuristic can prefer clearing to copying a mostly-zero
+	       aggregate from read-only data.  */
+	    if (tree_fits_shwi_p (TYPE_SIZE_UNIT (elt_type)))
+	      len = MAX (len, tree_to_shwi (TYPE_SIZE_UNIT (elt_type)));
+	    init_elts += mult * len;
+	  }
 	  break;
 
 	case RAW_DATA_CST:
@@ -7285,23 +7287,45 @@ categorize_ctor_elements_1 (const_tree ctor, HOST_WIDE_INT *p_nz_elts,
 	}
     }
 
-  if (!p_complete->sparse && !complete_ctor_at_level_p (TREE_TYPE (ctor),
-						num_fields, elt_type))
+  if (!p_complete->sparse
+      && !complete_ctor_at_level_p (TREE_TYPE (ctor),
+				    num_fields, elt_type))
     p_complete->sparse = true;
   else if (TREE_CODE (TREE_TYPE (ctor)) == UNION_TYPE
 	   || TREE_CODE (TREE_TYPE (ctor)) == QUAL_UNION_TYPE)
     {
+      tree member = NULL_TREE;
+      if (num_fields)
+	{
+	  member = CONSTRUCTOR_ELT (ctor, 0)->index;
+	  if (!member)
+	    {
+	      for (member = TYPE_FIELDS (TREE_TYPE (ctor)); member;
+		   member = DECL_CHAIN (member))
+		if (TREE_CODE (member) == FIELD_DECL)
+		  break;
+	    }
+	  if (member
+	      && DECL_BIT_FIELD (member)
+	      && !p_complete->sparse
+	      && flag_zero_init_padding_bits >= ZERO_INIT_PADDING_BITS_UNIONS
+	      && simple_cst_equal (TYPE_SIZE (TREE_TYPE (ctor)),
+				   DECL_SIZE (member)) != 1)
+	    p_complete->sparse = true;
+	}
       if (!p_complete->sparse
 	  && CONSTRUCTOR_ZERO_PADDING_BITS (ctor)
 	  && (num_fields
 	      ? simple_cst_equal (TYPE_SIZE (TREE_TYPE (ctor)),
-				  TYPE_SIZE (elt_type)) != 1
+				  member ? DECL_SIZE (member)
+				  : TYPE_SIZE (elt_type)) != 1
 	      : type_has_padding_at_level_p (TREE_TYPE (ctor))))
 	p_complete->sparse = true;
       else if (!p_complete->sparse && !p_complete->padded_union
 	       && (num_fields
 		   ? simple_cst_equal (TYPE_SIZE (TREE_TYPE (ctor)),
-				       TYPE_SIZE (elt_type)) != 1
+				       member ? DECL_SIZE (member)
+				       : TYPE_SIZE (elt_type)) != 1
 		   : type_has_padding_at_level_p (TREE_TYPE (ctor))))
 	p_complete->padded_union = true;
     }
@@ -7541,6 +7565,7 @@ store_constructor (tree exp, rtx target, int cleared, poly_int64 size,
 {
   tree type = TREE_TYPE (exp);
   HOST_WIDE_INT exp_size = int_size_in_bytes (type);
+  gcc_assert (known_ge (size, 0));
   poly_int64 bitregion_end = known_gt (size, 0) ? size * BITS_PER_UNIT - 1 : 0;
 
   switch (TREE_CODE (type))
@@ -7585,9 +7610,8 @@ store_constructor (tree exp, rtx target, int cleared, poly_int64 size,
 	   the whole structure first.  Don't do this if TARGET is a
 	   register whose mode size isn't equal to SIZE since
 	   clear_storage can't handle this case.  */
-	else if (known_size_p (size)
-		 && (((int) CONSTRUCTOR_NELTS (exp) != fields_length (type))
-		     || mostly_zeros_p (exp))
+	else if ((((int) CONSTRUCTOR_NELTS (exp) != fields_length (type))
+		  || mostly_zeros_p (exp))
 		 && (!REG_P (target)
 		     || known_eq (GET_MODE_SIZE (GET_MODE (target)), size)))
 	  {
@@ -8343,7 +8367,7 @@ store_field (rtx target, poly_int64 bitsize, poly_int64 bitpos,
 	  && DECL_MODE (TREE_OPERAND (TREE_OPERAND (exp, 0), 0)) != BLKmode))
     {
       rtx temp;
-      gimple *nop_def;
+      gassign *nop_def;
 
       /* If EXP is a NOP_EXPR of precision less than its mode, then that
 	 implies a mask operation.  If the precision is the same size as
@@ -8845,16 +8869,17 @@ force_operand (rtx value, rtx target)
 	    return expand_divmod (0,
 				  FLOAT_MODE_P (GET_MODE (value))
 				  ? RDIV_EXPR : TRUNC_DIV_EXPR,
-				  GET_MODE (value), op1, op2, target, 0);
+				  GET_MODE (value), op1, op2, target, 0, -1,
+				  OPTAB_LIB_WIDEN);
 	case MOD:
 	  return expand_divmod (1, TRUNC_MOD_EXPR, GET_MODE (value), op1, op2,
-				target, 0);
+				target, 0, -1, OPTAB_LIB_WIDEN);
 	case UDIV:
 	  return expand_divmod (0, TRUNC_DIV_EXPR, GET_MODE (value), op1, op2,
-				target, 1);
+				target, 1, -1, OPTAB_LIB_WIDEN);
 	case UMOD:
 	  return expand_divmod (1, TRUNC_MOD_EXPR, GET_MODE (value), op1, op2,
-				target, 1);
+				target, 1, -1, OPTAB_LIB_WIDEN);
 	case ASHIFTRT:
 	  return expand_simple_binop (GET_MODE (value), code, op1, op2,
 				      target, 0, OPTAB_LIB_WIDEN);
@@ -9571,7 +9596,8 @@ expand_constructor (tree exp, rtx target, enum expand_modifier modifier,
       target = assign_temp (type, TREE_ADDRESSABLE (exp), 1);
     }
 
-  store_constructor (exp, target, 0, int_expr_size (exp), false);
+  store_constructor (exp, target, 0, tree_to_poly_int64 (size_in_bytes (type)),
+		     false);
   return target;
 }
 
@@ -9821,6 +9847,35 @@ near_pow2_divisor_range_p (tree op, wide_int &lower)
 	  && (wi::popcount (lower) == 1 || wi::popcount (upper) == 1));
 }
 
+/* Determine the value range of OP at the current statement.
+   Returns true if range is known, stores bounds in MIN_VAL and MAX_VAL.  */
+
+static bool
+determine_value_range (tree op, wide_int *min_val, wide_int *max_val)
+{
+  if (!currently_expanding_gimple_stmt)
+    return false;
+
+  if (TREE_CODE (op) != SSA_NAME)
+    return false;
+
+  tree type = TREE_TYPE (op);
+  if (!INTEGRAL_TYPE_P (type))
+    return false;
+
+  int_range_max r;
+  if (!get_range_query (cfun)->range_of_expr (r, op,
+					      currently_expanding_gimple_stmt))
+    return false;
+
+  if (r.undefined_p () || r.varying_p ())
+    return false;
+
+  *min_val = r.lower_bound ();
+  *max_val = r.upper_bound ();
+  return true;
+}
+
 /* Helper function of expand_expr_2, expand a division or modulo.
    op0 and op1 should be already expanded treeop0 and treeop1, using
    expand_operands.  */
@@ -9854,9 +9909,9 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
       do_pending_stack_adjust ();
       start_sequence ();
       rtx q_lower = expand_divmod (0, TRUNC_DIV_EXPR, mode, op0, op_lower,
-				   NULL_RTX, unsignedp);
+				   NULL_RTX, unsignedp, -1, OPTAB_LIB_WIDEN);
       rtx q_upper = expand_divmod (0, TRUNC_DIV_EXPR, mode, op0, op_upper,
-				   NULL_RTX, unsignedp);
+				   NULL_RTX, unsignedp, -1, OPTAB_LIB_WIDEN);
       rtx split_ret
 	= emit_conditional_move (target, { EQ, op1, op_lower, int_mode },
 				 q_lower, q_upper, int_mode, unsignedp);
@@ -9872,6 +9927,34 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
 	}
     }
 
+  /* Calculate dividend precision from value range if available.  */
+  int dividend_prec = -1;
+
+  if (SCALAR_INT_MODE_P (mode)
+      && optimize >= 2
+      && TREE_CODE (treeop1) == INTEGER_CST)
+    {
+      wide_int min_val, max_val;
+      if (determine_value_range (treeop0, &min_val, &max_val))
+	{
+	  if (unsignedp || wi::ges_p (min_val, 0))
+	    {
+	      /* Unsigned or known non-negative: precision from upper bound.  */
+	      dividend_prec = wi::min_precision (max_val, UNSIGNED);
+	    }
+	  else
+	    {
+	      /* Signed with possible negative values.  Take the unsigned
+		 precision of the larger of -(min + 1) and max (or just
+		 -(min + 1) when max < 0, since -(min + 1) dominates then).  */
+	      wide_int neg_side = -(min_val + 1);
+	      wide_int pos_side = wi::ges_p (max_val, 0) ? max_val : neg_side;
+	      wide_int worst = wi::umax (neg_side, pos_side);
+	      dividend_prec = wi::min_precision (worst, UNSIGNED);
+	    }
+	}
+    }
+
   if (SCALAR_INT_MODE_P (mode)
       && optimize >= 2
       && get_range_pos_neg (treeop0, currently_expanding_gimple_stmt) == 1
@@ -9882,10 +9965,12 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
 	 division or modulo.  Choose the cheaper sequence in that case.  */
       do_pending_stack_adjust ();
       start_sequence ();
-      rtx uns_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 1);
+      rtx uns_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 1,
+				   dividend_prec, OPTAB_LIB_WIDEN);
       rtx_insn *uns_insns = end_sequence ();
       start_sequence ();
-      rtx sgn_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 0);
+      rtx sgn_ret = expand_divmod (mod_p, code, mode, op0, op1, target, 0,
+				   dividend_prec, OPTAB_LIB_WIDEN);
       rtx_insn *sgn_insns = end_sequence ();
       unsigned uns_cost = seq_cost (uns_insns, speed_p);
       unsigned sgn_cost = seq_cost (sgn_insns, speed_p);
@@ -9913,7 +9998,8 @@ expand_expr_divmod (tree_code code, machine_mode mode, tree treeop0,
       emit_insn (sgn_insns);
       return sgn_ret;
     }
-  return expand_divmod (mod_p, code, mode, op0, op1, target, unsignedp);
+  return expand_divmod (mod_p, code, mode, op0, op1, target, unsignedp,
+			dividend_prec, OPTAB_LIB_WIDEN);
 }
 
 /* Return true if EXP has a range of values [0..1], false
@@ -10319,7 +10405,7 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
 	  && TYPE_MODE (TREE_TYPE (treeop0))
 	     == TYPE_MODE (TREE_TYPE (treeop1)))
 	{
-	  gimple *def = get_def_for_expr (treeop1, NEGATE_EXPR);
+	  gassign *def = get_def_for_expr (treeop1, NEGATE_EXPR);
 	  if (def)
 	    {
 	      treeop1 = gimple_assign_rhs1 (def);
@@ -10532,8 +10618,8 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
 
       if (SCALAR_INT_MODE_P (mode) && optimize >= 2)
 	{
-	  gimple *def_stmt0 = get_def_for_expr (treeop0, TRUNC_DIV_EXPR);
-	  gimple *def_stmt1 = get_def_for_expr (treeop1, TRUNC_DIV_EXPR);
+	  gassign *def_stmt0 = get_def_for_expr (treeop0, TRUNC_DIV_EXPR);
+	  gassign *def_stmt1 = get_def_for_expr (treeop1, TRUNC_DIV_EXPR);
 	  if (def_stmt0
 	      && !operand_equal_p (treeop1, gimple_assign_rhs2 (def_stmt0), 0))
 	    def_stmt0 = NULL;
@@ -10863,8 +10949,17 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
 	 but that is probably not worth while.  */
 
     case BIT_AND_EXPR:
+      goto binop;
+
     case BIT_IOR_EXPR:
     case BIT_XOR_EXPR:
+      if ((get_nonzero_bits (treeop0) & get_nonzero_bits (treeop1)) == 0)
+	{
+	  expand_operands (treeop0, treeop1,
+			   subtarget, &op0, &op1, EXPAND_NORMAL);
+	  this_optab = aop_optab;
+	  goto binop3;
+	}
       goto binop;
 
     case LROTATE_EXPR:
@@ -10945,9 +11040,8 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
 	    && TREE_CONSTANT (treeop1)
 	    && TREE_CODE (treeop0) == SSA_NAME)
 	  {
-	    gimple *def = SSA_NAME_DEF_STMT (treeop0);
-	    if (is_gimple_assign (def)
-		&& gimple_assign_rhs_code (def) == NOP_EXPR)
+	    auto *def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (treeop0));
+	    if (def && gimple_assign_rhs_code (def) == NOP_EXPR)
 	      {
 		scalar_int_mode rmode = SCALAR_INT_TYPE_MODE
 		  (TREE_TYPE (gimple_assign_rhs1 (def)));
@@ -11302,13 +11396,12 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
 	  return temp;
 
 	/* If we are not to produce a result, we have no target.  Otherwise,
-	   if a target was specified use it; it will not be used as an
-	   intermediate target unless it is safe.  If no target, use a
-	   temporary.  */
+	   if a target was specified use it.  The condition is evaluated
+	   before either arm is stored, so the target cannot disturb it.
+	   If no target, use a temporary.  */
 
 	if (modifier != EXPAND_STACK_PARM
 	    && original_target
-	    && safe_from_p (original_target, treeop0, 1)
 	    && GET_MODE (original_target) == mode
 	    && !MEM_P (original_target))
 	  temp = original_target;
@@ -11521,6 +11614,10 @@ expand_expr_real_1 (tree exp, rtx target, machine_mode tmode,
   tree treeop0, treeop1, treeop2;
   tree ssa_name = NULL_TREE;
   gimple *g;
+
+  /* EXPAND_NORMAL is the only modifier that guarantees that a memory
+     reference describes a load.  Use store semantics otherwise.  */
+  const bool may_store_p = modifier != EXPAND_NORMAL;
 
   /* Some ABIs define padding bits in _BitInt uninitialized.  Normally, RTL
      expansion sign/zero extends integral types with less than mode precision
@@ -11758,6 +11855,11 @@ expand_expr_real_1 (tree exp, rtx target, machine_mode tmode,
 	decl_rtl = change_address (decl_rtl, TYPE_MODE (type), 0);
       else
 	decl_rtl = copy_rtx (decl_rtl);
+
+      if (exp && MEM_P (decl_rtl))
+	MEM_NOTRAP_P (decl_rtl)
+	  = !(may_store_p
+	      ? lhs_could_trap_p (exp) : tree_could_trap_p (exp));
 
       /* Record writes to register variables.  */
       if (modifier == EXPAND_WRITE
@@ -12077,7 +12179,7 @@ expand_expr_real_1 (tree exp, rtx target, machine_mode tmode,
 	op0 = addr_for_mem_ref (exp, as, true);
 	op0 = memory_address_addr_space (mode, op0, as);
 	temp = gen_rtx_MEM (mode, op0);
-	set_mem_attributes (temp, exp, 0);
+	set_mem_attributes (temp, exp, 0, may_store_p);
 	set_mem_addr_space (temp, as);
 	align = get_object_alignment (exp);
 	if (modifier != EXPAND_WRITE
@@ -12164,7 +12266,7 @@ expand_expr_real_1 (tree exp, rtx target, machine_mode tmode,
 	    op0 = memory_address_addr_space (mode, op0, as);
 	  }
 	temp = gen_rtx_MEM (mode, op0);
-	set_mem_attributes (temp, exp, 0);
+	set_mem_attributes (temp, exp, 0, may_store_p);
 	set_mem_addr_space (temp, as);
 	if (TREE_THIS_VOLATILE (exp))
 	  MEM_VOLATILE_P (temp) = 1;
@@ -12733,7 +12835,7 @@ expand_expr_real_1 (tree exp, rtx target, machine_mode tmode,
 	   we should just honor its original memory attributes.  */
 	if (!(TREE_CODE (tem) == SSA_NAME
 	      && (MEM_P (orig_op0) || CONSTANT_P (orig_op0))))
-	  set_mem_attributes (op0, exp, 0);
+	  set_mem_attributes (op0, exp, 0, may_store_p);
 
 	if (REG_P (XEXP (op0, 0)))
 	  mark_reg_pointer (XEXP (op0, 0), MEM_ALIGN (op0));
@@ -12865,7 +12967,7 @@ expand_expr_real_1 (tree exp, rtx target, machine_mode tmode,
 		if (op0 == orig_op0)
 		  op0 = copy_rtx (op0);
 
-		set_mem_attributes (op0, treeop0, 0);
+		set_mem_attributes (op0, treeop0, 0, may_store_p);
 		if (REG_P (XEXP (op0, 0)))
 		  mark_reg_pointer (XEXP (op0, 0), MEM_ALIGN (op0));
 
@@ -13015,6 +13117,14 @@ expand_expr_real_1 (tree exp, rtx target, machine_mode tmode,
 
 	  op0 = adjust_address (op0, mode, 0);
 	}
+
+      /* On !bitint_extended targets extend VIEW_CONVERT_EXPRs to narrower
+	 _BitInt.  */
+      if (BITINT_TYPE_P (type)
+	  && (!INTEGRAL_TYPE_P (TREE_TYPE (treeop0))
+	      || TYPE_PRECISION (type) < TYPE_PRECISION (TREE_TYPE (treeop0))
+	      || TYPE_UNSIGNED (type) != TYPE_UNSIGNED (TREE_TYPE (treeop0))))
+	return EXTEND_BITINT (op0);
 
       return op0;
 
@@ -13544,7 +13654,7 @@ byte_representation (tree arg, tree *ptr_offset, tree *mem_size, tree *decl)
 enum tree_code
 maybe_optimize_pow2p_mod_cmp (enum tree_code code, tree *arg0, tree *arg1)
 {
-  gimple *stmt = get_def_for_expr (*arg0, TRUNC_MOD_EXPR);
+  gassign *stmt = get_def_for_expr (*arg0, TRUNC_MOD_EXPR);
   tree treeop0 = gimple_assign_rhs1 (stmt);
   tree treeop1 = gimple_assign_rhs2 (stmt);
   tree type = TREE_TYPE (*arg0);
@@ -13657,7 +13767,7 @@ maybe_optimize_mod_cmp (enum tree_code code, tree *arg0, tree *arg1)
   if (optimize < 2)
     return code;
 
-  gimple *stmt = get_def_for_expr (*arg0, TRUNC_MOD_EXPR);
+  gassign *stmt = get_def_for_expr (*arg0, TRUNC_MOD_EXPR);
   if (stmt == NULL)
     return code;
 
@@ -13726,15 +13836,16 @@ maybe_optimize_mod_cmp (enum tree_code code, tree *arg0, tree *arg1)
   use_operand_p use_p;
   FOR_EACH_IMM_USE_FAST (use_p, imm_iter, treeop0)
     {
-      gimple *use_stmt = USE_STMT (use_p);
+      auto *use_stmt = dyn_cast<gassign *> (USE_STMT (use_p));
+      if (!use_stmt)
+	continue;
       /* Punt if treeop0 is used in the same bb in a division
 	 or another modulo with the same divisor.  We should expect
 	 the division and modulo combined together.  */
       if (use_stmt == stmt
 	  || gimple_bb (use_stmt) != gimple_bb (stmt))
 	continue;
-      if (!is_gimple_assign (use_stmt)
-	  || (gimple_assign_rhs_code (use_stmt) != TRUNC_DIV_EXPR
+      if ((gimple_assign_rhs_code (use_stmt) != TRUNC_DIV_EXPR
 	      && gimple_assign_rhs_code (use_stmt) != TRUNC_MOD_EXPR))
 	continue;
       if (gimple_assign_rhs1 (use_stmt) != treeop0
@@ -13809,7 +13920,7 @@ maybe_optimize_mod_cmp (enum tree_code code, tree *arg0, tree *arg1)
     t = fold_build2_loc (loc, PLUS_EXPR, type, t, c5);
   if (shift)
     {
-      tree s = build_int_cst (NULL_TREE, shift);
+      tree s = build_int_cst (integer_type_node, shift);
       t = fold_build2_loc (loc, RROTATE_EXPR, type, t, s);
     }
 
@@ -13846,7 +13957,7 @@ maybe_optimize_sub_cmp_0 (enum tree_code code, tree *arg0, tree *arg1)
   if (!optimize)
     return;
 
-  gimple *stmt = get_def_for_expr (*arg0, MINUS_EXPR);
+  gassign *stmt = get_def_for_expr (*arg0, MINUS_EXPR);
   if (stmt == NULL)
     return;
 
@@ -13859,6 +13970,30 @@ maybe_optimize_sub_cmp_0 (enum tree_code code, tree *arg0, tree *arg1)
   *arg1 = treeop1;
 }
 
+/* Apply the rewrites of maybe_optimize_mod_cmp and maybe_optimize_sub_cmp_0
+   to the comparison CODE of *ARG0 and *ARG1 when they apply.  Update *ARG0
+   and *ARG1 and return the code of the resulting comparison.  */
+
+enum tree_code
+maybe_optimize_cmp (enum tree_code code, tree *arg0, tree *arg1)
+{
+  /* Optimize (x % C1) == C2 or (x % C1) != C2 if it is beneficial
+     into (x - C2) * C3 < C4.  */
+  if ((code == EQ_EXPR || code == NE_EXPR)
+      && TREE_CODE (*arg0) == SSA_NAME
+      && TREE_CODE (*arg1) == INTEGER_CST)
+    code = maybe_optimize_mod_cmp (code, arg0, arg1);
+
+  /* Optimize (x - y) < 0 into x < y if x - y has undefined overflow.  */
+  if (!TYPE_UNSIGNED (TREE_TYPE (*arg0))
+      && (code == LT_EXPR || code == LE_EXPR
+	  || code == GT_EXPR || code == GE_EXPR)
+      && integer_zerop (*arg1)
+      && TREE_CODE (*arg0) == SSA_NAME)
+    maybe_optimize_sub_cmp_0 (code, arg0, arg1);
+
+  return code;
+}
 
 /* Expand CODE with arguments INNER & (1<<BITNUM) and 0 that represents
    a single bit equality/inequality test, returns where the result is located.  */
@@ -14014,32 +14149,16 @@ do_store_flag (const_sepops ops, rtx target, machine_mode mode)
 	gcc_unreachable ();
     }
 
-  /* Optimize (x % C1) == C2 or (x % C1) != C2 if it is beneficial
-     into (x - C2) * C3 < C4.  */
-  if ((ops->code == EQ_EXPR || ops->code == NE_EXPR)
-      && TREE_CODE (arg0) == SSA_NAME
-      && TREE_CODE (arg1) == INTEGER_CST)
+  enum tree_code new_code = maybe_optimize_cmp (ops->code, &arg0, &arg1);
+  if (new_code != ops->code)
     {
-      enum tree_code new_code = maybe_optimize_mod_cmp (ops->code,
-							&arg0, &arg1);
-      if (new_code != ops->code)
-	{
-	  struct separate_ops nops = *ops;
-	  nops.code = new_code;
-	  nops.op0 = arg0;
-	  nops.op1 = arg1;
-	  nops.type = TREE_TYPE (arg0);
-	  return do_store_flag (&nops, target, mode);
-	}
+      struct separate_ops nops = *ops;
+      nops.code = new_code;
+      nops.op0 = arg0;
+      nops.op1 = arg1;
+      nops.type = TREE_TYPE (arg0);
+      return do_store_flag (&nops, target, mode);
     }
-
-  /* Optimize (x - y) < 0 into x < y if x - y has undefined overflow.  */
-  if (!unsignedp
-      && (ops->code == LT_EXPR || ops->code == LE_EXPR
-	  || ops->code == GT_EXPR || ops->code == GE_EXPR)
-      && integer_zerop (arg1)
-      && TREE_CODE (arg0) == SSA_NAME)
-    maybe_optimize_sub_cmp_0 (ops->code, &arg0, &arg1);
 
   /* Get the rtx comparison code to use.  We know that EXP is a comparison
      operation of some type.  Some comparisons against 1 and -1 can be
@@ -14133,7 +14252,7 @@ do_store_flag (const_sepops ops, rtx target, machine_mode mode)
     {
       tree narg0 = arg0;
       wide_int nz = tree_nonzero_bits (narg0);
-      gimple *srcstmt = get_def_for_expr (narg0, BIT_AND_EXPR);
+      gassign *srcstmt = get_def_for_expr (narg0, BIT_AND_EXPR);
       /* If the defining statement was (x & POW2), then use that instead of
 	 the non-zero bits.  */
       if (srcstmt && integer_pow2p (gimple_assign_rhs2 (srcstmt)))
@@ -14198,8 +14317,8 @@ do_store_flag (const_sepops ops, rtx target, machine_mode mode)
    label.  */
 bool
 try_casesi (tree index_type, tree index_expr, tree minval, tree range,
-	    rtx table_label, rtx default_label, rtx fallback_label,
-            profile_probability default_probability)
+	    rtx_code_label *table_label, rtx_code_label *default_label,
+	    rtx_insn *fallback_label, profile_probability default_probability)
 {
   class expand_operand ops[5];
   scalar_int_mode index_mode = SImode;
@@ -14220,9 +14339,8 @@ try_casesi (tree index_type, tree index_expr, tree minval, tree range,
       minval = integer_zero_node;
       index = expand_normal (index_expr);
       if (default_label)
-        emit_cmp_and_jump_insns (rangertx, index, LTU, NULL_RTX,
-				 omode, 1, default_label,
-                                 default_probability);
+	do_compare_rtx_and_jump (rangertx, index, LTU, 1, omode, NULL_RTX,
+				 NULL, default_label, default_probability);
       /* Now we can safely truncate.  */
       index = convert_to_mode (index_mode, index, 0);
     }
@@ -14268,8 +14386,9 @@ try_casesi (tree index_type, tree index_expr, tree minval, tree range,
    the default label.  */
 
 static void
-do_tablejump (rtx index, machine_mode mode, rtx range, rtx table_label,
-	      rtx default_label, profile_probability default_probability)
+do_tablejump (rtx index, machine_mode mode, rtx range,
+	      rtx_code_label *table_label, rtx_code_label *default_label,
+	      profile_probability default_probability)
 {
   rtx temp, vector;
 
@@ -14285,7 +14404,7 @@ do_tablejump (rtx index, machine_mode mode, rtx range, rtx table_label,
      the maximum value of the range.  */
 
   if (default_label)
-    emit_cmp_and_jump_insns (index, range, GTU, NULL_RTX, mode, 1,
+    do_compare_rtx_and_jump (index, range, GTU, 1, mode, NULL_RTX, NULL,
 			     default_label, default_probability);
 
   /* If index is in range, it must fit in Pmode.
@@ -14347,7 +14466,7 @@ do_tablejump (rtx index, machine_mode mode, rtx range, rtx table_label,
 
 bool
 try_tablejump (tree index_type, tree index_expr, tree minval, tree range,
-	       rtx table_label, rtx default_label,
+	       rtx_code_label *table_label, rtx_code_label *default_label,
 	       profile_probability default_probability)
 {
   rtx index;
@@ -14559,8 +14678,10 @@ unsigned HOST_WIDE_INT
 gf2n_poly_long_div_quotient (unsigned HOST_WIDE_INT polynomial,
 			     unsigned short n)
 {
-  /* The result has degree N, so needs N + 1 bits.  */
-  gcc_assert (n < 64);
+  /* The result has degree N, so needs N + 1 bits.
+     For 64-bit CRC, compute the lower 64 bits of the division.
+     The 65th bit is 1 since the leading bit of polynomial is 1.  */
+  gcc_assert (n <= 64);
 
   /* Perform a division step for the x^2N coefficient.  At this point the
      quotient and remainder have N implicit trailing zeros.  */
@@ -14681,7 +14802,8 @@ generate_reversed_crc_table (unsigned HOST_WIDE_INT polynom,
 
    First, using POLYNOMIAL's value generates CRC table of 256 elements,
    then generates the assembly for the following code,
-   where crc_bit_size and data_bit_size may be 8, 16, 32, 64, depending on CRC:
+   where crc_bit_size may be 8, 16, 32, 64 and data_bit_size multiple of 8,
+   depending on CRC:
 
      for (int i = 0; i < data_bit_size / 8; i++)
        crc = (crc << 8) ^ crc_table[(crc >> (crc_bit_size - 8))
@@ -14695,11 +14817,12 @@ generate_reversed_crc_table (unsigned HOST_WIDE_INT polynom,
 static void
 calculate_table_based_CRC (rtx *crc, const rtx &input_data,
 			   const rtx &polynomial,
-			   machine_mode data_mode)
+			   unsigned short data_bit_size)
 {
   machine_mode mode = GET_MODE (*crc);
-  unsigned short crc_bit_size = GET_MODE_BITSIZE (mode).to_constant ();
-  unsigned short data_size = GET_MODE_SIZE (data_mode).to_constant ();
+  unsigned short crc_bit_size = GET_MODE_PRECISION (mode).to_constant ();
+  gcc_assert (data_bit_size % 8 == 0);
+  unsigned short data_size = data_bit_size / 8;
   rtx tab = generate_crc_table (UINTVAL (polynomial), crc_bit_size);
 
   for (unsigned short i = 0; i < data_size; i++)
@@ -14709,7 +14832,7 @@ calculate_table_based_CRC (rtx *crc, const rtx &input_data,
       rtx op1 = expand_shift (RSHIFT_EXPR, mode, *crc, crc_bit_size - 8,
 			      NULL_RTX, 1);
 
-      /* data >> (8 * (GET_MODE_SIZE (data_mode).to_constant () - i - 1)).  */
+      /* data >> (8 * (data_size - i - 1)).  */
       unsigned range_8 = 8 * (data_size - i - 1);
       /* CRC's mode is always at least as wide as INPUT_DATA.  Convert
 	 INPUT_DATA into CRC's mode.  */
@@ -14717,8 +14840,7 @@ calculate_table_based_CRC (rtx *crc, const rtx &input_data,
       convert_move (data, input_data, 1);
       data = expand_shift (RSHIFT_EXPR, mode, data, range_8, NULL_RTX, 1);
 
-      /* data >> (8 * (GET_MODE_SIZE (mode)
-					.to_constant () - i - 1)) & 0xFF.  */
+      /* data >> (8 * (data_size - i - 1)) & 0xFF.  */
       rtx data_final = expand_and (mode, data,
 				   gen_int_mode (255, mode), NULL_RTX);
 
@@ -14729,9 +14851,9 @@ calculate_table_based_CRC (rtx *crc, const rtx &input_data,
       /* ((crc >> (crc_bit_size - 8)) ^ data_8bit) & 0xFF.  */
       rtx index = expand_and (mode, in, gen_int_mode (255, mode),
 			      NULL_RTX);
-      int log_crc_size = exact_log2 (GET_MODE_SIZE (mode).to_constant ());
-      index = expand_shift (LSHIFT_EXPR, mode, index,
-			    log_crc_size, NULL_RTX, 0);
+      index = expand_mult (mode, index,
+			   gen_int_mode (GET_MODE_SIZE (mode), mode),
+			   NULL_RTX, 1);
 
       rtx addr = gen_reg_rtx (Pmode);
       convert_move (addr, index, 1);
@@ -14766,11 +14888,12 @@ calculate_table_based_CRC (rtx *crc, const rtx &input_data,
 static void
 calculate_table_based_reversed_CRC (rtx *crc, const rtx &input_data,
 				    const rtx &polynomial,
-				    machine_mode data_mode)
+				    unsigned short data_bit_size)
 {
   machine_mode mode = GET_MODE (*crc);
-  unsigned short crc_bit_size = GET_MODE_BITSIZE (mode).to_constant ();
-  unsigned short data_size = GET_MODE_SIZE (data_mode).to_constant ();
+  unsigned short crc_bit_size = GET_MODE_PRECISION (mode).to_constant ();
+  gcc_assert (data_bit_size % 8 == 0);
+  unsigned short data_size = data_bit_size / 8;
   rtx tab = generate_reversed_crc_table (UINTVAL (polynomial), crc_bit_size);
 
   /* CRC's mode is always at least as wide as INPUT_DATA.  Convert
@@ -14795,9 +14918,9 @@ calculate_table_based_reversed_CRC (rtx *crc, const rtx &input_data,
       /* (crc ^ data) & 0xFF.  */
       rtx index = expand_and (mode, in, gen_int_mode (255, mode),
 			      NULL_RTX);
-      int log_crc_size = exact_log2 (GET_MODE_SIZE (mode).to_constant ());
-      index = expand_shift (LSHIFT_EXPR, mode, index,
-			    log_crc_size, NULL_RTX, 0);
+      index = expand_mult (mode, index,
+			   gen_int_mode (GET_MODE_SIZE (mode), mode),
+			   NULL_RTX, 1);
 
       rtx addr = gen_reg_rtx (Pmode);
       convert_move (addr, index, 1);
@@ -14825,7 +14948,7 @@ calculate_table_based_reversed_CRC (rtx *crc, const rtx &input_data,
 
    CRC is OP1, data is OP2 and the polynomial is OP3.
    This must generate a CRC table and an assembly for the following code,
-   where crc_bit_size and data_bit_size may be 8, 16, 32, 64:
+   where crc_bit_size may be 8, 16, 32, 64 and data_bit_size multiple of 8:
    uint_crc_bit_size_t
    crc_crc_bit_size (uint_crc_bit_size_t crc_init,
 		     uint_data_bit_size_t data, size_t size)
@@ -14840,117 +14963,15 @@ calculate_table_based_reversed_CRC (rtx *crc, const rtx &input_data,
 
 void
 expand_crc_table_based (rtx op0, rtx op1, rtx op2, rtx op3,
-			machine_mode data_mode)
+			unsigned short data_bit_size)
 {
   gcc_assert (!CONST_INT_P (op0));
   gcc_assert (CONST_INT_P (op3));
   machine_mode crc_mode = GET_MODE (op0);
   rtx crc = gen_reg_rtx (crc_mode);
   convert_move (crc, op1, 0);
-  calculate_table_based_CRC (&crc, op2, op3, data_mode);
+  calculate_table_based_CRC (&crc, op2, op3, data_bit_size);
   convert_move (op0, crc, 0);
-}
-
-/* Generate the common operation for reflecting values:
-   *OP = (*OP & AND1_VALUE) << SHIFT_VAL | (*OP & AND2_VALUE) >> SHIFT_VAL;  */
-
-void
-gen_common_operation_to_reflect (rtx *op,
-				 unsigned HOST_WIDE_INT and1_value,
-				 unsigned HOST_WIDE_INT and2_value,
-				 unsigned shift_val)
-{
-  rtx op1 = expand_and (GET_MODE (*op), *op,
-			gen_int_mode (and1_value, GET_MODE (*op)), NULL_RTX);
-  op1 = expand_shift (LSHIFT_EXPR, GET_MODE (*op), op1, shift_val, op1, 0);
-  rtx op2 = expand_and (GET_MODE (*op), *op,
-			gen_int_mode (and2_value, GET_MODE (*op)), NULL_RTX);
-  op2 = expand_shift (RSHIFT_EXPR, GET_MODE (*op), op2, shift_val, op2, 1);
-  *op = expand_binop (GET_MODE (*op), ior_optab, op1,
-		      op2, *op, 0, OPTAB_LIB_WIDEN);
-}
-
-/* Reflect 64-bit value for the 64-bit target.  */
-
-void
-reflect_64_bit_value (rtx *op)
-{
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x00000000FFFFFFFF),
-				   HOST_WIDE_INT_C (0xFFFFFFFF00000000), 32);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x0000FFFF0000FFFF),
-				   HOST_WIDE_INT_C (0xFFFF0000FFFF0000), 16);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x00FF00FF00FF00FF),
-				   HOST_WIDE_INT_C (0xFF00FF00FF00FF00), 8);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x0F0F0F0F0F0F0F0F),
-				   HOST_WIDE_INT_C (0xF0F0F0F0F0F0F0F0), 4);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x3333333333333333),
-				   HOST_WIDE_INT_C (0xCCCCCCCCCCCCCCCC), 2);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x5555555555555555),
-				   HOST_WIDE_INT_C (0xAAAAAAAAAAAAAAAA), 1);
-}
-
-/* Reflect 32-bit value for the 32-bit target.  */
-
-void
-reflect_32_bit_value (rtx *op)
-{
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x0000FFFF),
-				  HOST_WIDE_INT_C (0xFFFF0000), 16);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x00FF00FF),
-				  HOST_WIDE_INT_C (0xFF00FF00), 8);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x0F0F0F0F),
-				   HOST_WIDE_INT_C (0xF0F0F0F0), 4);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x33333333),
-				   HOST_WIDE_INT_C (0xCCCCCCCC), 2);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x55555555),
-				   HOST_WIDE_INT_C (0xAAAAAAAA), 1);
-}
-
-/* Reflect 16-bit value for the 16-bit target.  */
-
-void
-reflect_16_bit_value (rtx *op)
-{
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x00FF),
-				   HOST_WIDE_INT_C (0xFF00), 8);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x0F0F),
-				   HOST_WIDE_INT_C (0xF0F0), 4);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x3333),
-				   HOST_WIDE_INT_C (0xCCCC), 2);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x5555),
-				   HOST_WIDE_INT_C (0xAAAA), 1);
-}
-
-/* Reflect 8-bit value for the 8-bit target.  */
-
-void
-reflect_8_bit_value (rtx *op)
-{
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x0F),
-				   HOST_WIDE_INT_C (0xF0), 4);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x33),
-				   HOST_WIDE_INT_C (0xCC), 2);
-  gen_common_operation_to_reflect (op, HOST_WIDE_INT_C (0x55),
-				   HOST_WIDE_INT_C (0xAA), 1);
-}
-
-/* Generate instruction sequence which reflects the value of the OP
-   using shift, and, or operations.  OP's mode may be less than word_mode.  */
-
-void
-generate_reflecting_code_standard (rtx *op)
-{
-  gcc_assert (GET_MODE_BITSIZE (GET_MODE (*op)).to_constant ()  >= 8
-	      && GET_MODE_BITSIZE (GET_MODE (*op)).to_constant () <= 64);
-
-  if (GET_MODE_BITSIZE (GET_MODE (*op)).to_constant () == 64)
-    reflect_64_bit_value (op);
-  else if (GET_MODE_BITSIZE (GET_MODE (*op)).to_constant () == 32)
-    reflect_32_bit_value (op);
-  else if (GET_MODE_BITSIZE (GET_MODE (*op)).to_constant () == 16)
-    reflect_16_bit_value (op);
-  else
-    reflect_8_bit_value (op);
 }
 
 /* Generate table-based reversed CRC code for the given CRC, INPUT_DATA and
@@ -14958,7 +14979,7 @@ generate_reflecting_code_standard (rtx *op)
 
    CRC is OP1, data is OP2 and the polynomial is OP3.
    This generates a reversed CRC table and assembly for the following code,
-   where crc_bit_size and data_bit_size may be 8, 16, 32, 64:
+   where crc_bit_size may be 8, 16, 32, 64 and data_bit_size multiple of 8:
    uint_crc_bit_size_t
    crc_crc_bit_size (uint_crc_bit_size_t crc_init,
 		     uint_data_bit_size_t data)
@@ -14974,13 +14995,13 @@ generate_reflecting_code_standard (rtx *op)
 
 void
 expand_reversed_crc_table_based (rtx op0, rtx op1, rtx op2, rtx op3,
-				 machine_mode data_mode)
+				 unsigned short data_bit_size)
 {
   gcc_assert (!CONST_INT_P (op0));
   gcc_assert (CONST_INT_P (op3));
   machine_mode crc_mode = GET_MODE (op0);
   rtx crc = gen_reg_rtx (crc_mode);
   convert_move (crc, op1, 0);
-  calculate_table_based_reversed_CRC (&crc, op2, op3, data_mode);
+  calculate_table_based_reversed_CRC (&crc, op2, op3, data_bit_size);
   convert_move (op0, crc, 0);
 }

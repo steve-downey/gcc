@@ -2226,8 +2226,41 @@ static const mstring binding_ppc[] =
     minit (NULL, -1)
 };
 
+/* In declare mapper, not all map types are permitted; hence, only
+   a subset is needed.  */
+
+static const mstring omp_map_clause_ops[] =
+{
+    minit ("STORAGE", OMP_MAP_STORAGE),
+    minit ("TO", OMP_MAP_TO),
+    minit ("FROM", OMP_MAP_FROM),
+    minit ("TOFROM", OMP_MAP_TOFROM),
+    minit ("UNSET", OMP_MAP_UNSET),
+    minit (NULL, -1)
+};
+
+enum ab_omp_map_modifier
+{
+  AB_OMP_MAP_MOD_ALWAYS, AB_OMP_MAP_MOD_DELETE, AB_OMP_MAP_MOD_PRESENT,
+  AB_OMP_MAP_MOD_SELF, AB_OMP_MAP_MOD_CLOSE, AB_OMP_MAP_MOD_REF_PTR,
+  AB_OMP_MAP_MOD_REF_PTEE
+};
+
+static const mstring omp_map_modifier_bits[] =
+{
+    minit ("ALWAYS", AB_OMP_MAP_MOD_ALWAYS),
+    minit ("DELETE", AB_OMP_MAP_MOD_DELETE),
+    minit ("PRESENT", AB_OMP_MAP_MOD_PRESENT),
+    minit ("SELF", AB_OMP_MAP_MOD_SELF),
+    minit ("CLOSE", AB_OMP_MAP_MOD_CLOSE),
+    minit ("REF_PTR", AB_OMP_MAP_MOD_REF_PTR),
+    minit ("REF_PTEE", AB_OMP_MAP_MOD_REF_PTEE),
+    minit (NULL, -1)
+};
+
 /* Specialization of mio_name.  */
 DECL_MIO_NAME (ab_attribute)
+DECL_MIO_NAME (ab_omp_map_modifier)
 DECL_MIO_NAME (ar_type)
 DECL_MIO_NAME (array_type)
 DECL_MIO_NAME (bt)
@@ -4389,6 +4422,8 @@ static const mstring omp_declare_simd_clauses[] =
     minit ("UNIFORM", 3),
     minit ("LINEAR", 4),
     minit ("ALIGNED", 5),
+    minit ("SIMDLEN_TYP", 6),
+    minit ("SIMDLEN_DIV", 7),
     minit ("LINEAR_REF", 33),
     minit ("LINEAR_VAL", 34),
     minit ("LINEAR_UVAL", 35),
@@ -4435,12 +4470,26 @@ mio_omp_declare_simd_clauses (gfc_omp_clauses **clausesp)
 	  mio_symbol_ref (&n->sym);
 	  mio_expr (&n->expr);
 	}
+      if (clauses->simdlen_type.type != BT_UNKNOWN)
+	{
+	  gfc_typespec ts = {};
+	  ts.type = clauses->simdlen_type.type;
+	  ts.kind = clauses->simdlen_type.kind;
+	  mio_name (6, omp_declare_simd_clauses);
+	  mio_typespec (&ts);
+	  if (clauses->simdlen_divisor)
+	    {
+	      mio_name (7, omp_declare_simd_clauses);
+	      mio_expr (&clauses->simdlen_divisor);
+	    }
+	}
     }
   else
     {
       if (peek_atom () != ATOM_NAME)
 	return;
 
+      require_atom (ATOM_NAME);
       gfc_omp_namelist **ptrs[3] = { NULL, NULL, NULL };
       gfc_omp_clauses *clauses = *clausesp = gfc_get_omp_clauses ();
       ptrs[0] = &clauses->lists[OMP_LIST_UNIFORM];
@@ -4468,6 +4517,15 @@ mio_omp_declare_simd_clauses (gfc_omp_clauses **clausesp)
 	      if (t != 3)
 		mio_expr (&n->expr);
 	      break;
+	    case 6:
+	      {
+		gfc_typespec ts = {};
+		mio_typespec (&ts);
+		clauses->simdlen_type.type = ts.type;
+		clauses->simdlen_type.kind = ts.kind;
+		break;
+	      }
+	    case 7: mio_expr (&clauses->simdlen_divisor); break;
 	    case 33:
 	    case 34:
 	    case 35:
@@ -4517,7 +4575,6 @@ mio_omp_declare_simd (gfc_namespace *ns, gfc_omp_declare_simd **odsp)
 	  return;
 	}
 
-      require_atom (ATOM_NAME);
       *odsp = ods = gfc_get_omp_declare_simd ();
       ods->where = gfc_current_locus;
       ods->proc_name = ns->proc_name;
@@ -5476,22 +5533,6 @@ load_omp_udrs (void)
 }
 
 
-/* In declare mapper, not all map types are permitted; hence, only
-   a subset is needed.  */
-
-static const mstring omp_map_clause_ops[] =
-{
-    minit ("ALLOC", OMP_MAP_ALLOC),
-    minit ("TO", OMP_MAP_TO),
-    minit ("FROM", OMP_MAP_FROM),
-    minit ("TOFROM", OMP_MAP_TOFROM),
-    minit ("ALWAYS_TO", OMP_MAP_ALWAYS_TO),
-    minit ("ALWAYS_FROM", OMP_MAP_ALWAYS_FROM),
-    minit ("ALWAYS_TOFROM", OMP_MAP_ALWAYS_TOFROM),
-    minit ("UNSET", OMP_MAP_UNSET),
-    minit (NULL, -1)
-};
-
 /* This function loads OpenMP user-defined mappers.  */
 
 static void
@@ -5526,7 +5567,7 @@ load_omp_udms (void)
 
       udm->where = gfc_current_locus;
       udm->mapper_id = mapper_id;
-      udm->mapper_ns = gfc_get_namespace (gfc_current_ns, 1);
+      udm->mapper_ns = gfc_get_namespace (NULL, 0);
       udm->mapper_ns->proc_name = gfc_current_ns->proc_name;
       udm->mapper_ns->omp_udm_ns = 1;
 
@@ -5544,6 +5585,44 @@ load_omp_udms (void)
 	  mio_lparen ();
 
 	  n->u.map.op = (gfc_omp_map_op) mio_name (0, omp_map_clause_ops);
+	  mio_lparen ();
+	  for (;;)
+	    {
+	      atom_type t = parse_atom ();
+	      if (t == ATOM_RPAREN)
+		break;
+	      if (t != ATOM_NAME)
+		bad_module ("Expected map modifier bit name");
+
+	      int i = gfc_string2code (omp_map_modifier_bits, atom_name);
+	      if (i < 0)
+		continue; /* Skip unknown modifiers.  */
+	      switch ((ab_omp_map_modifier) i)
+		{
+		case AB_OMP_MAP_MOD_ALWAYS:
+		  n->u.map.always = true;
+		  break;
+		case AB_OMP_MAP_MOD_DELETE:
+		  n->u.map.delete_p = true;
+		  break;
+		case AB_OMP_MAP_MOD_PRESENT:
+		  n->u.map.present = true;
+		  break;
+		case AB_OMP_MAP_MOD_SELF:
+		  n->u.map.self = true;
+		  break;
+		case AB_OMP_MAP_MOD_CLOSE:
+		  n->u.map.close = true;
+		  break;
+		case AB_OMP_MAP_MOD_REF_PTR:
+		  n->u.map.ref_ptr = true;
+		  break;
+		case AB_OMP_MAP_MOD_REF_PTEE:
+		  n->u.map.ref_ptee = true;
+		  break;
+		}
+	    }
+
 	  mio_symbol_ref (&n->sym);
 	  mio_expr (&n->expr);
 
@@ -5661,7 +5740,9 @@ load_needed (pointer_info *p)
      but not used warnings; don't mark internal symbols such as __vtab,
      __def_init etc. Only mark them if they have been explicitly loaded.  */
 
-  if (only_flag && sym->name[0] != '_' && sym->name[1] != '_')
+  if (only_flag
+      && sym->name[0] != '\0'
+      && !(sym->name[0] == '_' && sym->name[1] == '_'))
     {
       gfc_use_rename *u;
 
@@ -5856,6 +5937,7 @@ check_omp_declare_mappers (gfc_symtree *st)
   while (*udmp)
     {
       gfc_omp_udm *udm = *udmp;
+      udm->var_sym->attr.omp_udm_artificial_var = 1;
       tmp_st.n.omp_udm = udm->next;
       gfc_omp_udm *prev_udm = gfc_omp_udm_find (&tmp_st, &udm->ts);
       if (prev_udm)
@@ -6754,7 +6836,32 @@ write_omp_udm (gfc_omp_udm *udm)
     {
       mio_lparen ();
 
-      mio_name (n->u.map.op, omp_map_clause_ops);
+      mio_name ((n->u.map.op == OMP_MAP_ALLOC || n->u.map.op == OMP_MAP_RELEASE)
+		? OMP_MAP_STORAGE : n->u.map.op,
+		omp_map_clause_ops);
+      mio_lparen ();
+      if (n->u.map.always)
+	MIO_NAME (ab_omp_map_modifier) (AB_OMP_MAP_MOD_ALWAYS,
+					omp_map_modifier_bits);
+      if (n->u.map.delete_p)
+	MIO_NAME (ab_omp_map_modifier) (AB_OMP_MAP_MOD_DELETE,
+					omp_map_modifier_bits);
+      if (n->u.map.present)
+	MIO_NAME (ab_omp_map_modifier) (AB_OMP_MAP_MOD_PRESENT,
+					omp_map_modifier_bits);
+      if (n->u.map.self)
+	MIO_NAME (ab_omp_map_modifier) (AB_OMP_MAP_MOD_SELF,
+					omp_map_modifier_bits);
+      if (n->u.map.close)
+	MIO_NAME (ab_omp_map_modifier) (AB_OMP_MAP_MOD_CLOSE,
+					omp_map_modifier_bits);
+      if (n->u.map.ref_ptr)
+	MIO_NAME (ab_omp_map_modifier) (AB_OMP_MAP_MOD_REF_PTR,
+					omp_map_modifier_bits);
+      if (n->u.map.ref_ptee)
+	MIO_NAME (ab_omp_map_modifier) (AB_OMP_MAP_MOD_REF_PTEE,
+					omp_map_modifier_bits);
+      mio_rparen ();
       mio_symbol_ref (&n->sym);
       mio_expr (&n->expr);
 

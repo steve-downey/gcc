@@ -47,6 +47,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "attribs.h"
 #include "asan.h"
 #include "gimplify.h"
+#include "stor-layout.h"
 
 /* In some instances a tree and a gimple need to be stored in a same table,
    i.e. in hash tables. This is a structure to do this. */
@@ -2752,10 +2753,60 @@ ref_outside_object_p (tree size, poly_offset_int off, tree refsz)
   return false;
 }
 
+/* If PTR is a PARM_DECL or its default SSA definition, return the
+   PARM_DECL.  Otherwise return NULL_TREE.  */
+
+static tree
+parm_decl_from_ptr (tree ptr)
+{
+  if (TREE_CODE (ptr) == SSA_NAME)
+    {
+      if (!SSA_NAME_IS_DEFAULT_DEF (ptr))
+	return NULL_TREE;
+      ptr = SSA_NAME_VAR (ptr);
+    }
+
+  return ptr && TREE_CODE (ptr) == PARM_DECL ? ptr : NULL_TREE;
+}
+
+/* If PTR is a parameter of the current function, or the default definition
+   of one, that is known to designate a whole object, return the size of that
+   object in bytes and store the alignment in bytes that the object is known
+   to have in *ALIGN.  Otherwise return NULL_TREE.
+
+   Two kinds of parameter qualify.  The this pointer of a method points to
+   an object of the method base type.  A parameter whose reference type
+   refers to an object type is bound to an object of the referenced type.
+   In both cases the pointed-to object is at least as large as that type.  */
+
+static tree
+whole_object_param_size (tree ptr, unsigned HOST_WIDE_INT *align)
+{
+  tree type;
+
+  if (!cfun)
+    return NULL_TREE;
+
+  ptr = parm_decl_from_ptr (ptr);
+  if (!ptr)
+    return NULL_TREE;
+
+  if (TREE_CODE (TREE_TYPE (ptr)) == REFERENCE_TYPE)
+    type = TREE_TYPE (TREE_TYPE (ptr));
+  else if (TREE_CODE (TREE_TYPE (cfun->decl)) == METHOD_TYPE
+	   && ptr == DECL_ARGUMENTS (cfun->decl))
+    type = TYPE_METHOD_BASETYPE (TREE_TYPE (cfun->decl));
+  else
+    return NULL_TREE;
+
+  *align = min_align_of_type (type);
+  return nonnull_arg_p (ptr) ? TYPE_SIZE_UNIT (type) : NULL_TREE;
+}
+
 /* Return true if EXPR can trap, as in dereferencing an invalid pointer
-   location or floating point arithmetic.  C.f. the rtl version, may_trap_p.
-   This routine expects only GIMPLE lhs or rhs input.
-   LHS is true when LHS is a lhs.  */
+   location or evaluating floating-point arithmetic.  See may_trap_p for the
+   RTL counterpart.  This routine expects only GIMPLE lhs or rhs input.  LHS
+   is true when EXPR is the lhs of a store.  */
 
 static bool
 tree_could_trap_1 (tree expr, bool lhs)
@@ -2852,23 +2903,27 @@ tree_could_trap_1 (tree expr, bool lhs)
 	  tree refsz = TYPE_SIZE_UNIT (TREE_TYPE (expr));
 	  return ref_outside_object_p (size, off, refsz);
 	}
-      /* See if the base is this for C++ methods. For LHS, this can still
-	 trap.  */
-      if (!lhs && cfun
-	  && TREE_CODE (TREE_TYPE (cfun->decl)) == METHOD_TYPE
-	  && ((TREE_CODE (TREE_OPERAND (expr, 0)) == SSA_NAME
-	       && SSA_NAME_IS_DEFAULT_DEF (TREE_OPERAND (expr, 0))
-	       && (SSA_NAME_VAR (TREE_OPERAND (expr, 0))
-		   == DECL_ARGUMENTS (cfun->decl)))
-	      || TREE_OPERAND (expr, 0) == DECL_ARGUMENTS (cfun->decl)))
+      if (!lhs)
 	{
-	  poly_offset_int off = mem_ref_offset (expr);
-	  if (maybe_lt (off, 0))
-	    return true;
-	  tree size = TYPE_SIZE_UNIT
-			(TYPE_METHOD_BASETYPE (TREE_TYPE (cfun->decl)));
-	  tree refsz = TYPE_SIZE_UNIT (TREE_TYPE (expr));
-	  return ref_outside_object_p (size, off, refsz);
+	  unsigned HOST_WIDE_INT known_align;
+	  if (tree size = whole_object_param_size (TREE_OPERAND (expr, 0),
+						   &known_align))
+	    {
+	      poly_offset_int off = mem_ref_offset (expr);
+	      if (maybe_lt (off, 0))
+		return true;
+	      /* The object is only known to have the alignment that its type
+		 requires in a structure.  An access that assumes more can
+		 trap.  Compare the alignments in bytes, as expansion does
+		 for MEM_REFs.  */
+	      if (maybe_ne (off, 0))
+		known_align = MIN (known_align,
+				   known_alignment (off.force_uhwi ()));
+	      if (min_align_of_type (TREE_TYPE (expr)) > known_align)
+		return true;
+	      tree refsz = TYPE_SIZE_UNIT (TREE_TYPE (expr));
+	      return ref_outside_object_p (size, off, refsz);
+	    }
 	}
       return true;
 
@@ -2935,11 +2990,8 @@ tree_could_trap_1 (tree expr, bool lhs)
     }
 }
 
-
-
-/* Return true if EXPR can trap, as in dereferencing an invalid pointer
-   location or floating point arithmetic.  C.f. the rtl version, may_trap_p.
-   This routine expects only GIMPLE lhs or rhs input.  */
+/* Return true if EXPR can trap when evaluated as an rvalue.  See may_trap_p
+   for the RTL counterpart.  */
 
 bool
 tree_could_trap_p (tree expr)
@@ -2947,7 +2999,7 @@ tree_could_trap_p (tree expr)
   return tree_could_trap_1 (expr, false);
 }
 
-/* Returns true if LHS is known not to trap as a store.  */
+/* Return true if LHS can trap as a store.  */
 bool
 lhs_could_trap_p (tree lhs)
 {
@@ -3094,7 +3146,17 @@ stmt_could_throw_p (function *fun, gimple *stmt)
       return true;
 
     case GIMPLE_CALL:
-      return !gimple_call_nothrow_p (as_a <gcall *> (stmt));
+      {
+	gcall *call = as_a <gcall *> (stmt);
+	if (!gimple_call_nothrow_p (call))
+	  return true;
+	/* Return slot optimization can fall back to a temporary and a
+	   caller-side copy.  */
+	if ((fun && !fun->can_throw_non_call_exceptions)
+	    || !gimple_store_p (call))
+	  return false;
+	return lhs_could_trap_p (gimple_call_lhs (call));
+      }
 
     case GIMPLE_COND:
       {

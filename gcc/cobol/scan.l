@@ -53,6 +53,70 @@
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wunused-function"
 
+namespace picture_validation {
+  enum state_t {
+    none_e,
+    alphabetic_e   = 1,
+    alphanumeric_e,
+    alpha_ed_e,
+    national_e,
+    national_ed_e,
+    numeric_e,
+    numeric_ed_e,
+    invalid_e = 0x80,
+    alpha_pending_e,
+    c_need_r_e,
+    crdb_e,
+    d_need_b_e,
+    postdec_e,
+    antedec_e,
+    exponent_e,
+    accept_e,
+  };
+}
+
+static const char *
+crdb_maybe( const char *p )  {
+  char candidate[3] = { TOUPPER(p[-1]), TOUPPER(p[0]) };
+  static const std::set<std::string> endings{ "CR", "DB" };
+  return 1 == endings.count(candidate)? --p : p;
+}
+
+static const char *
+picture_at() {
+  std::reverse_iterator<const char*> end(yytext), beg(yytext + yyleng);
+  auto pos = std::find(beg, end, 0x20);
+  auto picture = pos.base();
+  dbgmsg("%s: picture is '%s'", __func__, picture);
+  return picture;
+}
+
+static size_t
+old_valid_picture(){
+    auto picture = picture_at();
+    dbgmsg("%s: picture is '%s'", __func__, picture);
+
+    auto result = is_valid_picture(yylloc, picture);
+
+    if( result.valid() ) {
+      auto p = crdb_maybe( yytext + result.pos );
+      auto loc(yylloc);
+      if( loc.first_line == loc.last_line ) {
+        auto error_col = p - yytext;
+        if( p == yytext + yyleng ) error_col = picture - yytext;
+        if( loc.first_column + error_col < loc.last_column )
+          loc.first_column += error_col;
+      }
+      if( *p ) {
+        unsigned int pos = p - picture;
+        error_msg(loc, "invalid PICTURE character %qc at offset %u", *p, pos);
+      } else {
+        error_msg(loc, "invalid picture");
+      }
+    }
+    dbgmsg("%s: returning '%u'", __func__, unsigned(picture - yytext));
+    return picture - yytext;
+}
 %}
 
     /* C99 floating point constant, per flex(1) appendix "common patterns" */
@@ -88,7 +152,6 @@ BLANK  [[:blank:]]+
 OBLANK [[:blank:]]*
 EOL  \r?\n
 BLANK_EOL   [[:blank:]]*{EOL}
-BLANK_OEOL  [[:blank:]]*{EOL}?
 
 PICTURE   [^[:space:]]+
 
@@ -101,14 +164,18 @@ DOTEOL    [[:blank:]]*[.]{BLANK_EOL}
 	   *  of the data description entry and shall be followed immediately
 	   *  (without an intervening separator space) by the separator period."
 	   */
-NONPIC	  [,]{DOTSEP} 
+NONPIC	  [,]{DOTSEP}
 EOPIC	  [.,;]?[[:space:]]
 
 SKIP	  [[:blank:]]*SKIP[123][[:blank:]]*[.]?{BLANK_EOL}
 
+NAME      [[:alnum:]]+([_-]+[[:alnum:]]+)*
+
 COUNT     [(][[:digit:]]+[)]
-N9        9+|(9{COUNT})
-NP        P+|(P{COUNT})
+NAMECOUNT [(]{NAME}[)]
+
+N9        9+|9{COUNT}|9{NAMECOUNT}
+NP        P+|P{COUNT}
 
 UNSIGNED  [[:space:]]+UNSIGNED
 SIGNED    [[:space:]]+SIGNED
@@ -119,25 +186,6 @@ ALNUM     [AX9]+|N+|U+
 
 AX       [AX]{COUNT}?
 B0       [B0/]{COUNT}?
-ALPHEDREQ   ({N9}*{AX}+{N9}*{B0}+{N9}*)|({N9}*({B0}|[.])+{N9}*{AX}+{N9}*)
-ALPHED   {ALPHEDREQ}([AX9B0/]{COUNT}?)*
-
-			/* Must contain at least one 0, B, /, Z, *, +,
-                         * (comma), ., –, CR, DB, or cs. Can contain
-                         * Ps, 9s, and one V. Must describe 1 to 31
-                         * digit positions, which can be represented
-                         * by 9s, zero suppression symbols (Z, *), and
-                         * floating insertion symbols (+, –, cs).
-                         * Cannot end with '.'.  // BPVZ90/,.+- CR DB * cs
-			 */
-NUMEDCHAR  [BPVZ90/,]+{COUNT}?
-NUMEDCHARS {NUMEDCHAR}([.]?{NUMEDCHAR})*
-NUMED     ([+-]{NUMEDCHARS}+)|({NUMEDCHARS}+[+-]?)
-CURRENCY [A-Zfhijklmoqtuwy\x80-\xFF]{-}[ABCDEGNPRSVXZ]
-NUMEDCUR (([.]?[$0B/Z*+,P9()V+-]|{CURRENCY}+|{COUNT})+([.][$0B/Z*+P9()V+-])*)+
-
-NUMEDITED         {NUMED}|{NUMEDCUR}
-EDITED   {ALPHED}|{NUMED}|{NUMEDCUR}
 
 DATE_FMT_B (YYYYMMDD)|(YYYYDDD)|(YYYYWwwD)
 DATE_FMT_E (YYYY-MM-DD)|(YYYY-DDD)|(YYYY-Www-D)
@@ -158,7 +206,6 @@ DATETIME_FMT ({DATE_FMT_B}T{TIME_FMT_B})|({DATE_FMT_E}T{TIME_FMT_E})
 
 TITLE    TITLE
 
-NAME      [[:alnum:]]+([_-]+[[:alnum:]]+)*
 SUBELEMS  {NAME}({SPC}{NAME})*
 
 EOP (EOP|END-OF-PAGE)
@@ -296,12 +343,13 @@ PROGRAM-ID{OSPC}{DOTSEP}?	{ yy_push_state(ident_state);
 
 <comment_entries>{
   (ENVIRONMENT|DATA|PROCEDURE){SPC}DIVISION  { myless(0); yy_pop_state(); }
+  {COMMENTARY}.*
+  [[:blank:]]+
+  [[:graph:]]+
   {BLANK_EOL}
-  [^[:space:]]{1,512}{BLANK_OEOL}  // about 1/2 KB at a time
 }
 
 <ident_state>{
-  {BLANK_OEOL}
   EJECT{DOTEOL}?			{ dialect_ok(yylloc, IbmEjectE, "EJECT"); }
   ID(ENTIFICATION)?{SPC}DIVISION	{ myless(0); yy_pop_state(); }
   (ENVIRONMENT|DATA|PROCEDURE){SPC}DIVISION {
@@ -312,7 +360,7 @@ PROGRAM-ID{OSPC}{DOTSEP}?	{ yy_push_state(ident_state);
   AS{SPC}[''] 	{ yy_push_state(quoted1); return AS; }
   IS		{ pop_return IS; }
 
-  {COMMENTARY} { BEGIN(comment_entries); }
+  {COMMENTARY}.* { BEGIN(comment_entries); }
 }
 
 <INITIAL>{
@@ -369,7 +417,7 @@ PROGRAM-ID{OSPC}{DOTSEP}?	{ yy_push_state(ident_state);
 
   [*]{2}	{ return POW; }
 
-  /* 
+  /*
    * "A boolean operator specifies the type of boolean operation to be performed
    *  on one or two operands, for a unary operator or binary operator,
    *  respectively."
@@ -654,7 +702,7 @@ REVERSED	{ return REVERSED; }
 RETURN		{ return RETURN; }
 RESTRICTED	{ return RESTRICTED; }
 
-RESUME		{ // RESUME is ISO syntax, not IBM.  
+RESUME		{ // RESUME is ISO syntax, not IBM.
 		  if( ! dialect_ibm() ) return RESUME;
 		  yylval.string = xstrdup(yytext);
 		  return typed_name(yytext);
@@ -1018,7 +1066,7 @@ USE({SPC}FOR)?		{ return USE; }
   DISPLAY		{ return DISPLAY; }
   EBCDIC		{ return EBCDIC; }
   EJECT{DOTEOL}?  	{
-			  dialect_ok(yylloc, IbmEjectE, "EJECT"); 
+			  dialect_ok(yylloc, IbmEjectE, "EJECT");
 			  auto len = yyleng - 1;
 			  if( yytext[len] == '\f' ) myless(--len);
 			}
@@ -1098,7 +1146,7 @@ USE({SPC}FOR)?		{ return USE; }
   DISPLAY		{ return DISPLAY; }
   EBCDIC		{ return EBCDIC; }
   EJECT{DOTEOL}?  	{
-			  dialect_ok(yylloc, IbmEjectE, "EJECT"); 
+			  dialect_ok(yylloc, IbmEjectE, "EJECT");
 			  auto len = yyleng - 1;
 			  if( yytext[len] == '\f' ) myless(--len);
 			}
@@ -1152,8 +1200,14 @@ USE({SPC}FOR)?		{ return USE; }
   WITH			{ return WITH; }
 
   {INTEGERZ}	{ return numstr_of(yytext); }
+  H{hexseq}	{
+                  dialect_ok(yylloc, MfHexNumeric, yytext);
+                  yylval.numstr.radix = decimal_e;
+		  yylval.numstr.string = hex2numstr(yytext);
+                  return NUMSTR;
+		}
 
-  {NAME}	{ 
+  {NAME}	{
                   yylval.string = xstrdup(yytext);
                   return NAME;
                 }
@@ -1176,14 +1230,14 @@ USE({SPC}FOR)?		{ return USE; }
 <field_state>{
   FD		{ yy_push_state(fd_state); return FD; }
   SD		{ yy_push_state(fd_state); return SD; }
-  {NAME}	{ 
+  {NAME}	{
                   ydflval.string = yylval.string = xstrdup(yytext);
                   return NAME;
                 }
 
   [[:digit:]]{1,2}/{NOTWORD} {
       yy_push_state(field_data_item);
-      yylval.number = level_of(yytext); 
+      yylval.number = level_of(yytext);
 
       switch(yylval.number) {
       case 66: return LEVEL66;
@@ -1197,23 +1251,76 @@ USE({SPC}FOR)?		{ return USE; }
   {DOTSEP}		{ yy_pop_state(); return '.'; }
 
   [+-]?{INTEGERZ}	{ return numstr_of(yytext); }
+  H{hexseq}		{
+                          dialect_ok(yylloc, MfHexNumeric, yytext);
+                          yylval.numstr.radix = decimal_e;
+			  yylval.numstr.string = hex2numstr(yytext);
+                          return NUMSTR;
+			}
   [+-]?{dfc}		{ char *s = xstrdup(yytext);
 			  // "The decimal point can appear anywhere within
 			  //  the literal except as the rightmost character."
 			  size_t len = strlen(s);
 			  assert(len);
-			  if( s[--len] == '.' ) {
-			    s[len] = '\0';
+			  if( s[len - 1] == '.' ) {
+			    s[--len] = '\0';
 			    myless(len);
 			  }
+                          if( ! is_numeric_literal(len, s) ) {
+                            ydflval.string = yylval.string = s;
+                            return NAME;
+                          }
 			  numstr_of(s); free(s);
 			  return NUMSTR;
 			}
 
   PIC(TURE)?({SPC}IS)?{SPC}{PICTURE} {
-				  auto pos = validate_picture();
-				  myless(pos);
-				  yy_push_state(picture); return PIC; }
+				  const auto nerror = parse_error_count();
+                                  auto end_dot = yyleng - 1;
+				  auto p = picture_at();
+                                  auto loc(yylloc);
+                                  loc.first_column += (p - yytext);
+				  const auto& pic = is_valid_picture(loc, p);
+                                  switch( pic.type ) {
+                                  case FldAlphaEdited:
+                                  case FldNumericEdited:
+                                    ////pic.dump();
+                                    yylval.lex_picture = pic;
+                                    if( yytext[end_dot] == '.' )  {
+                                      myless(end_dot);
+                                    }
+                                    return PICTURE;
+                                  case FldInvalid:
+                                    if( nerror == parse_error_count() ) {
+                                      if( *p == '1' ) {
+                                        cbl_unimplemented_at(loc, "BOOLEAN PICTURE %qs", p);
+                                      } else {
+                                        loc += pic.pos;
+                                        error_msg(loc, "invalid %qc at %u in PICTURE %qs",
+                                                  p[pic.pos], unsigned(pic.pos), p);
+                                      }
+                                    }
+                                    if( yytext[end_dot] == '.' )  {
+                                      myless(end_dot);
+                                    }
+                                    return NO_CONDITION;
+                                    break;
+                                  default:
+                                    if( nerror < parse_error_count() ) {
+                                      if( yytext[end_dot] == '.' )  {
+                                        myless(end_dot);
+                                        dbgmsg("picture is %s, %u error",
+                                               cbl_field_type_str(pic.type),
+                                               unsigned(nerror));
+                                        return NO_CONDITION;
+                                      }
+                                    }
+                                    break;
+                                  }
+				  myless(p - yytext);
+				  yy_push_state(picture);
+                                  return PIC;
+                                }
 
   ANY				{ return ANY; }
   LENGTH			{ return LENGTH; }
@@ -1270,7 +1377,7 @@ USE({SPC}FOR)?		{ return USE; }
   PROGRAM-POINTER      	{ yylval.field_attr = prog_ptr_e; return POINTER; }
   POINTER           	{ yylval.field_attr = none_e;     return POINTER; }
 
-  PROCEDURE-POINTER    	{ 
+  PROCEDURE-POINTER    	{
 			  dialect_ok(yylloc, IbmProcedurePointer, yytext);
 			  yylval.field_attr = prog_ptr_e;
 			  return POINTER;  // return it anyway
@@ -1289,11 +1396,11 @@ USE({SPC}FOR)?		{ return USE; }
   VALUES({SPC}ARE)?/[[:space:]] { return VALUE; }
 
   VALUES?({SPC}(IS|ARE))?{SPC}NULLS? { return NULLPTR; }
-  VALUES?({SPC}(IS|ARE))?/{SPC}[+-]?{dfc} {
+  VALUES?({SPC}(IS|ARE))?/{SPC}(H{hexseq}|[+-]?{dfc}) {
                           yy_push_state(numeric_state); return VALUE; }
 
   THRU|THROUGH		{ return THRU; }
- (THRU|THROUGH)/{SPC}[[:digit:].,+-] {
+ (THRU|THROUGH)/{SPC}(H{hexseq}|[[:digit:].,+-]) {
                           yy_push_state(numeric_state);
 			  return THRU; }
 
@@ -1358,35 +1465,27 @@ USE({SPC}FOR)?		{ return USE; }
     * Any blank or separator period ends terminates the picture.
     */
 <picture>{
-  ^[[:blank:]]+
-  ^{BLANK_EOL}
-
   {COMMA} 			|
   [[:blank:]]*{EOL}		|
   [[:blank:]]+{EOL}?		{ yy_pop_state(); /* embedded/trailing blank */ }
   {DOTSEP}[[:blank:].]+$	{ yy_pop_state(); myless(0); }
   {DOTSEP}			{ yy_pop_state(); myless(0); }
 
-  [[:blank:]]+[-+]/{EDITED} 	{ return picset(yytext[yyleng-1]); }
-
   /* Sign, if any, first */
   S/({NP}|{N9}|V)+{EOPIC} { return picset('S'); }
   /* P's either lead (after sign) or trail, with any V adjacent, see Table 10. */
-  V?{NP}/{N9}*{EOPIC}   { yylval.number =   ndigit(yyleng); return picset(PIC_P); }
-  {NP}V?/{EOPIC}        { yylval.number =   ndigit(yyleng); return picset(PIC_P); }
+  V?{NP}/{N9}*{EOPIC}   { yylval.number = ndigit(yyleng); return picset(PIC_P); }
+  {NP}V?/{EOPIC}        { yylval.number = ndigit(yyleng); return picset(PIC_P); }
   /* Parser accepts any sequence of 9's with one optional V. */
-  {N9}?V/{N9}*{EOPIC}   { yylval.number = ndigit(yyleng - 1); return picset(NINEV); }
-  {N9}/{NP}?V?{EOPIC}   { yylval.number = ndigit(yyleng); return picset(NINES); }
-  /* Match 99(5) as 9 and 9(5) */
-  99+{COUNT}/(V|{N9})*{EOPIC} {
-    auto len = length_upto('(');
-    yylval.number = len;
-    myless(len);
-    return picset(NINES);
-  }
-  [9P]+[(]{NAME}[)] {
-    cbl_unimplemented_at(yylloc, "unimplemented: symbolic count for numeric PICTURE" );
-  }
+  {N9}*V/{N9}*{EOPIC}   { yylval.number = ndigit(yyleng - 1); return picset(NINEV); }
+  {N9}+{NP}?V?{EOPIC}   { const char *p = yytext + yyleng;
+			  yylval.number = ndigit(yyleng, &p);
+                          int len = p - yytext;
+                          int token = picset(NINES, len);
+                          if( len < yyleng ) myless(len);
+                          return token; }
+
+  [9P]+[(]{NAME}[)] { gcc_unreachable(); }
 
   1{1,31}/({COUNT}|[(]{NAME}[)]) {
                          yy_push_state(picture_count);
@@ -1403,16 +1502,6 @@ USE({SPC}FOR)?		{ return USE; }
                          yy_push_state(picture_count);
                          yylval.string = xstrdup(yytext); return picset(ALNUM); }
   {ALNUM}/{EOPIC}?     { yylval.string = xstrdup(yytext); return picset(ALNUM); }
-
-  {ALPHED}             { yylval.string = xstrdup(yytext); return picset(ALPHED); }
-  {NUMEDITED}          { yylval.string = xstrdup(yytext); return picset(NUMED); }
-  {NUMEDITED}[.]?CR    { yylval.string = xstrdup(yytext); return picset(NUMED_CR); }
-  {NUMEDITED}[.]?DB    { yylval.string = xstrdup(yytext); return picset(NUMED_DB); }
-  {NUMEDITED}[.]/{DOTEOL} {
-                         yylval.string = xstrdup(yytext); return picset(NUMED); }
-
-  [^[:space:].,;]+([.,;][^[:space:].,;]+)* {
-                         yylval.string = xstrdup(yytext); return picset(ALPHED); }
 
   .     { dbgmsg("unrecognized character '%c' (0x%x) in PICTURE",
                     *yytext, *yytext ); return NO_CONDITION; }
@@ -1505,7 +1594,12 @@ USE({SPC}FOR)?		{ return USE; }
   [""]{SPC}[&]{SPC}[""''] {
 		        if( yytext[yyleng - 1] == '\'' ) BEGIN(quoted1);
 		      }
-  [""]-{OSPC}({EOL}{OSPC})+[""] /* continue ...  */
+  [""]-{OSPC}{EOL}    {  // string continuation
+			int ch = continue_string(*yytext);
+                        if( ch != *yytext ) {
+			  error_msg(yylloc, "invalid string continuation");
+                        }
+		      }
   [""]                {
       			char *s = xstrdup(tmpstring? tmpstring : "\0");
                         yylval.literal.set_data(strlen(s), s);
@@ -1522,7 +1616,12 @@ USE({SPC}FOR)?		{ return USE; }
   ['']{SPC}[&]{SPC}[""''] {
 		        if( yytext[yyleng - 1] == '"' ) BEGIN(quoted2);
 		      }
-  ['']-{OSPC}({EOL}{OSPC})+[''] /* continue ...  */
+  ['']-{OSPC}{EOL}    {  // string continuation
+			int ch = continue_string(*yytext);
+                        if( ch != *yytext ) {
+			  error_msg(yylloc, "invalid string continuation");
+                        }
+		      }
   ['']                {
       			char *s = xstrdup(tmpstring? tmpstring : "\0");
                         yylval.literal.set_data(strlen(s), s);
@@ -1530,6 +1629,7 @@ USE({SPC}FOR)?		{ return USE; }
 			update_location_col(yylval.literal.data, -2);
                         tmpstring = NULL; pop_return LITERAL; }
 }
+
 
   /* These appear only in ISO list of CDF reserved words */
   /* DE-EDITING 		{ return DE_EDITING; } */
@@ -1623,7 +1723,7 @@ USE({SPC}FOR)?		{ return USE; }
   EXCLUSIVE-OR |
   XOR	 		{ return XOR; }
   ZERO-LENGTH 		{ return ZERO_LENGTH; }
-  
+
   [+-]?{INTEGERZ}       { int value;
 			  if( is_integer_token(&value) ) {
 			    ydflval.number = value;
@@ -2025,7 +2125,6 @@ USE({SPC}FOR)?		{ return USE; }
 }
 
 <program_id_state>{
-  {BLANK_OEOL}
   (IS)?[[:space:]]
   AS/{SPC} 	{ myless(0); yy_pop_state(); } /* => ident_state */
 
@@ -2041,11 +2140,9 @@ USE({SPC}FOR)?		{ return USE; }
 }
 
 <name_state>{           /* Either pop from here, or let the quoted state pop */
-  {BLANK_OEOL}
-
   {NAME}	        { yy_pop_state();
 			  yylval.string = xstrdup(yytext);
-			  return NAME; 
+			  return NAME;
 			}
   {PREFIX}?['']                { yylval.literal.set_prefix(yytext, yyleng-1);
 			  BEGIN(quoted1); }
@@ -2070,15 +2167,21 @@ USE({SPC}FOR)?		{ return USE; }
 
   BX/{hexseq}			{ yylval.numstr.radix = hexadecimal_e;
 			  	  yy_push_state(numstr_state); }
+  H{hexseq}			{
+                                  dialect_ok(yylloc, MfHexNumeric, yytext);
+                                  yylval.numstr.radix = decimal_e;
+			  	  yylval.numstr.string = hex2numstr(yytext);
+                                  return NUMSTR;
+				}
 
-  {PREFIX}?['']                   { yylval.literal.set_prefix(yytext, yyleng-1);
-			     yy_push_state(quoted1); }
-  {PREFIX}?[""]                   { yylval.literal.set_prefix(yytext, yyleng-1);
-			     yy_push_state(quoted2); }
-  {PREFIX}?[""]/{STRING2}[""]      { yylval.literal.set_prefix(yytext, yyleng-1);
-			     yy_push_state(quoted2); }
+  {PREFIX}?['']			{ yylval.literal.set_prefix(yytext, yyleng-1);
+				  yy_push_state(quoted1); }
+  {PREFIX}?[""]			{ yylval.literal.set_prefix(yytext, yyleng-1);
+				  yy_push_state(quoted2); }
+  {PREFIX}?[""]/{STRING2}[""]	{ yylval.literal.set_prefix(yytext, yyleng-1);
+				  yy_push_state(quoted2); }
 
-  {INTEGERZ}/[[:punct:]][[:space:]]{BLANK_OEOL} { return numstr_of(yytext); }
+  {INTEGERZ}/[[:punct:]][[:space:]]{BLANK_EOL}? { return numstr_of(yytext); }
   {dfc}/[[:blank:][:punct:]]         		{ return numstr_of(yytext); }
 
   [+-]?({dfc}|{dseq})([.,][[:digit:]])* { auto eotext = yytext + yyleng - 1;
@@ -2101,18 +2204,24 @@ USE({SPC}FOR)?		{ return USE; }
   [[:blank:]]+
   {BLANK_EOL}
 
-  [+-]?{INTEGERZ} {            pop_return numstr_of(yytext); }
-  [+-]?{dfc}([.][[:digit:]])*  {
-                               char *s = xstrdup(yytext);
-                               char *p = strchr(s, '.');
-                               if( p && strlen(p) == 1 ) {
-                                 *p = '\0';
-                                 myless(p - s);
-                               }
-                               int token = numstr_of(s);
-			       free(s);
-                               pop_return token;
-			     }
+  [+-]?{INTEGERZ}		{ pop_return numstr_of(yytext); }
+  H{hexseq}			{
+                                  dialect_ok(yylloc, MfHexNumeric, yytext);
+                                  yylval.numstr.radix = decimal_e;
+			  	  yylval.numstr.string = hex2numstr(yytext);
+                                  pop_return NUMSTR;
+				}
+  [+-]?{dfc}([.][[:digit:]])*	{
+				  char *s = xstrdup(yytext);
+				  char *p = strchr(s, '.');
+				  if( p && strlen(p) == 1 ) {
+				    *p = '\0';
+				    myless(p - s);
+				  }
+				  int token = numstr_of(s);
+				  free(s);
+				  pop_return token;
+				}
 }
 
 <procedure_div>{
@@ -2152,7 +2261,7 @@ USE({SPC}FOR)?		{ return USE; }
   [(]/[^(:)""'']*[:][^)]*[)] 	{ return LPAREN; /* parentheses around a colon */ }
   [(] 				{
                                   int tok = is_refmod()? int(LPAREN) : '(';
-                                  return tok; 
+                                  return tok;
                                 }
 
   FILLER			{ return FILLER_kw; }
@@ -2301,8 +2410,8 @@ USE({SPC}FOR)?		{ return USE; }
     auto p = std::find_if(beg, end, []( char ch ) { return ISSPACE(ch); });
     auto len = p.base() - yytext;
     myless(len); // avoid dangerous trailing context
-    return LENGTH_OF; }
-
+    return LENGTH_OF;
+  }
   {NAME}/{SPC}(IN|OF)[[:space:]] {
     tee_up_name(yylloc, xstrdup(yytext));
   }
@@ -2365,19 +2474,19 @@ USE({SPC}FOR)?		{ return USE; }
 <datetime_fmt>{
   [(] 				{ return *yytext; }
 
-  ['']{DATETIME_FMT}['']	|
-  [""]{DATETIME_FMT}[""]	{ yylval.string = xstrdup(yytext + 1);
-				  yylval.string[yyleng-2] = '\0';
+  N?['']{DATETIME_FMT}['']	|
+  N?[""]{DATETIME_FMT}[""]	{ auto offset = TOUPPER(yytext[0]) == 'N'? 2 : 1;
+				  yylval.string = xstrndup(yytext + offset, yyleng - offset - 1);
 				  pop_return DATETIME_FMT; }
 
-  ['']{DATE_FMT}['']		|
-  [""]{DATE_FMT}[""]		{ yylval.string = xstrdup(yytext + 1);
-				  yylval.string[yyleng-2] = '\0';
+  N?['']{DATE_FMT}['']		|
+  N?[""]{DATE_FMT}[""]		{ auto offset = TOUPPER(yytext[0]) == 'N'? 2 : 1;
+				  yylval.string = xstrndup(yytext + offset, yyleng - offset - 1);
 				  pop_return DATE_FMT; }
 
-  ['']{TIME_FMT}['']		|
-  [""]{TIME_FMT}[""]		{ yylval.string = xstrdup(yytext + 1);
-				  yylval.string[yyleng-2] = '\0';
+  N?['']{TIME_FMT}['']		|
+  N?[""]{TIME_FMT}[""]		{ auto offset = TOUPPER(yytext[0]) == 'N'? 2 : 1;
+				  yylval.string = xstrndup(yytext + offset, yyleng - offset - 1);
 				  pop_return TIME_FMT; }
 
   {SPC}				// ignore
@@ -2385,6 +2494,12 @@ USE({SPC}FOR)?		{ return USE; }
 				  int token = NAME;
 				  char type = 0;
 				  auto elem = symbol_field(PROGRAM, 0, yytext);
+				  yylval.string = xstrdup(yytext);
+
+				  if( ! elem ) {
+				    error_msg(yylloc, "%qs is not defined", yytext);
+				    pop_return YYerror;
+				  }
 
 				  if( elem->type == SymField ) {
 				    auto f = cbl_field_of(elem);
@@ -2392,8 +2507,6 @@ USE({SPC}FOR)?		{ return USE; }
 				      type = date_time_fmt(f->data.original());
 				      yylval.string = xstrdup(f->data.original());
 				    }
-				  } else {
-				    yylval.string = xstrdup(yytext);
 				  }
 				  switch(type) {
 				  case 'D': token = DATETIME_FMT; break;
@@ -2568,7 +2681,7 @@ USE({SPC}FOR)?		{ return USE; }
 [*]CBL		{ return STAR_CBL; }
 [*]CONTROL	{ return STAR_CBL; }
 
-(PROCESS|CBL)({BLANK}.*)?/{EOL} {
+(PROCESS|CBL)({BLANK}.*)?{EOL} {
 		  yylval.string = xstrdup(yytext);
                   for(char *p = yylval.string + strlen(yylval.string) - 1;
                       *p == 0x20; p-- ) {
@@ -2674,7 +2787,7 @@ BASIS		{ yy_push_state(basis); return BASIS; }
                  */
 <*>{
   ^[ ]{6}\x8d.*\n {
-		  // lexio munged fixed-format D indicator to 0x8D. 
+		  // lexio munged fixed-format D indicator to 0x8D.
 		  // If WITH DEBUGGING MODE, drop the D, else drop the line.
 		  if( include_debug() ) myless(7);
 		}
@@ -2682,17 +2795,18 @@ BASIS		{ yy_push_state(basis); return BASIS; }
   ^[ ]*>>{OBLANK}ELSE	 	{ return CDF_ELSE; }
   ^[ ]*>>{OBLANK}END-IF	 	{ return CDF_END_IF; }
 
-  ^[ ]*[$]{OBLANK}IF		{ dialect_ok(yylloc, MfCdfDollar, yytext); 
+  ^[ ]*[$]{OBLANK}IF		{ dialect_ok(yylloc, MfCdfDollar, yytext);
 				  PUSH_CDF_STATE; return CDF_IF; }
-  ^[ ]*[$]{OBLANK}ELSE	 	{ dialect_ok(yylloc, MfCdfDollar, yytext); 
+  ^[ ]*[$]{OBLANK}ELSE	 	{ dialect_ok(yylloc, MfCdfDollar, yytext);
 				  return CDF_ELSE; }
-  ^[ ]*[$]{OBLANK}END(-IF)? 	{ dialect_ok(yylloc, MfCdfDollar, yytext); 
+  ^[ ]*[$]{OBLANK}END(-IF)? 	{ dialect_ok(yylloc, MfCdfDollar, yytext);
 				  return CDF_END_IF; }
 
   ^[ ]*[$]{OBLANK}SET({SPC}CONSTANT)? {
-				  dialect_ok(yylloc, MfCdfDollar, yytext); 
+				  dialect_ok(yylloc, MfCdfDollar, yytext);
 				  PUSH_CDF_STATE; return CDF_DEFINE; }
-  ^[ ]*[$]{OBLANK}DISPLAY 	{ dialect_ok(yylloc, MfCdfDollar, yytext); 
+  ^[ ]*[#]DEFLIT		{ PUSH_CDF_STATE; return CDF_DEFINE; }
+  ^[ ]*[$]{OBLANK}DISPLAY 	{ dialect_ok(yylloc, MfCdfDollar, yytext);
 				  PUSH_CDF_STATE; return CDF_DISPLAY; }
 
   ^[ ]*>>{OBLANK}EVALUATE		{ return CDF_EVALUATE; }
@@ -2809,7 +2923,12 @@ BASIS		{ yy_push_state(basis); return BASIS; }
   <<EOF>> 	{
 		    error_msg(yylloc, "syntax error: unterminated string %<%s%>",
 			     tmpstring);
-		    return NO_CONDITION;
+                    // No token remains to recover from at physical EOF.
+                    // Leave the quote state so subsequent requests cannot
+                    // report the same unterminated literal indefinitely.
+                    tmpstring = NULL;
+                    yy_pop_state();
+                    return YYEOF;
 		}
 }
 

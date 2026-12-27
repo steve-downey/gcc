@@ -2145,6 +2145,12 @@ cplus_decl_attributes (tree *decl, tree attributes, int flags)
     {
       if (check_for_bare_parameter_packs (attributes))
 	return;
+
+      /* Ask the target now rather than leaving it to decl_attributes below:
+	 a target that adds an attribute of its own in reaction to one of
+	 these would never see the ones we are about to splice out.  */
+      targetm.insert_attributes (STRIP_TEMPLATE (*decl), &attributes);
+
       late_attrs = splice_template_attributes (&attributes, *decl);
     }
 
@@ -2662,7 +2668,7 @@ maybe_make_one_only (tree decl)
   if (! flag_weak)
     return;
 
-  /* These are not to be output.  */
+  /* Don't output reflection variables.  */
   if (consteval_only_p (decl))
     return;
 
@@ -2822,7 +2828,7 @@ var_finalized_p (tree var)
 void
 mark_needed (tree decl)
 {
-  /* These are not to be output.  */
+  /* Don't output reflection variables.  */
   if (consteval_only_p (decl))
     return;
 
@@ -3602,6 +3608,7 @@ constrain_class_visibility (tree type)
 			       type, t, nlt);
 		  }
 		else if (cxx_dialect > cxx98
+			 && OVERLOAD_TYPE_P (ftype)
 			 && !decl_anon_ns_mem_p (ftype))
 		  warning (OPT_Wsubobject_linkage, "\
 %qT has a field %q#D whose type has internal linkage",
@@ -5050,14 +5057,6 @@ prune_vars_needing_no_initialization (tree *vars)
 	  continue;
 	}
 
-      /* Reflections are consteval-only types and we don't want them
-	 to survive until gimplification.  */
-      if (consteval_only_p (decl))
-	{
-	  var = &TREE_CHAIN (t);
-	  continue;
-	}
-
       /* This variable is going to need initialization and/or
 	 finalization, so we add it to the list.  */
       *var = TREE_CHAIN (t);
@@ -5354,9 +5353,12 @@ decl_constant_var_p (tree decl)
      a constant expression until we instantiate its initializer.  Even
      in the case of a constexpr variable, we can't treat it as a
      constant until its initializer is complete in case it's used in
-     its own initializer.  */
+     its own initializer.  Since DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P
+     is set before the initializer is processed (in cp_finish_decl), we
+     also check DECL_INITIAL.  */
   maybe_instantiate_decl (decl);
-  return DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P (decl);
+  return (DECL_INITIAL (decl)
+	  && DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P (decl));
 }
 
 /* Returns true if DECL could be a symbolic constant variable, depending on
@@ -6098,6 +6100,10 @@ c_parse_final_cleanups (void)
       /* Static data members are just like namespace-scope globals.  */
       FOR_EACH_VEC_SAFE_ELT (pending_statics, i, decl)
 	{
+	  /* Rewrite the REFLECT_EXPR with 0 so that the ME can process it.  */
+	  if (flag_reflection && DECL_INITIAL (decl))
+	    rewrite_null_reflection (DECL_INITIAL (decl));
+
 	  if (consteval_only_p (decl)
 	      || var_finalized_p (decl)
 	      || DECL_REALLY_EXTERN (decl)
@@ -6117,16 +6123,17 @@ c_parse_final_cleanups (void)
 	reconsider = true;
     }
 
-  if (flag_contracts)
-    {
-      emit_contract_wrapper_func (/*done*/true);
-      maybe_emit_violation_handler_wrappers ();
-    }
-
   /* All templates have been instantiated.  */
   at_eof = 2;
 
   void *module_cookie = finish_module_processing (parse_in);
+
+  if (flag_contracts)
+    {
+      /* Keep these out of the module to avoid duplicate definitions.  */
+      emit_contract_wrapper_func (/*done*/true);
+      maybe_emit_violation_handler_wrappers ();
+    }
 
   lower_var_init ();
 
@@ -6697,7 +6704,7 @@ mark_used (tree decl, tsubst_flags_t complain /* = tf_warning_or_error */)
       if (DECL_MAYBE_DELETED (decl))
 	{
 	  ++function_depth;
-	  maybe_synthesize_method (decl);
+	  synthesize_method (decl);
 	  --function_depth;
 	}
 

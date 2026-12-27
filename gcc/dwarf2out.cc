@@ -95,7 +95,6 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-dfa.h"
 #include "gdb/gdb-index.h"
 #include "rtl-iter.h"
-#include "stringpool.h"
 #include "attribs.h"
 #include "file-prefix-map.h" /* remap_debug_filename()  */
 
@@ -944,8 +943,12 @@ output_call_frame_info (int for_eh)
 			     eh_data_format_name (fde_encoding));
     }
 
-  FOR_EACH_VEC_ELT (*cie_cfi_vec, i, cfi)
-    output_cfi (cfi, NULL, for_eh);
+  /* cie_cfi_vec is created lazily by the dwarf2 frame pass.
+     The RTL front end allows for starting from a pass after that so that
+     this can be absent.  */
+  if (cie_cfi_vec)
+    FOR_EACH_VEC_ELT (*cie_cfi_vec, i, cfi)
+      output_cfi (cfi, NULL, for_eh);
 
   /* Pad the CIE out to an address sized boundary.  */
   ASM_OUTPUT_ALIGN (asm_out_file,
@@ -2883,10 +2886,10 @@ static void dwarf2out_begin_function (tree);
 static void dwarf2out_end_function (unsigned int);
 static void dwarf2out_register_main_translation_unit (tree unit);
 static void dwarf2out_set_name (tree, tree);
-static void dwarf2out_register_external_die (tree decl, const char *sym,
-					     unsigned HOST_WIDE_INT off);
-static bool dwarf2out_die_ref_for_decl (tree decl, const char **sym,
-					unsigned HOST_WIDE_INT *off);
+static void dwarf2out_register_external_die
+  (tree, debug_external_ref_kind, const char *, unsigned HOST_WIDE_INT);
+static bool dwarf2out_die_ref_for_decl
+  (tree, debug_external_ref_kind, const char **, unsigned HOST_WIDE_INT *);
 
 /* The debug hooks structure.  */
 
@@ -3866,8 +3869,8 @@ static void output_line_info (bool);
 static void output_file_names (void);
 static bool is_base_type (tree);
 static dw_die_ref subrange_type_die (tree, tree, tree, tree, dw_die_ref);
-static int decl_quals (const_tree);
-static dw_die_ref modified_type_die (tree, int, tree, bool, dw_die_ref);
+static cv_qualifier decl_quals (const_tree);
+static dw_die_ref modified_type_die (tree, cv_qualifier, tree, bool, dw_die_ref);
 static dw_die_ref generic_parameter_die (tree, tree, bool, dw_die_ref);
 static dw_die_ref template_parameter_pack_die (tree, tree, dw_die_ref);
 static unsigned int debugger_reg_number (const_rtx);
@@ -3924,7 +3927,7 @@ static void add_alignment_attribute (dw_die_ref, tree);
 static void add_bit_offset_attribute (dw_die_ref, tree);
 static void add_bit_size_attribute (dw_die_ref, tree);
 static void add_prototyped_attribute (dw_die_ref, tree);
-static void add_abstract_origin_attribute (dw_die_ref, tree);
+static void add_abstract_origin_attribute (dw_die_ref, tree, tree);
 static void add_pure_or_virtual_attribute (dw_die_ref, tree);
 static void add_src_coords_attributes (dw_die_ref, tree);
 static void add_name_and_src_coords_attributes (dw_die_ref, tree, bool = false);
@@ -3935,7 +3938,7 @@ static dw_die_ref scope_die_for (tree, dw_die_ref);
 static inline bool local_scope_p (dw_die_ref);
 static inline bool class_scope_p (dw_die_ref);
 static inline bool class_or_namespace_scope_p (dw_die_ref);
-static void add_type_attribute (dw_die_ref, tree, int, bool, dw_die_ref);
+static void add_type_attribute (dw_die_ref, tree, cv_qualifier, bool, dw_die_ref);
 static void add_calling_convention_attribute (dw_die_ref, tree);
 static const char *type_tag (const_tree);
 static tree member_declared_type (const_tree);
@@ -3958,7 +3961,8 @@ static void gen_const_die (tree, dw_die_ref);
 static void gen_label_die (tree, dw_die_ref);
 static void gen_lexical_block_die (tree, dw_die_ref);
 static void gen_inlined_subroutine_die (tree, dw_die_ref);
-static void gen_field_die (tree, struct vlr_context *, dw_die_ref);
+static dw_die_ref gen_field_die (tree, struct vlr_context *, dw_die_ref,
+				 bool = false);
 static void gen_ptr_to_mbr_type_die (tree, dw_die_ref);
 static dw_die_ref gen_compile_unit_die (const char *);
 static void gen_inheritance_die (tree, tree, tree, dw_die_ref);
@@ -4019,6 +4023,8 @@ static void resolve_variable_values (void);
 static const char *comp_dir_string (void);
 
 static void hash_loc_operands (dw_loc_descr_ref, inchash::hash &);
+static void hash_locs (dw_loc_descr_ref, inchash::hash &);
+static bool compare_locs (dw_loc_descr_ref, dw_loc_descr_ref);
 
 /* enum for tracking thread-local variables whose address is really an offset
    relative to the TLS pointer, which will need link-time relocation, but will
@@ -5974,6 +5980,21 @@ struct GTY(()) sym_off_pair
 };
 static GTY(()) hash_map<tree, sym_off_pair> *external_die_map;
 
+/* A distinct type avoids duplicate gengtype walkers for the ordinary
+   map and the weak cache.  */
+struct GTY (()) saved_die_ref
+{
+  const char *sym;
+  unsigned HOST_WIDE_INT off;
+};
+
+struct saved_die_ref_traits
+  : simple_cache_map_traits<default_hash_traits<tree>, saved_die_ref> { };
+typedef hash_map<tree, saved_die_ref, saved_die_ref_traits> saved_die_ref_map;
+
+/* Saved references must not keep dead declarations or blocks alive.  */
+static GTY ((cache)) saved_die_ref_map *external_abstract_origin_map;
+
 /* Returns a hash value for X (which really is a die_struct).  */
 
 inline hashval_t
@@ -6033,15 +6054,29 @@ equate_block_to_die (tree block, dw_die_ref die)
 #undef BLOCK_DIE
 
 
-/* For DECL which might have early dwarf output query a SYMBOL + OFFSET
-   style reference.  Return true if we found one referring to a DIE for
-   DECL, otherwise return false.  */
+/* Return the early-DWARF reference of KIND for DECL in SYM and OFF,
+   if available.  */
 
 static bool
-dwarf2out_die_ref_for_decl (tree decl, const char **sym,
+dwarf2out_die_ref_for_decl (tree decl, debug_external_ref_kind kind,
+			    const char **sym,
 			    unsigned HOST_WIDE_INT *off)
 {
   dw_die_ref die;
+
+  if (kind != DEBUG_DIE_REF)
+    {
+      /* Saved abstract origins are keyed by the instance, not by its
+	 possibly merged origin tree.  */
+      if (!external_abstract_origin_map)
+	return false;
+      saved_die_ref *ref = external_abstract_origin_map->get (decl);
+      if (!ref)
+	return false;
+      *sym = ref->sym;
+      *off = ref->off;
+      return true;
+    }
 
   if (in_lto_p)
     {
@@ -6101,15 +6136,30 @@ add_AT_external_die_ref (dw_die_ref die, enum dwarf_attribute attr_kind,
   add_AT_die_ref (die, attr_kind, ref);
 }
 
-/* Create a DIE for DECL if required and add a reference to a DIE
-   at SYMBOL + OFFSET which contains attributes dumped early.  */
+/* Record the early-DWARF reference of KIND for DECL at SYM + OFF.  */
 
 static void
-dwarf2out_register_external_die (tree decl, const char *sym,
+dwarf2out_register_external_die (tree decl, debug_external_ref_kind kind,
+				 const char *sym,
 				 unsigned HOST_WIDE_INT off)
 {
   if (debug_info_level == DINFO_LEVEL_NONE)
     return;
+
+  if (kind != DEBUG_DIE_REF)
+    {
+      if (!sym)
+	{
+	  if (external_abstract_origin_map)
+	    external_abstract_origin_map->remove (decl);
+	  return;
+	}
+      sym = IDENTIFIER_POINTER (get_identifier (sym));
+      if (!external_abstract_origin_map)
+	external_abstract_origin_map = saved_die_ref_map::create_ggc (127);
+      external_abstract_origin_map->put (decl, { sym, off });
+      return;
+    }
 
   if (!external_die_map)
     external_die_map = hash_map<tree, sym_off_pair>::create_ggc (1000);
@@ -7193,6 +7243,7 @@ die_checksum (dw_die_ref die, struct md5_ctx *ctx, int *mark)
 #define CHECKSUM_STRING(FOO) md5_process_bytes ((FOO), strlen (FOO) + 1, ctx)
 #define CHECKSUM_SLEB128(FOO) checksum_sleb128 ((FOO), ctx)
 #define CHECKSUM_ULEB128(FOO) checksum_uleb128 ((FOO), ctx)
+#define CHECKSUM_UNSIGNED_SLEB128(FOO) checksum_unsigned_sleb128 ((FOO), ctx)
 #define CHECKSUM_ATTR(FOO) \
   if (FOO) attr_checksum_ordered (die->die_tag, (FOO), ctx, mark)
 
@@ -7236,6 +7287,24 @@ checksum_uleb128 (unsigned HOST_WIDE_INT value, struct md5_ctx *ctx)
     }
 }
 
+/* Calculate the checksum of an unsigned number in signed LEB128 format.  */
+
+static void
+checksum_unsigned_sleb128 (unsigned HOST_WIDE_INT value, struct md5_ctx *ctx)
+{
+  while (1)
+    {
+      unsigned char byte = (value & 0x7f);
+      value >>= 7;
+      bool more = value != 0 || (byte & 0x40) != 0;
+      if (more)
+	byte |= 0x80;
+      CHECKSUM (byte);
+      if (!more)
+	break;
+    }
+}
+
 /* Checksum the context of the DIE.  This adds the names of any
    surrounding namespaces or structures to the checksum.  */
 
@@ -7248,7 +7317,8 @@ checksum_die_context (dw_die_ref die, struct md5_ctx *ctx)
 
   if (tag != DW_TAG_namespace
       && tag != DW_TAG_structure_type
-      && tag != DW_TAG_class_type)
+      && tag != DW_TAG_class_type
+      && tag != DW_TAG_union_type)
     return;
 
   name = get_AT_string (die, DW_AT_name);
@@ -7276,7 +7346,7 @@ loc_checksum_ordered (dw_loc_descr_ref loc, struct md5_ctx *ctx)
   if (loc->dw_loc_opc == DW_OP_plus_uconst && loc->dw_loc_next == NULL)
     {
       CHECKSUM_ULEB128 (DW_FORM_sdata);
-      CHECKSUM_SLEB128 ((HOST_WIDE_INT) loc->dw_loc_oprnd1.v.val_unsigned);
+      CHECKSUM_UNSIGNED_SLEB128 (loc->dw_loc_oprnd1.v.val_unsigned);
       return;
     }
 
@@ -7378,7 +7448,7 @@ attr_checksum_ordered (enum dwarf_tag tag, dw_attr_node *at,
     case dw_val_class_unsigned_const:
     case dw_val_class_unsigned_const_implicit:
       CHECKSUM_ULEB128 (DW_FORM_sdata);
-      CHECKSUM_SLEB128 ((int) at->dw_attr_val.v.val_unsigned);
+      CHECKSUM_UNSIGNED_SLEB128 (at->dw_attr_val.v.val_unsigned);
       break;
 
     case dw_val_class_const_double:
@@ -7473,9 +7543,11 @@ struct checksum_attributes
   dw_attr_node *at_bit_stride;
   dw_attr_node *at_byte_size;
   dw_attr_node *at_byte_stride;
+  dw_attr_node *at_const_expr;
   dw_attr_node *at_const_value;
   dw_attr_node *at_containing_type;
   dw_attr_node *at_count;
+  dw_attr_node *at_data_bit_offset;
   dw_attr_node *at_data_location;
   dw_attr_node *at_data_member_location;
   dw_attr_node *at_decimal_scale;
@@ -7487,6 +7559,7 @@ struct checksum_attributes
   dw_attr_node *at_discr_value;
   dw_attr_node *at_encoding;
   dw_attr_node *at_endianity;
+  dw_attr_node *at_enum_class;
   dw_attr_node *at_explicit;
   dw_attr_node *at_is_optional;
   dw_attr_node *at_location;
@@ -7567,6 +7640,9 @@ collect_checksum_attributes (struct checksum_attributes *attrs, dw_die_ref die)
         case DW_AT_byte_stride:
           attrs->at_byte_stride = a;
           break;
+	case DW_AT_const_expr:
+	  attrs->at_const_expr = a;
+	  break;
         case DW_AT_const_value:
           attrs->at_const_value = a;
           break;
@@ -7576,6 +7652,9 @@ collect_checksum_attributes (struct checksum_attributes *attrs, dw_die_ref die)
         case DW_AT_count:
           attrs->at_count = a;
           break;
+	case DW_AT_data_bit_offset:
+	  attrs->at_data_bit_offset = a;
+	  break;
         case DW_AT_data_location:
           attrs->at_data_location = a;
           break;
@@ -7609,6 +7688,9 @@ collect_checksum_attributes (struct checksum_attributes *attrs, dw_die_ref die)
         case DW_AT_endianity:
           attrs->at_endianity = a;
           break;
+	case DW_AT_enum_class:
+	  attrs->at_enum_class = a;
+	  break;
         case DW_AT_explicit:
           attrs->at_explicit = a;
           break;
@@ -7709,9 +7791,11 @@ die_checksum_ordered (dw_die_ref die, struct md5_ctx *ctx, int *mark)
   CHECKSUM_ATTR (attrs.at_bit_stride);
   CHECKSUM_ATTR (attrs.at_byte_size);
   CHECKSUM_ATTR (attrs.at_byte_stride);
+  CHECKSUM_ATTR (attrs.at_const_expr);
   CHECKSUM_ATTR (attrs.at_const_value);
   CHECKSUM_ATTR (attrs.at_containing_type);
   CHECKSUM_ATTR (attrs.at_count);
+  CHECKSUM_ATTR (attrs.at_data_bit_offset);
   CHECKSUM_ATTR (attrs.at_data_location);
   CHECKSUM_ATTR (attrs.at_data_member_location);
   CHECKSUM_ATTR (attrs.at_decimal_scale);
@@ -7723,6 +7807,7 @@ die_checksum_ordered (dw_die_ref die, struct md5_ctx *ctx, int *mark)
   CHECKSUM_ATTR (attrs.at_discr_value);
   CHECKSUM_ATTR (attrs.at_encoding);
   CHECKSUM_ATTR (attrs.at_endianity);
+  CHECKSUM_ATTR (attrs.at_enum_class);
   CHECKSUM_ATTR (attrs.at_explicit);
   CHECKSUM_ATTR (attrs.at_is_optional);
   CHECKSUM_ATTR (attrs.at_location);
@@ -7794,6 +7879,7 @@ die_odr_checksum (int tag, const char *name, md5_ctx *ctx)
 #undef CHECKSUM_ATTR
 #undef CHECKSUM_LEB128
 #undef CHECKSUM_ULEB128
+#undef CHECKSUM_UNSIGNED_SLEB128
 
 /* Generate the type signature for DIE.  This is computed by generating an
    MD5 checksum over the DIE's tag, its relevant attributes, and its
@@ -11534,7 +11620,9 @@ output_comdat_type_unit (comdat_type_node *node,
     sprintf (tmp + 3 + i * 2, "%02x", node->signature[i] & 0xff);
   comdat_key = get_identifier (tmp);
   targetm.asm_out.named_section (secname,
-                                 SECTION_DEBUG | SECTION_LINKONCE,
+                                 SECTION_DEBUG | SECTION_LINKONCE
+                                 | ((early_lto_debug || dwarf_split_debug_info)
+                                    ? SECTION_EXCLUDE : 0),
                                  comdat_key);
 #else
   tmp = XALLOCAVEC (char, 18 + DWARF_TYPE_SIGNATURE_SIZE * 2);
@@ -13580,7 +13668,7 @@ subrange_type_die (tree type, tree low, tree high, tree bias,
    the decl node.  This will normally be augmented with the
    cv_qualifiers of the underlying type in add_type_attribute.  */
 
-static int
+static cv_qualifier
 decl_quals (const_tree decl)
 {
   return ((TREE_READONLY (decl)
@@ -13597,11 +13685,13 @@ decl_quals (const_tree decl)
    of the given TYPE_QUALS, and return its qualifiers.  Ignore all
    qualifiers outside QUAL_MASK.  */
 
-static int
-get_nearest_type_subqualifiers (tree type, int type_quals, int qual_mask)
+static cv_qualifier
+get_nearest_type_subqualifiers (tree type, cv_qualifier type_quals,
+				cv_qualifier qual_mask)
 {
   tree t;
-  int best_rank = 0, best_qual = 0, max_rank;
+  int best_rank = 0, max_rank;
+  cv_qualifier best_qual = TYPE_UNQUALIFIED;
 
   type_quals &= qual_mask;
   max_rank = popcount_hwi (type_quals) - 1;
@@ -13609,7 +13699,7 @@ get_nearest_type_subqualifiers (tree type, int type_quals, int qual_mask)
   for (t = TYPE_MAIN_VARIANT (type); t && best_rank < max_rank;
        t = TYPE_NEXT_VARIANT (t))
     {
-      int q = TYPE_QUALS (t) & qual_mask;
+      auto q = TYPE_QUALS (t).intersect (qual_mask);
 
       if ((q & type_quals) == q && q != type_quals
 	  && check_base_type (t, type))
@@ -13627,7 +13717,7 @@ get_nearest_type_subqualifiers (tree type, int type_quals, int qual_mask)
   return best_qual;
 }
 
-struct dwarf_qual_info_t { int q; enum dwarf_tag t; };
+struct dwarf_qual_info_t { cv_qualifier q; enum dwarf_tag t; };
 static const dwarf_qual_info_t dwarf_qual_info[] =
 {
   { TYPE_QUAL_CONST, DW_TAG_const_type },
@@ -13642,7 +13732,7 @@ static const unsigned int dwarf_qual_info_size = ARRAY_SIZE (dwarf_qual_info);
    qualifiers added compared to the returned DIE.  */
 
 static dw_die_ref
-qualified_die_p (dw_die_ref die, int *mask, unsigned int depth)
+qualified_die_p (dw_die_ref die, cv_qualifier *mask, unsigned int depth)
 {
   unsigned int i;
   for (i = 0; i < dwarf_qual_info_size; i++)
@@ -13898,7 +13988,7 @@ maybe_gen_btf_decl_tag_dies (tree t, dw_die_ref target)
    in the reverse storage order wrt the target order.  */
 
 static dw_die_ref
-modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
+modified_type_die (tree type, cv_qualifier cv_quals, tree type_attrs, bool reverse,
 		   dw_die_ref context_die)
 {
   enum tree_code code = TREE_CODE (type);
@@ -13911,8 +14001,8 @@ modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
   dw_die_ref mod_scope;
   struct array_descr_info info;
   /* Only these cv-qualifiers are currently handled.  */
-  const int cv_qual_mask = (TYPE_QUAL_CONST | TYPE_QUAL_VOLATILE
-			    | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC);
+  const auto cv_qual_mask = (TYPE_QUAL_CONST | TYPE_QUAL_VOLATILE
+			     | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC);
   /* DW_AT_endianity is specified only for base types in the standard.  */
   const bool reverse_type
     = need_endianity_attribute_p (reverse)
@@ -14023,7 +14113,7 @@ modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
 	}
       else
 	{
-	  int dquals = TYPE_QUALS_NO_ADDR_SPACE (dtype);
+	  auto dquals = TYPE_QUALS_NO_ADDR_SPACE (dtype);
 	  dquals &= cv_qual_mask;
 	  if ((dquals & ~cv_quals) != TYPE_UNQUALIFIED
 	      || (cv_quals == dquals && DECL_ORIGINAL_TYPE (name) != type))
@@ -14065,7 +14155,7 @@ modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
 
   if (cv_quals)
     {
-      int sub_quals = 0, first_quals = 0;
+      cv_qualifier sub_quals = TYPE_UNQUALIFIED, first_quals = TYPE_UNQUALIFIED;
       unsigned i;
       dw_die_ref first = NULL, last = NULL;
 
@@ -14086,7 +14176,7 @@ modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
 	      needed = true;
 	    else if (needed && (dwarf_qual_info[i].q & cv_quals))
 	      {
-		sub_quals = 0;
+		sub_quals = TYPE_UNQUALIFIED;
 		break;
 	      }
 	}
@@ -14111,7 +14201,7 @@ modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
 	       count < (1U << dwarf_qual_info_size);
 	       count++, last = last->die_sib)
 	    {
-	      int quals = 0;
+	      cv_qualifier quals = TYPE_UNQUALIFIED;
 	      if (last == mod_scope->die_child)
 		break;
 	      if (qualified_die_p (last->die_sib, &quals, dwarf_qual_info_size)
@@ -14128,7 +14218,7 @@ modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
 	      {
 		for (d = first->die_sib; ; d = d->die_sib)
 		  {
-		    int quals = 0;
+		    cv_qualifier quals = TYPE_UNQUALIFIED;
 		    qualified_die_p (d, &quals, dwarf_qual_info_size);
 		    if (quals == (first_quals | dwarf_qual_info[i].q))
 		      break;
@@ -14141,6 +14231,7 @@ modified_type_die (tree type, int cv_quals, tree type_attrs, bool reverse,
 		if (d)
 		  {
 		    mod_type_die = d;
+		    first_quals |= dwarf_qual_info[i].q;
 		    continue;
 		  }
 	      }
@@ -14632,7 +14723,7 @@ reg_loc_descriptor (rtx rtl, enum var_init_status initialized)
   if ((rtl == arg_pointer_rtx || rtl == frame_pointer_rtx)
       && (ira_use_lra_p
 	  ? lra_eliminate_regs (rtl, VOIDmode, NULL_RTX)
-	  : eliminate_regs (rtl, VOIDmode, NULL_RTX)) != rtl)
+	  : eliminate_regs (rtl, VOIDmode, nullptr)) != rtl)
     {
       dw_loc_descr_ref result = NULL;
 
@@ -15198,7 +15289,7 @@ based_loc_descr (rtx reg, poly_int64 offset,
     {
       rtx elim = (ira_use_lra_p
 		  ? lra_eliminate_regs (reg, VOIDmode, NULL_RTX)
-		  : eliminate_regs (reg, VOIDmode, NULL_RTX));
+		  : eliminate_regs (reg, VOIDmode, nullptr));
 
       if (elim != reg)
 	{
@@ -17117,6 +17208,7 @@ mem_loc_descriptor (rtx rtl, machine_mode mode,
 	      <= GET_MODE_BITSIZE (int_mode)))
 	{
 	  int shift, size;
+	  const int addr_bits = DWARF2_ADDR_SIZE * BITS_PER_UNIT;
 	  op0 = mem_loc_descriptor (XEXP (rtl, 0), inner_mode,
 				    mem_mode, VAR_INIT_STATUS_INITIALIZED);
 	  if (op0 == 0)
@@ -17130,17 +17222,16 @@ mem_loc_descriptor (rtx rtl, machine_mode mode,
 	  shift = INTVAL (XEXP (rtl, 2));
 	  if (BITS_BIG_ENDIAN)
 	    shift = GET_MODE_BITSIZE (inner_mode) - shift - size;
-	  if (shift + size != (int) DWARF2_ADDR_SIZE)
+	  if (shift + size != addr_bits)
 	    {
 	      add_loc_descr (&mem_loc_result,
-			     int_loc_descriptor (DWARF2_ADDR_SIZE
-						 - shift - size));
+			     int_loc_descriptor (addr_bits - shift - size));
 	      add_loc_descr (&mem_loc_result, new_loc_descr (DW_OP_shl, 0, 0));
 	    }
-	  if (size != (int) DWARF2_ADDR_SIZE)
+	  if (size != addr_bits)
 	    {
 	      add_loc_descr (&mem_loc_result,
-			     int_loc_descriptor (DWARF2_ADDR_SIZE - size));
+			     int_loc_descriptor (addr_bits - size));
 	      add_loc_descr (&mem_loc_result, new_loc_descr (op, 0, 0));
 	    }
 	}
@@ -21617,7 +21708,7 @@ compute_frame_pointer_to_fb_displacement (poly_int64 offset)
 
   elim = (ira_use_lra_p
 	  ? lra_eliminate_regs (reg, VOIDmode, NULL_RTX)
-	  : eliminate_regs (reg, VOIDmode, NULL_RTX));
+	  : eliminate_regs (reg, VOIDmode, nullptr));
   elim = strip_offset_and_add (elim, &offset);
 
   frame_pointer_fb_offset = -offset;
@@ -22368,20 +22459,26 @@ add_prototyped_attribute (dw_die_ref die, tree func_type)
    the block mapping.  */
 
 static inline void
-add_abstract_origin_attribute (dw_die_ref die, tree origin)
+add_abstract_origin_attribute (dw_die_ref die, tree origin, tree instance)
 {
   dw_die_ref origin_die = NULL;
 
-  /* For late LTO debug output we want to refer directly to the abstract
-     DIE in the early debug rather to the possibly existing concrete
-     instance and avoid creating that just for this purpose.  */
-  sym_off_pair *desc;
+  /* In LTO, prefer INSTANCE's saved abstract-origin reference to
+     ORIGIN's DIE.  Saved references are recorded for FUNCTION_DECL
+     and BLOCK instances whose origin trees may be replaced by merging.
+     Body-local parameters and automatic variables retain their input
+     origins and use ORIGIN's DIE.  Keep this lookup also for instances
+     without a saved reference.  Avoid creating a concrete DIE just to
+     refer to its abstract origin.  */
+  const char *sym;
+  unsigned HOST_WIDE_INT off;
   if (in_lto_p
-      && external_die_map
-      && (desc = external_die_map->get (origin)))
+      && ((instance
+	   && dwarf2out_die_ref_for_decl (instance, DEBUG_ABSTRACT_ORIGIN_REF,
+					 &sym, &off))
+	  || dwarf2out_die_ref_for_decl (origin, DEBUG_DIE_REF, &sym, &off)))
     {
-      add_AT_external_die_ref (die, DW_AT_abstract_origin,
-			       desc->sym, desc->off);
+      add_AT_external_die_ref (die, DW_AT_abstract_origin, sym, off);
       return;
     }
 
@@ -22407,7 +22504,7 @@ add_abstract_origin_attribute (dw_die_ref die, tree origin)
       /* Like above, if we already created a concrete instance DIE
 	 do not use that for the abstract origin but the early DIE
 	 if present.  */
-      if (in_lto_p
+      if ((in_lto_p || TREE_CODE (origin) == BLOCK)
 	  && (a = get_AT (origin_die, DW_AT_abstract_origin)))
 	origin_die = AT_ref (a);
       add_AT_die_ref (die, DW_AT_abstract_origin, origin_die);
@@ -22746,7 +22843,7 @@ class_or_namespace_scope_p (dw_die_ref context_die)
    adds a DW_AT_type attribute below the given die.  */
 
 static void
-add_type_attribute (dw_die_ref object_die, tree type, int cv_quals,
+add_type_attribute (dw_die_ref object_die, tree type, cv_qualifier cv_quals,
 		    bool reverse, dw_die_ref context_die)
 {
   enum tree_code code  = TREE_CODE (type);
@@ -22771,7 +22868,7 @@ add_type_attribute (dw_die_ref object_die, tree type, int cv_quals,
     return;
 
   type_die = modified_type_die (type,
-				cv_quals | TYPE_QUALS (type),
+				cv_quals | TYPE_QUALS_NO_ADDR_SPACE (type),
 				TYPE_ATTRIBUTES (type),
 				reverse,
 				context_die);
@@ -23180,8 +23277,7 @@ gen_descr_array_type_die (tree type, struct array_descr_info *info,
 
   gen_type_die (info->element_type, context_die);
   add_type_attribute (array_die, info->element_type, TYPE_UNQUALIFIED,
-		      TREE_CODE (type) == ARRAY_TYPE
-		      && TYPE_REVERSE_STORAGE_ORDER (type),
+		      info->reverse_storage_order,
 		      context_die);
 
   if (get_AT (array_die, DW_AT_name))
@@ -23198,7 +23294,7 @@ gen_entry_point_die (tree decl, dw_die_ref context_die)
   dw_die_ref decl_die = new_die (DW_TAG_entry_point, context_die, decl);
 
   if (origin != NULL)
-    add_abstract_origin_attribute (decl_die, origin);
+    add_abstract_origin_attribute (decl_die, origin, decl);
   else
     {
       add_name_and_src_coords_attributes (decl_die, decl);
@@ -23473,7 +23569,7 @@ gen_formal_parameter_die (tree node, tree origin, bool emit_name_p,
 	goto add_location;
 
       if (origin != NULL)
-	add_abstract_origin_attribute (parm_die, origin);
+	add_abstract_origin_attribute (parm_die, origin, node);
       else if (emit_name_p)
 	add_name_and_src_coords_attributes (parm_die, node);
       if (origin == NULL
@@ -24071,7 +24167,7 @@ gen_subprogram_die (tree decl, dw_die_ref context_die)
       else
 	{
 	  subr_die = new_die (DW_TAG_subprogram, context_die, decl);
-	  add_abstract_origin_attribute (subr_die, origin);
+	  add_abstract_origin_attribute (subr_die, origin, decl);
 	  /*  This is where the actual code for a cloned function is.
 	      Let's emit linkage name attribute for it.  This helps
 	      debuggers to e.g, set breakpoints into
@@ -24869,7 +24965,7 @@ override_type_for_decl_p (tree decl, dw_die_ref old_die,
 			  dw_die_ref context_die)
 {
   tree type = TREE_TYPE (decl);
-  int cv_quals;
+  cv_qualifier cv_quals;
 
   if (decl_by_reference_p (decl))
     {
@@ -24881,7 +24977,7 @@ override_type_for_decl_p (tree decl, dw_die_ref old_die,
 
   dw_die_ref type_die
     = modified_type_die (type,
-			 cv_quals | TYPE_QUALS (type),
+			 cv_quals | TYPE_QUALS_NO_ADDR_SPACE (type),
 			 TYPE_ATTRIBUTES (type),
 			 false,
 			 context_die);
@@ -25099,7 +25195,7 @@ gen_variable_die (tree decl, tree origin, dw_die_ref context_die)
     var_die = new_die (DW_TAG_variable, context_die, decl);
 
   if (origin != NULL)
-    add_abstract_origin_attribute (var_die, origin);
+    add_abstract_origin_attribute (var_die, origin, decl);
 
   /* Loop unrolling can create multiple blocks that refer to the same
      static variable, so we must test for the DW_AT_declaration flag.
@@ -25272,7 +25368,7 @@ gen_label_die (tree decl, dw_die_ref context_die)
       equate_decl_number_to_die (decl, lbl_die);
 
       if (origin != NULL)
-	add_abstract_origin_attribute (lbl_die, origin);
+	add_abstract_origin_attribute (lbl_die, origin, decl);
       else
 	add_name_and_src_coords_attributes (lbl_die, decl);
     }
@@ -25496,8 +25592,10 @@ gen_lexical_block_die (tree stmt, dw_die_ref context_die)
 
       tree origin = block_ultimate_origin (stmt);
       if (origin != NULL_TREE && (origin != stmt || old_die))
-	add_abstract_origin_attribute (stmt_die, origin);
+	add_abstract_origin_attribute (stmt_die, origin, stmt);
 
+      if (old_die)
+	equate_block_to_die (stmt, stmt_die);
       old_die = NULL;
     }
 
@@ -25531,7 +25629,7 @@ gen_inlined_subroutine_die (tree stmt, dw_die_ref context_die)
 
   if (call_arg_locations || debug_inline_points)
     equate_block_to_die (stmt, subr_die);
-  add_abstract_origin_attribute (subr_die, decl);
+  add_abstract_origin_attribute (subr_die, decl, stmt);
   if (TREE_ASM_WRITTEN (stmt))
     add_high_low_attributes (stmt, subr_die);
   add_call_src_coords_attributes (stmt, subr_die);
@@ -25565,18 +25663,21 @@ gen_inlined_subroutine_die (tree stmt, dw_die_ref context_die)
 }
 
 /* Generate a DIE for a field in a record, or structure.  CTX is required: see
-   the comment for VLR_CONTEXT.  */
+   the comment for VLR_CONTEXT.  If ANONYMOUS is true, create an anonymous DIE
+   and do not equate it to the field.  */
 
-static void
-gen_field_die (tree decl, struct vlr_context *ctx, dw_die_ref context_die)
+static dw_die_ref
+gen_field_die (tree decl, struct vlr_context *ctx, dw_die_ref context_die,
+	       bool anonymous)
 {
   dw_die_ref decl_die;
 
   if (TREE_TYPE (decl) == error_mark_node)
-    return;
+    return NULL;
 
   decl_die = new_die (DW_TAG_member, context_die, decl);
-  add_name_and_src_coords_attributes (decl_die, decl);
+  if (!anonymous)
+    add_name_and_src_coords_attributes (decl_die, decl);
   add_type_attribute (decl_die, member_declared_type (decl), decl_quals (decl),
 		      TYPE_REVERSE_STORAGE_ORDER (DECL_FIELD_CONTEXT (decl)),
 		      context_die);
@@ -25610,7 +25711,9 @@ gen_field_die (tree decl, struct vlr_context *ctx, dw_die_ref context_die)
 	}
 
   /* Equate decl number to die, so that we can look up this decl later on.  */
-  equate_decl_number_to_die (decl, decl_die);
+  if (!anonymous)
+    equate_decl_number_to_die (decl, decl_die);
+  return decl_die;
 }
 
 /* Generate a DIE for a pointer to a member type.  TYPE can be an
@@ -25805,7 +25908,7 @@ gen_compile_unit_die (const char *filename)
 	    {
 	      language = DW_LANG_C_plus_plus_14;
 	      lname = DW_LNAME_C_plus_plus;
-	      lversion = 202603;
+	      lversion = 202611;
 	    }
 	  else if (strcmp (language_string, "GNU C++29") == 0)
 	    {
@@ -25934,21 +26037,37 @@ is_variant_part (tree decl)
 	  && TREE_CODE (TREE_TYPE (decl)) == QUAL_UNION_TYPE);
 }
 
-/* Check that OPERAND is a reference to a field in STRUCT_TYPE.  If it is,
-   return the FIELD_DECL.  Return NULL_TREE otherwise.  */
+/* Check that OPERAND is a reference to a field or sub-field of STRUCT_TYPE
+   whose prefix is a PLACEHOLDER_EXPR and, in the case of a sub-field, check
+   that the containing fields are at offset 0.  If it is, return the field or
+   sub-field, or else return NULL_TREE.  */
 
 static tree
-analyze_discr_in_predicate (tree operand, tree struct_type)
+extract_discr_in_expr (tree operand, tree struct_type)
 {
   while (CONVERT_EXPR_P (operand))
     operand = TREE_OPERAND (operand, 0);
 
-  /* Match field access to members of struct_type only.  */
-  if (TREE_CODE (operand) == COMPONENT_REF
-      && TREE_CODE (TREE_OPERAND (operand, 0)) == PLACEHOLDER_EXPR
-      && TREE_TYPE (TREE_OPERAND (operand, 0)) == struct_type
-      && TREE_CODE (TREE_OPERAND (operand, 1)) == FIELD_DECL)
-    return TREE_OPERAND (operand, 1);
+  if (TREE_CODE (operand) != COMPONENT_REF)
+    return NULL_TREE;
+
+  tree op0 = TREE_OPERAND (operand, 0);
+  tree op1 = TREE_OPERAND (operand, 1);
+  tree field;
+
+  /* The direct case of a field of STRUCT_TYPE.  */
+  if (TREE_CODE (op0) == PLACEHOLDER_EXPR
+      && TREE_TYPE (op0) == struct_type
+      && TREE_CODE (op1) == FIELD_DECL)
+    return op1;
+
+  /* The case of a sub-field of STRUCT_TYPE with containing field at 0.  */
+  else if ((field = extract_discr_in_expr (op0, struct_type))
+	   && integer_zerop (DECL_FIELD_OFFSET (field))
+	   && integer_zerop (DECL_FIELD_BIT_OFFSET (field)))
+    return op1;
+
+  /* Otherwise, neither field nor sub-field.  */
   else
     return NULL_TREE;
 }
@@ -26083,8 +26202,8 @@ analyze_variants_discr (tree variant_part_decl,
 	      tree integer_cst = TREE_OPERAND (match_expr, 1);
 
 	      candidate_discr
-	       = analyze_discr_in_predicate (TREE_OPERAND (match_expr, 0),
-					     struct_type);
+		= extract_discr_in_expr (TREE_OPERAND (match_expr, 0),
+					 struct_type);
 
 	      new_node = ggc_cleared_alloc<dw_discr_list_node> ();
 	      if (!get_discr_value (integer_cst,
@@ -26128,11 +26247,11 @@ analyze_variants_discr (tree variant_part_decl,
 		 is consistent with the same analysis in the second
 		 operand.  */
 	      candidate_discr_1
-	        = analyze_discr_in_predicate (TREE_OPERAND (lower_op, 0),
-					      struct_type);
+		= extract_discr_in_expr (TREE_OPERAND (lower_op, 0),
+					 struct_type);
 	      candidate_discr_2
-	        = analyze_discr_in_predicate (TREE_OPERAND (upper_op, 0),
-					      struct_type);
+		= extract_discr_in_expr (TREE_OPERAND (upper_op, 0),
+					 struct_type);
 	      if (candidate_discr_1 == candidate_discr_2)
 		candidate_discr = candidate_discr_1;
 	      else
@@ -26162,7 +26281,7 @@ analyze_variants_discr (tree variant_part_decl,
 	    }
 
 	  else if ((candidate_discr
-		      = analyze_discr_in_predicate (match_expr, struct_type))
+		      = extract_discr_in_expr (match_expr, struct_type))
 		   && (TREE_TYPE (candidate_discr) == boolean_type_node
 		       || TREE_TYPE (TREE_TYPE (candidate_discr))
 			  == boolean_type_node))
@@ -26209,9 +26328,9 @@ abort:
   *discr_decl = NULL_TREE;
 }
 
-/* Generate a DIE to represent VARIANT_PART_DECL, a variant part that is part
-   of STRUCT_TYPE, a record type.  This new DIE is emitted as the next child
-   under CONTEXT_DIE.
+/* Generate a DIE to represent VARIANT_PART_DECL, a variant part of the record
+   type VLR_CTX->STRUCT_TYPE.  This new DIE is emitted as the next child under
+   CONTEXT_DIE.
 
    Variant parts are supposed to be implemented as a FIELD_DECL whose type is a
    QUAL_UNION_TYPE: this is the VARIANT_PART_DECL parameter.  The members for
@@ -26253,12 +26372,20 @@ gen_variant_part (tree variant_part_decl, struct vlr_context *vlr_ctx,
     {
       dw_die_ref discr_die = lookup_decl_die (discr_decl);
 
-      if (discr_die)
-	add_AT_die_ref (variant_part_die, DW_AT_discr, discr_die);
-      else
-	/* We have no DIE for the discriminant, so just discard all
-	   discrimimant information in the output.  */
-	discr_decl = NULL_TREE;
+      /* If we have no DIE for the discriminant, this may be a sub-field of
+	 VLR_CTX->STRUCT_TYPE.  Generate an anonymous DIE for the sub-field
+	 in the non-variant part of VLR_CTX->STRUCT_TYPE.  This is necessary
+	 to work around a limitation of the DWARF description, which requires
+	 the DW_AT_discr attribute of the DW_TAG_variant_part DIE to be the
+	 reference to a DW_TAG_member DIE of the same record type.  */
+      if (!discr_die)
+	{
+	  vlr_ctx->variant_part_offset = NULL_TREE;
+	  discr_die = gen_field_die (discr_decl, vlr_ctx, context_die, true);
+	  vlr_ctx->variant_part_offset = variant_part_offset;
+	}
+
+       add_AT_die_ref (variant_part_die, DW_AT_discr, discr_die);
     }
 
   /* If the offset for this variant part is more complex than a constant,
@@ -26964,8 +27091,12 @@ gen_type_die_with_usage (tree type, dw_die_ref context_die,
       gen_tagged_type_die (type, context_die, usage, reverse);
       return;
 
-    case VOID_TYPE:
     case OPAQUE_TYPE:
+      if (SCALAR_INT_MODE_P (TYPE_MODE (type)))
+	/* C++ std::meta::info type.  */
+	goto unspecified_type;
+      gcc_fallthrough ();
+    case VOID_TYPE:
     case INTEGER_TYPE:
     case REAL_TYPE:
     case FIXED_POINT_TYPE:
@@ -28555,6 +28686,11 @@ static unsigned int first_loclabel_num_not_at_text_label;
 static rtx_insn *
 dwarf2out_next_real_insn (rtx_insn *loc_note)
 {
+  /* A call with filled delay slots is processed after the delay slots,
+     so start after the last insn of its SEQUENCE.  */
+  if (final_sequence && loc_note == final_sequence->insn (0))
+    loc_note = final_sequence->insn (final_sequence->len () - 1);
+
   rtx_insn *next_real = NEXT_INSN (loc_note);
 
   while (next_real)
@@ -28587,13 +28723,13 @@ dwarf2out_var_location (rtx_insn *loc_note)
 
   if (!NOTE_P (loc_note))
     {
-      if (CALL_P (loc_note))
+      if (auto call = dyn_cast<rtx_call_insn *> (loc_note))
 	{
-	  maybe_reset_location_view (loc_note, cur_line_info_table);
+	  maybe_reset_location_view (call, cur_line_info_table);
 	  call_site_count++;
-	  if (SIBLING_CALL_P (loc_note))
+	  if (SIBLING_CALL_P (call))
 	    tail_call_site_count++;
-	  if (find_reg_note (loc_note, REG_CALL_ARG_LOCATION, NULL_RTX))
+	  if (find_reg_note (call, REG_CALL_ARG_LOCATION, NULL_RTX))
 	    {
 	      call_insn = loc_note;
 	      loc_note = NULL;
@@ -32278,7 +32414,7 @@ hash_loc_operands (dw_loc_descr_ref loc, inchash::hash &hstate)
       break;
     case DW_OP_entry_value:
     case DW_OP_GNU_entry_value:
-      hstate.add_object (val1->v.val_loc);
+      hash_locs (val1->v.val_loc, hstate);
       break;
     case DW_OP_regval_type:
     case DW_OP_deref_type:
@@ -32519,7 +32655,7 @@ compare_loc_operands (dw_loc_descr_ref x, dw_loc_descr_ref y)
 	     && valx2->v.val_int == valy2->v.val_int;
     case DW_OP_entry_value:
     case DW_OP_GNU_entry_value:
-      return compare_loc_operands (valx1->v.val_loc, valy1->v.val_loc);
+      return compare_locs (valx1->v.val_loc, valy1->v.val_loc);
     case DW_OP_const_type:
     case DW_OP_GNU_const_type:
       if (valx1->v.val_die_ref.die != valy1->v.val_die_ref.die
@@ -32841,13 +32977,12 @@ dwarf2out_finish (const char *filename)
        || btf_debuginfo_p ()) && lang_GNU_C ())
     ctf_debug_finish ();
 
+  /* Skip finalizing the DIE tree if neither DWARF nor CodeView needs it.  */
+  if (!dwarf_debuginfo_p ()
 #ifdef CODEVIEW_DEBUGGING_INFO
-  if (codeview_debuginfo_p ())
-    codeview_debug_finish ();
+      && !codeview_debuginfo_p ()
 #endif
-
-  /* Skip emitting DWARF if not required.  */
-  if (!dwarf_debuginfo_p ())
+     )
     return;
 
   /* Flush out any latecomers to the limbo party.  */
@@ -32924,6 +33059,15 @@ dwarf2out_finish (const char *filename)
   resolve_addr (comp_unit_die ());
   move_marked_base_types ();
 
+#ifdef CODEVIEW_DEBUGGING_INFO
+  if (codeview_debuginfo_p ())
+    {
+      codeview_debug_finish ();
+      if (!dwarf_debuginfo_p ())
+	return;
+    }
+#endif
+
   if (dump_file)
     {
       fprintf (dump_file, "DWARF for %s\n", filename);
@@ -32971,9 +33115,9 @@ dwarf2out_finish (const char *filename)
 
   /* We can only use the low/high_pc attributes if all of the code was
      in .text.  */
-  if ((!have_multiple_function_sections
-       && vec_safe_length (switch_text_ranges) < 2)
-      || (dwarf_version < 3 && dwarf_strict))
+  if (!have_multiple_function_sections
+      && (vec_safe_length (switch_text_ranges) < 2
+	  || (dwarf_version < 3 && dwarf_strict)))
     {
       const char *end_label = text_end_label;
       if (vec_safe_length (switch_text_ranges) == 1)
@@ -32982,6 +33126,17 @@ dwarf2out_finish (const char *filename)
       if (switch_text_ranges)
 	add_AT_low_high_pc (main_comp_unit_die, text_section_label,
 			    end_label, true);
+    }
+  else if (dwarf_version < 3 && dwarf_strict)
+    {
+      unsigned fde_idx;
+      dw_fde_ref fde;
+      FOR_EACH_VEC_ELT (*fde_vec, fde_idx, fde)
+	if (!fde->ignored_debug)
+	  {
+	    add_AT_addr (main_comp_unit_die, DW_AT_low_pc, const0_rtx, true);
+	    break;
+	  }
     }
   else
     {

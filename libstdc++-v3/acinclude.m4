@@ -190,7 +190,7 @@ AC_DEFUN([GLIBCXX_CHECK_LINKER_FEATURES], [
   # by now (in libtool), but require it now just to be safe...
   test -z "$SECTION_LDFLAGS" && SECTION_LDFLAGS=''
   test -z "$OPT_LDFLAGS" && OPT_LDFLAGS=''
-  AC_REQUIRE([AC_PROG_LD])
+  AC_REQUIRE([LT_PATH_LD])
   AC_REQUIRE([AC_PROG_AWK])
 
   # The name set by libtool depends on the version of libtool.  Shame on us
@@ -201,7 +201,7 @@ AC_DEFUN([GLIBCXX_CHECK_LINKER_FEATURES], [
   # set (hence we're using an older libtool), then set it.
   if test x${with_gnu_ld+set} != xset; then
     if test x${ac_cv_prog_gnu_ld+set} != xset; then
-      # We got through "ac_require(ac_prog_ld)" and still not set?  Huh?
+      # We got through "ac_require(lt_path_ld)" and still not set?  Huh?
       with_gnu_ld=no
     else
       with_gnu_ld=$ac_cv_prog_gnu_ld
@@ -1741,9 +1741,12 @@ dnl --disable-libstdcxx-time
 dnl        disables the checks completely
 dnl
 dnl N.B. Darwin provides nanosleep but doesn't support the whole POSIX
-dnl Timers option, so doesn't define _POSIX_TIMERS. Because the test
-dnl below fails Darwin unconditionally defines _GLIBCXX_USE_NANOSLEEP in
-dnl os_defines.h and also defines _GLIBCXX_USE_SCHED_YIELD.
+dnl Timers option, so defines _POSIX_TIMERS (and _POSIX_MONOTONIC_CLOCK)
+dnl to -1 (indicating no claim to POSIX compliance).  Nevertheless, the OS
+dnl has reliable mechanisms and exports those via the nanosleep (and other
+dnl clock_gettime() APIs).  To handle this, we check the APIs directly here
+dnl and  Darwin unconditionally defines _GLIBCXX_USE_NANOSLEEP and
+dnl _GLIBCXX_USE_SCHED_YIELD in os_defines.h.
 dnl
 AC_DEFUN([GLIBCXX_ENABLE_LIBSTDCXX_TIME], [
 
@@ -1774,6 +1777,13 @@ AC_DEFUN([GLIBCXX_ENABLE_LIBSTDCXX_TIME], [
       darwin*)
         ac_has_nanosleep=yes
         ac_has_sched_yield=yes
+        case "${target_os}" in
+          darwin1[[6-9]]* | darwin2*)
+            # clock_gettime() is available from Darwin12.
+            ac_has_clock_monotonic=yes
+            ac_has_clock_realtime=yes
+            ;;
+        esac
         ;;
       # VxWorks has nanosleep as soon as the kernel is configured with
       # INCLUDE_POSIX_TIMERS, which is normally/most-often the case.
@@ -1859,9 +1869,8 @@ AC_DEFUN([GLIBCXX_ENABLE_LIBSTDCXX_TIME], [
 	[[#include <unistd.h>
 	 #include <time.h>
 	]],
-	[[#if _POSIX_TIMERS > 0 && defined(_POSIX_MONOTONIC_CLOCK)
+	[[
 	  timespec tp;
-	 #endif
 	  clock_gettime(CLOCK_MONOTONIC, &tp);
 	]])], [ac_has_clock_monotonic=yes], [ac_has_clock_monotonic=no])
 
@@ -1872,9 +1881,8 @@ AC_DEFUN([GLIBCXX_ENABLE_LIBSTDCXX_TIME], [
 	[[#include <unistd.h>
 	 #include <time.h>
 	]],
-	[[#if _POSIX_TIMERS > 0
+	[[
 	  timespec tp;
-	 #endif
 	  clock_gettime(CLOCK_REALTIME, &tp);
 	]])], [ac_has_clock_realtime=yes], [ac_has_clock_realtime=no])
 
@@ -1885,9 +1893,8 @@ AC_DEFUN([GLIBCXX_ENABLE_LIBSTDCXX_TIME], [
 	[[#include <unistd.h>
 	 #include <time.h>
 	]],
-	[[#if _POSIX_TIMERS > 0
+	[[
 	  timespec tp;
-	 #endif
 	  nanosleep(&tp, 0);
 	]])], [ac_has_nanosleep=yes], [ac_has_nanosleep=no])
 
@@ -1904,9 +1911,8 @@ AC_DEFUN([GLIBCXX_ENABLE_LIBSTDCXX_TIME], [
 	   #include <time.h>
 	   #include <sys/syscall.h>
 	  ]],
-	  [[#if _POSIX_TIMERS > 0 && defined(_POSIX_MONOTONIC_CLOCK)
-	    timespec tp;
-	   #endif
+	  [[
+	   timespec tp;
 	   syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &tp);
 	   syscall(SYS_clock_gettime, CLOCK_REALTIME, &tp);
 	  ]])], [ac_has_clock_gettime_syscall=yes], [ac_has_clock_gettime_syscall=no])
@@ -4758,7 +4764,7 @@ AC_DEFUN([GLIBCXX_ENABLE_FILESYSTEM_TS], [
       solaris*)
         enable_libstdcxx_filesystem_ts=yes
         ;;
-      mingw*)
+      mingw* | cygwin*)
         enable_libstdcxx_filesystem_ts=yes
         ;;
       *)
@@ -5888,9 +5894,40 @@ AC_DEFUN([GLIBCXX_CHECK_STDIO_LOCKING], [
   AC_LANG_POP([C++])
 ])
 
+dnl
+dnl Control whether to install the policy-based data structure headers.
+dnl This does not change the libstdc++.so ABI.
+dnl
+AC_DEFUN([GLIBCXX_ENABLE_PBDS], [
+  GLIBCXX_ENABLE(libstdcxx-pbds,$1,,[install the include/ext/pb_ds headers], [permit yes|no])
+  AC_MSG_CHECKING([whether to install pb_ds headers])
+  AC_MSG_RESULT($enable_libstdcxx_pbds)
+  GLIBCXX_CONDITIONAL(GLIBCXX_PBDS, [test $enable_libstdcxx_pbds = yes])
+])
+
+dnl
+dnl Forces atomic::compare_exchange_weak and atomic::compare_exchange_strong
+dnl to use slower implementation that handles non-zero padding bits inside the
+dnl stored object, that may be produced by TUs compiled by GCC 12 or earlier.
+dnl Set to yes, for programs linked against binaries compiled with such GCC
+dnl version, that use atomic with types containing padding bits.
+dnl
+dnl --enable-atomic-cmpxchg-compat=yes enables compatibility mode and defines
+dnl _GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT.
+dnl Default is no.
+dnl
+AC_DEFUN([GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT], [
+  GLIBCXX_ENABLE(atomic-cmpxchg-compat,no,,
+    [enable compatibility mode for atomic::compare_exchange], [permit yes|no])
+  if test $enable_atomic_cmpxchg_compat = yes; then
+   AC_DEFINE(_GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT, 1,
+     [Define to enable compatibility mode for atomic::compare_exchange])
+  fi
+])
 
 # Macros from the top-level gcc directory.
 m4_include([../config/gc++filt.m4])
 m4_include([../config/tls.m4])
 m4_include([../config/gthr.m4])
 m4_include([../config/cet.m4])
+m4_include([../config/mmap.m4])

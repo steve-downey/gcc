@@ -3377,6 +3377,9 @@ check_explicit_specialization (tree declarator,
 	  if (tsk == tsk_template && !was_template_id)
 	    {
 	      tree result = DECL_TEMPLATE_RESULT (tmpl);
+	      if (DECL_TEMPLATE_SPECIALIZATION (tmpl)
+		  && redefinable_import_p (tmpl))
+		return tmpl;
 	      SET_DECL_TEMPLATE_SPECIALIZATION (tmpl);
 	      DECL_INITIAL (result) = NULL_TREE;
 	      if (have_def)
@@ -4242,6 +4245,15 @@ find_parameter_packs_r (tree *tp, int *walk_subtrees, void* data)
     case INTEGER_TYPE:
       cp_walk_tree (&TYPE_MAX_VALUE (t), &find_parameter_packs_r,
 		    ppd, ppd->visited);
+      *walk_subtrees = 0;
+      return NULL_TREE;
+
+    case BITINT_TYPE:
+      if (TYPE_PRECISION (t) == 0)
+	{
+	  cp_walk_tree (&BITINT_PREC (t), &find_parameter_packs_r,
+			ppd, ppd->visited);
+	}
       *walk_subtrees = 0;
       return NULL_TREE;
 
@@ -6687,7 +6699,7 @@ redeclare_class_template (tree type, tree parms, tree cons)
 	}
     }
 
-  if (!merge_default_template_args (parms, tmpl_parms, /*class_p=*/true))
+  if (!merge_default_template_args (parms, tmpl_parms, tmpl))
     return false;
 
   tree ci = get_constraints (tmpl);
@@ -7556,11 +7568,11 @@ invalid_tparm_referent_p (tree type, tree expr, tsubst_flags_t complain)
 			"because %qD has no linkage", expr, type, decl);
 	    return true;
 	  }
-	/* For a constant template parameter of reference or pointer type,
-	   or for each non-static data member of reference or pointer type
-	   in a constant template parameter of class type or subobject thereof,
-	   the reference or pointer value shall not refer or point to
-	   (respectively):
+	/* [temp.arg.nontype]/6: For a constant template parameter of
+	   reference or pointer type, or for each non-static data member of
+	   reference or pointer type in a constant template parameter of class
+	   type or subobject thereof, the reference or pointer value shall not
+	   refer or point to (respectively):
 	   -- a temporary object,
 	   -- a string literal object,
 	   -- the result of a typeid expression,
@@ -7569,9 +7581,15 @@ invalid_tparm_referent_p (tree type, tree expr, tsubst_flags_t complain)
 	else if (VAR_P (decl) && DECL_ARTIFICIAL (decl)
 		 && !DECL_NTTP_OBJECT_P (decl))
 	  {
+	    /* The heap_var_p check doesn't cover any of the bullets above,
+	       but we can get here with an invalid reflect_constant arg.
+	       Heap vars are not constexpr-referenceable, so they're not valid
+	       here either.  */
 	    gcc_checking_assert (DECL_TINFO_P (decl)
 				 || DECL_FNAME_P (decl)
-				 || DECL_IGNORED_P (decl));
+				 || DECL_IGNORED_P (decl)
+				 || heap_var_p (decl,
+						/*include_deleted_p=*/true));
 	    if (complain & tf_error)
 	      error ("the address of %qD is not a valid template argument",
 		     decl);
@@ -10399,7 +10417,12 @@ lookup_template_class (tree d1, tree arglist, tree in_decl, tree context,
   if (! templ)
     {
       if (complain & tf_error)
-	error ("%qT is not a template", d1);
+	{
+	  if (TYPE_P (d1))
+	    error ("%qT is not a template", d1);
+	  else
+	    error ("%qE is not a template", d1);
+	}
       return error_mark_node;
     }
 
@@ -11174,6 +11197,7 @@ for_each_template_parm_r (tree *tp, int *walk_subtrees, void *d)
     case PLUS_EXPR:
     case MULT_EXPR:
     case SCOPE_REF:
+    case SPLICE_EXPR:
       /* These are non-deduced contexts.  */
       if (!pfd->include_nondeduced_p)
 	*walk_subtrees = 0;
@@ -12900,7 +12924,6 @@ instantiate_class_template (tree type)
   tree pbinfo;
   tree base_list;
   unsigned int saved_maximum_field_alignment;
-  tree fn_context;
 
   if (type == error_mark_node)
     return error_mark_node;
@@ -12961,20 +12984,7 @@ instantiate_class_template (tree type)
 
   maybe_diagnose_erroneous_template (t ? TI_TEMPLATE (t) : templ);
 
-  int saved_unevaluated_operand = cp_unevaluated_operand;
-  int saved_inhibit_evaluation_warnings = c_inhibit_evaluation_warnings;
-
-  fn_context = decl_function_context (TYPE_MAIN_DECL (type));
-  /* Also avoid push_to_top_level for a lambda in an NSDMI.  */
-  if (!fn_context && LAMBDA_TYPE_P (type) && TYPE_CLASS_SCOPE_P (type))
-    fn_context = error_mark_node;
-  if (!fn_context)
-    push_to_top_level ();
-  else
-    {
-      cp_unevaluated_operand = 0;
-      c_inhibit_evaluation_warnings = 0;
-    }
+  bool push_to_top = maybe_push_to_top_level (TYPE_MAIN_DECL (type));
 
   mark_template_arguments_used (templ, CLASSTYPE_TI_ARGS (type));
 
@@ -13385,14 +13395,6 @@ instantiate_class_template (tree type)
 	}
     }
 
-  if (fn_context)
-    {
-      /* Restore these before substituting into the lambda capture
-	 initializers.  */
-      cp_unevaluated_operand = saved_unevaluated_operand;
-      c_inhibit_evaluation_warnings = saved_inhibit_evaluation_warnings;
-    }
-
   /* Set the file and line number information to whatever is given for
      the class itself.  This puts error messages involving generated
      implicit functions at a predictable point, and the same point
@@ -13432,8 +13434,7 @@ instantiate_class_template (tree type)
   popclass ();
   pop_scope (pushed_scope);
   maximum_field_alignment = saved_maximum_field_alignment;
-  if (!fn_context)
-    pop_from_top_level ();
+  maybe_pop_from_top_level (push_to_top);
   pop_tinst_level ();
 
   /* The vtable for a template class can be emitted in any translation
@@ -14415,6 +14416,9 @@ tsubst_pack_expansion (tree t, tree args, tsubst_flags_t complain,
 		  if (TREE_VEC_LENGTH (vec))
 		    memcpy (TREE_VEC_BEGIN (vec), &TREE_VEC_ELT (arg_pack, 2),
 			    TREE_VEC_LENGTH (vec) * sizeof (tree));
+		  else
+		    /* Mark empty binding as read to prevent unused warning.  */
+		    mark_exp_read (TREE_VEC_ELT (arg_pack, 0));
 		  arg_pack = make_node (NONTYPE_ARGUMENT_PACK);
 		  ARGUMENT_PACK_ARGS (arg_pack) = vec;
 		}
@@ -15694,6 +15698,10 @@ tsubst_function_decl (tree t, tree args, tsubst_flags_t complain,
   determine_visibility (r);
   if (DECL_SECTION_NAME (t))
     set_decl_section_name (r, t);
+
+  if (DECL_DEFAULTED_FN (r))
+    defaulted_rettype_check (r, args);
+
   if (DECL_DEFAULTED_OUTSIDE_CLASS_P (r)
       && COMPLETE_TYPE_P (DECL_CONTEXT (r))
       && !processing_template_decl)
@@ -17196,6 +17204,12 @@ tsubst_splice_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
      certain kind of entities.  */
   if (SPLICE_EXPR_MEMBER_ACCESS_P (t))
     gcc_assert (valid_splice_for_member_access_p (op, /*decls_only_p=*/false));
+  else if (SPLICE_EXPR_EXPRESSION_P (t))
+    {
+      op = convert_from_reference (op);
+      if (flag_contracts && processing_contract_condition)
+	op = constify_contract_access (op);
+    }
 
   return op;
 }
@@ -17319,7 +17333,7 @@ tsubst (tree t, tree args, tsubst_flags_t complain, tree in_decl)
       else
 	{
 	  /* We don't have an instantiation yet, so drop the typedef.  */
-	  int quals = cp_type_quals (t);
+	  auto quals = cp_type_quals (t);
 	  t = DECL_ORIGINAL_TYPE (decl);
 	  t = cp_build_qualified_type (t, quals,
 				       complain | tf_ignore_bad_quals);
@@ -17395,7 +17409,6 @@ tsubst (tree t, tree args, tsubst_flags_t complain, tree in_decl)
     case VECTOR_TYPE:
     case BOOLEAN_TYPE:
     case NULLPTR_TYPE:
-    case META_TYPE:
     case LANG_TYPE:
       return t;
 
@@ -17431,6 +17444,16 @@ tsubst (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 
 	return compute_array_index_type (NULL_TREE, max, complain);
       }
+
+    case BITINT_TYPE:
+      if (TYPE_PRECISION (t))
+	return t;
+      else
+	{
+	  tree prec = tsubst_expr (BITINT_PREC (t), args, complain, in_decl);
+	  return finish_bitint (input_location, prec, TYPE_UNSIGNED (t),
+	  			complain);
+	}
 
     case TEMPLATE_TYPE_PARM:
       if (TEMPLATE_TYPE_LEVEL (t) == 0)
@@ -17501,11 +17524,9 @@ tsubst (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 
 	    if (code == TEMPLATE_TYPE_PARM)
 	      {
-		int quals;
-
 		gcc_assert (TYPE_P (arg));
 
-		quals = cp_type_quals (arg) | cp_type_quals (t);
+		auto quals = cp_type_quals (arg) | cp_type_quals (t);
 
 		return cp_build_qualified_type
 		  (arg, quals, complain | tf_ignore_bad_quals);
@@ -17598,7 +17619,7 @@ tsubst (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	/* If we get here, we must have been looking at a parm for a
 	   more deeply nested template.  Make a new version of this
 	   template parameter, but with a lower level.  */
-	int quals;
+	cv_qualifier quals;
 	switch (code)
 	  {
 	  case TEMPLATE_TYPE_PARM:
@@ -17953,30 +17974,40 @@ tsubst (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	   a type.  */
 	if (TREE_CODE (ctx) == NAMESPACE_DECL)
 	  {
+	    tree id;
+	    tree targs = NULL_TREE;
 	    if (TREE_CODE (f) == TEMPLATE_ID_EXPR)
 	      {
-		tree d = TREE_OPERAND (f, 0);
-		tree n = TREE_OPERAND (f, 1);
-		f = lookup_template_class (d, n, in_decl, ctx, complain);
+		id = TREE_OPERAND (f, 0);
+		targs = TREE_OPERAND (f, 1);
+	      }
+	    else
+	      id = f;
+
+	    gcc_checking_assert (identifier_p (id));
+	    tree decl = lookup_qualified_name (ctx, id);
+	    if (decl == error_mark_node || TREE_CODE (decl) == TREE_LIST)
+	      {
+		if (complain & tf_error)
+		  qualified_name_lookup_error (ctx, id, decl, input_location);
+		return error_mark_node;
+	      }
+	    if (targs)
+	      {
+		f = lookup_template_class (decl, targs, in_decl, NULL_TREE,
+					   complain);
 		if (f == error_mark_node)
 		  return error_mark_node;
 	      }
+	    else if (TREE_CODE (decl) == NAMESPACE_DECL)
+	      return decl;
+	    else if (TREE_CODE (decl) == TYPE_DECL)
+	      f = TREE_TYPE (decl);
 	    else
 	      {
-		gcc_assert (TREE_CODE (f) == IDENTIFIER_NODE);
-		tree decl = lookup_qualified_name (ctx, f);
-		if (decl == error_mark_node || TREE_CODE (decl) == TREE_LIST)
-		  {
-		    qualified_name_lookup_error (ctx, f, decl, input_location);
-		    return error_mark_node;
-		  }
-		if (TREE_CODE (decl) == NAMESPACE_DECL)
-		  return decl;
-		else
-		  {
-		    gcc_checking_assert (TREE_CODE (decl) == TYPE_DECL);
-		    f = TREE_TYPE (decl);
-		  }
+		if (complain & tf_error)
+		  error ("%qD is not a type", decl);
+		return error_mark_node;
 	      }
 	    return cp_build_qualified_type
 		    (f, cp_type_quals (f) | cp_type_quals (t), complain);
@@ -18066,6 +18097,28 @@ tsubst (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	  --processing_template_decl;
 	if (ctx == error_mark_node)
 	  return error_mark_node;
+
+	/* We had [:X:]::template NAME where X was substituted into
+	   a NAMESPACE_DECL and not a type.  */
+	if (TREE_CODE (ctx) == NAMESPACE_DECL)
+	  {
+	    tree decl = lookup_qualified_name (ctx, name);
+	    if (decl == error_mark_node || TREE_CODE (decl) == TREE_LIST)
+	      {
+		if (complain & tf_error)
+		  qualified_name_lookup_error (ctx, name, decl, input_location);
+		return error_mark_node;
+	      }
+	    /* As in make_unbound_class_template, we want only a class or
+	       alias template.  */
+	    if (!DECL_TYPE_TEMPLATE_P (decl))
+	      {
+		if (complain & tf_error)
+		  error ("%qD is not a class template", decl);
+		return error_mark_node;
+	      }
+	    return decl;
+	  }
 
 	return make_unbound_class_template (ctx, name, parm_list, complain);
       }
@@ -18544,7 +18597,10 @@ tsubst_qualified_id (tree qualified_id, tree args,
 					  LOOK_want::NORMAL, false);
 	}
       else
-	expr = lookup_qualified_name (scope, expr, LOOK_want::NORMAL, false);
+	{
+	  auto want = reflecting_p ? LOOK_want::KEEP_USING : LOOK_want::NORMAL;
+	  expr = lookup_qualified_name (scope, expr, want, false);
+	}
       if (TREE_CODE (TREE_CODE (expr) == TEMPLATE_DECL
 		     ? DECL_TEMPLATE_RESULT (expr) : expr) == TYPE_DECL
 	  /* For ^^T::X, we'll take both types and non-types.  */
@@ -18918,7 +18974,6 @@ tsubst_omp_clauses (tree clauses, enum c_omp_region_type ort,
 	case OMP_CLAUSE_DIST_SCHEDULE:
 	case OMP_CLAUSE_THREAD_LIMIT:
 	case OMP_CLAUSE_SAFELEN:
-	case OMP_CLAUSE_SIMDLEN:
 	case OMP_CLAUSE_NUM_TASKS:
 	case OMP_CLAUSE_GRAINSIZE:
 	case OMP_CLAUSE_PRIORITY:
@@ -18956,6 +19011,16 @@ tsubst_omp_clauses (tree clauses, enum c_omp_region_type ort,
 	  OMP_CLAUSE_NOVARIANTS_EXPR (nc)
 	    = tsubst_expr (OMP_CLAUSE_NOVARIANTS_EXPR (oc), args, complain,
 			   in_decl);
+	  break;
+	case OMP_CLAUSE_SIMDLEN:
+	  OMP_CLAUSE_SIMDLEN_EXPR (nc)
+	    = tsubst_stmt (OMP_CLAUSE_SIMDLEN_EXPR (oc),
+			   args, complain, in_decl);
+	  OMP_CLAUSE_SIMDLEN_TYPE (nc)
+	    = tsubst (OMP_CLAUSE_SIMDLEN_TYPE (oc), args, complain, in_decl);
+	  OMP_CLAUSE_SIMDLEN_DIVISOR (nc)
+	    = tsubst_stmt (OMP_CLAUSE_SIMDLEN_DIVISOR (oc),
+			   args, complain, in_decl);
 	  break;
 	case OMP_CLAUSE_REDUCTION:
 	case OMP_CLAUSE_IN_REDUCTION:
@@ -19889,7 +19954,10 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	    if (DECL_DEPENDENT_P (decl))
 	      {
 		scope = tsubst (scope, args, complain, in_decl);
+		if (scope == error_mark_node)
+		  return error_mark_node;
 		if (!MAYBE_CLASS_TYPE_P (scope)
+		    && TREE_CODE (scope) != NAMESPACE_DECL
 		    && TREE_CODE (scope) != ENUMERAL_TYPE)
 		  {
 		    if (complain & tf_error)
@@ -19897,7 +19965,8 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 				"class, namespace, or enumeration", scope);
 		    return error_mark_node;
 		  }
-		finish_nonmember_using_decl (scope, DECL_NAME (decl));
+		finish_nonmember_using_decl (scope, DECL_NAME (decl),
+					     USING_DECL_TYPENAME_P (decl));
 	      }
 	    else
 	      {
@@ -20051,6 +20120,8 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
       finish_for_cond (tmp, stmt, false, 0, false);
       tmp = RECUR (FOR_EXPR (t));
       finish_for_expr (tmp, stmt);
+      if (FOR_NAME (t))
+	FOR_NAME (stmt) = retrieve_local_specialization (FOR_NAME (t));
       {
 	bool prev = note_iteration_stmt_body_start ();
 	RECUR (FOR_BODY (t));
@@ -20089,6 +20160,9 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 				      unroll);
 	if (processing_template_decl)
 	  {
+	    if (RANGE_FOR_NAME (t))
+	      RANGE_FOR_NAME (stmt)
+		= retrieve_local_specialization (RANGE_FOR_NAME (t));
 	    RANGE_FOR_IVDEP (stmt) = RANGE_FOR_IVDEP (t);
 	    RANGE_FOR_UNROLL (stmt) = unroll;
 	    RANGE_FOR_NOVECTOR (stmt) = RANGE_FOR_NOVECTOR (t);
@@ -20097,9 +20171,15 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	      cp_finish_decomp (decl, decomp);
 	  }
 	else
-	  stmt = cp_convert_range_for (stmt, decl, expr, decomp,
-				       RANGE_FOR_IVDEP (t), unroll,
-				       RANGE_FOR_NOVECTOR (t));
+	  {
+	    if (RANGE_FOR_NAME (t))
+	      FOR_NAME (stmt)
+		= retrieve_local_specialization (RANGE_FOR_NAME (t));
+
+	    stmt = cp_convert_range_for (stmt, decl, expr, decomp,
+					 RANGE_FOR_IVDEP (t), unroll,
+					 RANGE_FOR_NOVECTOR (t));
+	  }
 
 	bool prev = note_iteration_stmt_body_start ();
         RECUR (RANGE_FOR_BODY (t));
@@ -20112,6 +20192,8 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
       stmt = begin_while_stmt ();
       tmp = RECUR (WHILE_COND (t));
       finish_while_stmt_cond (tmp, stmt, false, 0, false);
+      if (WHILE_NAME (t))
+	WHILE_NAME (stmt) = retrieve_local_specialization (WHILE_NAME (t));
       {
 	bool prev = note_iteration_stmt_body_start ();
 	RECUR (WHILE_BODY (t));
@@ -20122,6 +20204,8 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 
     case DO_STMT:
       stmt = begin_do_stmt ();
+      if (DO_NAME (t))
+	DO_NAME (stmt) = retrieve_local_specialization (DO_NAME (t));
       {
 	bool prev = note_iteration_stmt_body_start ();
 	RECUR (DO_BODY (t));
@@ -20136,11 +20220,15 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
       {
 	tree init;
 	stmt = build_stmt (EXPR_LOCATION (t), TEMPLATE_FOR_STMT, NULL_TREE,
-			   NULL_TREE, NULL_TREE, NULL_TREE, NULL_TREE);
+			   NULL_TREE, NULL_TREE, NULL_TREE, NULL_TREE,
+			   NULL_TREE);
 	TEMPLATE_FOR_SCOPE (stmt) = begin_template_for_scope (&init);
 	TEMPLATE_FOR_INIT_STMT (stmt) = init;
 	RECUR (TEMPLATE_FOR_INIT_STMT (t));
 	TEMPLATE_FOR_EXPR (stmt) = RECUR (TEMPLATE_FOR_EXPR (t));
+	if (TEMPLATE_FOR_NAME (t))
+	  TEMPLATE_FOR_NAME (stmt)
+	    = retrieve_local_specialization (TEMPLATE_FOR_NAME (t));
 	if (processing_template_decl)
 	  {
 	    tree orig_decl = TEMPLATE_FOR_DECL (t);
@@ -20279,19 +20367,37 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
       break;
 
     case BREAK_STMT:
-      finish_break_stmt ();
+      stmt = finish_break_stmt ();
+      if (BREAK_NAME (t) && TREE_CODE (stmt) == BREAK_STMT)
+	{
+	  BREAK_NAME (stmt) = retrieve_local_specialization (BREAK_NAME (t));
+	  if (BREAK_NAME (stmt) == NULL_TREE)
+	    BREAK_NAME (stmt) = BREAK_NAME (t);
+	}
       break;
 
     case CONTINUE_STMT:
-      finish_continue_stmt ();
+      stmt = finish_continue_stmt ();
+      if (CONTINUE_NAME (t))
+	{
+	  CONTINUE_NAME (stmt)
+	    = retrieve_local_specialization (CONTINUE_NAME (t));
+	  if (CONTINUE_NAME (stmt) == NULL_TREE)
+	    CONTINUE_NAME (stmt) = CONTINUE_NAME (t);
+	}
       break;
 
     case SWITCH_STMT:
       stmt = begin_switch_stmt ();
       tmp = RECUR (SWITCH_STMT_COND (t));
       finish_switch_cond (tmp, stmt);
+      if (SWITCH_STMT_NAME (t))
+	SWITCH_STMT_NAME (stmt)
+	  = retrieve_local_specialization (SWITCH_STMT_NAME (t));
       RECUR (SWITCH_STMT_BODY (t));
       finish_switch_stmt (stmt);
+      if (SWITCH_STMT_NAME (t))
+	SWITCH_STMT_NO_BREAK_P (stmt) = 0;
       break;
 
     case CASE_LABEL_EXPR:
@@ -20317,7 +20423,16 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	if (TREE_CODE (label) == LABEL_DECL)
 	  {
 	    FALLTHROUGH_LABEL_P (label) = FALLTHROUGH_LABEL_P (decl);
+	    TREE_USED (label) |= TREE_USED (decl);
 	    copy_warning (label, decl);
+	    if (LABEL_DECL_LOOP_NAME (decl) || LABEL_DECL_SWITCH_NAME (decl))
+	      {
+		LABEL_DECL_LOOP_NAME (label) = LABEL_DECL_LOOP_NAME (decl);
+		LABEL_DECL_SWITCH_NAME (label) = LABEL_DECL_SWITCH_NAME (decl);
+		register_local_specialization (label, decl);
+	      }
+	    LABEL_DECL_IN_TEMPLATE_FOR_P (label)
+	      = LABEL_DECL_IN_TEMPLATE_FOR_P (decl);
 	  }
 	if (DECL_ATTRIBUTES (decl) != NULL_TREE)
 	  cplus_decl_attributes (&label, DECL_ATTRIBUTES (decl), 0);
@@ -20693,6 +20808,32 @@ tsubst_stmt (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 			   OMP_DEPOBJ_CLAUSES (t));
       break;
 
+    case OMP_ALLOCATE:
+      {
+	gcc_assert (flag_openmp);
+
+	tree alloc
+	  = tsubst_expr (OMP_ALLOCATE_ALLOCATOR (t), args, complain, in_decl);
+	tree align
+	  = tsubst_expr (OMP_ALLOCATE_ALIGN (t), args, complain, in_decl);
+	tree vars = copy_list (OMP_ALLOCATE_VARS (t));
+	for (tree node = vars; node != NULL_TREE; node = TREE_CHAIN (node))
+	  {
+	    if (TREE_PURPOSE (node) == error_mark_node)
+	      continue;
+	    /* The var was already substituted, just look up the new node.  */
+	    tree var = lookup_name (DECL_NAME (TREE_PURPOSE (node)),
+				    LOOK_where::BLOCK, LOOK_want::NORMAL);
+	    /* There's a weird edge case where lookup_name returns NULL_TREE,
+	       but only for incorrect code.  Even so, handle NULL_TREE to avoid
+	       segfaulting in those cases.  */
+	    TREE_PURPOSE (node) = var ? var : error_mark_node;
+	    /* Don't copy the attr here, let finish_omp_allocate handle it.  */
+	  }
+	finish_omp_allocate (EXPR_LOCATION (t), vars, alloc, align,
+			     current_scope ());
+	break;
+      }
     case OACC_DATA:
     case OMP_TARGET_DATA:
     case OMP_TARGET:
@@ -21923,7 +22064,20 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
       }
 
     case FIX_TRUNC_EXPR:
-      /* convert_like should have created an IMPLICIT_CONV_EXPR.  */
+      /* convert_like should have created an IMPLICIT_CONV_EXPR, unless the
+	 tree was lowered outside any template (e.g. an NSDMI) and has since
+	 been substituted.  Such a tree is not instantiation-dependent, so
+	 there is nothing to substitute into it; seeing one here is not a bug.
+
+	 FIXME: the root cause is that get_nsdmi can return a tree lowered
+	 outside any template, which must then be tolerated wherever such a
+	 tree can reach.  A more complete fix would make that value carry
+	 its own state - either by wrapping it (as the old NON_DEPENDENT_EXPR
+	 did) or by treating default member initializers consistently as
+	 pseudo-templates, as requires-expressions are.  Both are more
+	 invasive than the handling here.  */
+      if (!instantiation_dependent_expression_p (t))
+	RETURN (t);
       gcc_unreachable ();
 
     case ADDR_EXPR:
@@ -22691,6 +22845,25 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 		break;
 	      }
 
+	    case IFN_CLMUL:
+	      {
+		ret = build_x_clmulg (input_location, call_args, complain);
+		if (ret != error_mark_node)
+		  RETURN (ret);
+		break;
+	      }
+
+	    case IFN_BITCOMPRESS:
+	    case IFN_BITEXPAND:
+	      {
+		ret = build_x_bitcompressg_bitexpandg (input_location,
+						       CALL_EXPR_IFN (t),
+						       call_args, complain);
+		if (ret != error_mark_node)
+		  RETURN (ret);
+		break;
+	      }
+
 	    case IFN_ASSUME:
 	      gcc_assert (nargs == 1);
 	      if (vec_safe_length (call_args) != 1)
@@ -22882,13 +23055,15 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	    r = build_ptrmemfunc_access_expr (object, DECL_NAME (member));
 	    RETURN (r);
 	  }
-	else if (TREE_CODE (member) == FIELD_DECL)
+	/* For obj->[:^^A::m:], go down the finish_class_member_access_expr
+	   path because object's type may not be instantiated yet.  */
+	else if (TREE_CODE (member) == FIELD_DECL
+		 && !COMPONENT_REF_SPLICE_P (t))
 	  {
 	    /* Assume access of this FIELD_DECL has already been checked; we
 	       don't recheck it to avoid bogus access errors when substituting
 	       a reduced constant initializer (97740).  */
-	    gcc_checking_assert (TREE_CODE (TREE_OPERAND (t, 1)) == FIELD_DECL
-				 || dependent_splice_p (TREE_OPERAND (t, 1)));
+	    gcc_checking_assert (TREE_CODE (TREE_OPERAND (t, 1)) == FIELD_DECL);
 	    push_deferring_access_checks (dk_deferred);
 	    r = finish_non_static_data_member (member, object, NULL_TREE,
 					       complain);
@@ -23098,7 +23273,7 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	    tree operand;
 	    tree uneval;
 	    {
-	      cp_unevaluated u;
+	      cp_unevaluated u (/* typeid_operand= */ true);
 	      uneval = RECUR (operand_0);
 	    }
 	    /* If we're already within an unevaluated operand, everything
@@ -23357,12 +23532,17 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
     case CLEANUP_POINT_EXPR:
       /* We shouldn't have built any of these during initial template
 	 generation.  Instead, they should be built during instantiation
-	 in response to the saved STMT_IS_FULL_EXPR_P setting.  */
+	 in response to the saved STMT_IS_FULL_EXPR_P setting - unless the
+	 tree was lowered outside any template; see FIX_TRUNC_EXPR above.  */
+      if (!instantiation_dependent_expression_p (t))
+	RETURN (t);
       gcc_unreachable ();
 
     case TARGET_EXPR:
       /* TARGET_EXPR represents temporary objects and should not appear in
-	 templated trees.  */
+	 templated trees -- but see FIX_TRUNC_EXPR above.  */
+      if (!instantiation_dependent_expression_p (t))
+	RETURN (t);
       gcc_unreachable ();
 
     case OFFSET_REF:
@@ -23489,15 +23669,9 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	  type1 = tsubst_expr (type1, args, complain, in_decl);
 	tree type2 = tsubst (TRAIT_EXPR_TYPE2 (t), args,
 			     complain, in_decl);
-	if (TRAIT_EXPR_KIND (t) == CPTK_STRUCTURED_BINDING_SIZE
-	    && type1 != error_mark_node
-	    && !processing_template_decl)
-	  /* __builtin_structured_binding_size handled separately
-	     to make it SFINAE friendly.  */
-	  RETURN (finish_structured_binding_size (TRAIT_EXPR_LOCATION (t),
-						  type1, complain));
 	RETURN (finish_trait_expr (TRAIT_EXPR_LOCATION (t),
-				   TRAIT_EXPR_KIND (t), type1, type2));
+				   TRAIT_EXPR_KIND (t), type1, type2,
+				   complain));
       }
 
     case STMT_EXPR:
@@ -23630,7 +23804,7 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
 	    cp_unevaluated u;
 	    h = RECUR (h);
 	  }
-	RETURN (get_reflection (EXPR_LOCATION (t), h, kind));
+	RETURN (get_reflection (EXPR_LOCATION (t), h, kind, complain));
       }
 
     case SPLICE_EXPR:
@@ -23641,8 +23815,10 @@ tsubst_expr (tree t, tree args, tsubst_flags_t complain, tree in_decl)
       if (tree subst = objcp_tsubst_expr (t, args, complain, in_decl))
 	RETURN (subst);
 
-      /* We shouldn't get here, but keep going if !flag_checking.  */
-      if (flag_checking)
+      /* We shouldn't get here, but keep going if !flag_checking.  A tree
+	 that is not instantiation-dependent has nothing to substitute into;
+	 see FIX_TRUNC_EXPR above.  */
+      if (flag_checking && instantiation_dependent_expression_p (t))
 	gcc_unreachable ();
       RETURN (t);
     }
@@ -24924,6 +25100,11 @@ uses_deducible_template_parms (tree type)
     return (uses_deducible_template_parms (TREE_TYPE (type))
 	    || deducible_array_bound (TYPE_DOMAIN (type)));
 
+  /* _BitInt(i)  */
+  if (TREE_CODE (type) == BITINT_TYPE
+      && TYPE_PRECISION (type) == 0)
+    return deducible_expression (BITINT_PREC (type));
+
   /* T type ::*
      type T::*
      T T::*
@@ -25095,6 +25276,12 @@ array_deduction_r (tree t, void *data)
 		   UNIFY_ALLOW_NONE, /*explain*/false);
 	}
 
+  if (TREE_CODE (t) == BITINT_TYPE
+      && TYPE_PRECISION (t) == 0
+      && TREE_CODE (BITINT_PREC (t)) == TEMPLATE_PARM_INDEX)
+    unify (tparms, targs, TREE_TYPE (BITINT_PREC (t)), size_type_node,
+	   UNIFY_ALLOW_NONE, /*explain*/false);
+
   /* Keep walking.  */
   return 0;
 }
@@ -25102,7 +25289,7 @@ array_deduction_r (tree t, void *data)
 /* Try to deduce any not-yet-deduced template type arguments from the type of
    an array bound.  This is handled separately from unify because 14.8.2.5 says
    "The type of a type parameter is only deduced from an array bound if it is
-   not otherwise deduced."  */
+   not otherwise deduced."  Also handles _BitInt width deduction.  */
 
 static void
 try_array_deduction (tree tparms, tree targs, tree parm)
@@ -25461,7 +25648,7 @@ resolve_overloaded_unification (tree tparms,
 {
   tree tempargs = copy_node (targs);
   int good = 0;
-  tree goodfn = NULL_TREE;
+  tree goodargs = NULL_TREE;
   bool addr_p;
 
   if (TREE_CODE (arg) == ADDR_EXPR)
@@ -25524,9 +25711,10 @@ resolve_overloaded_unification (tree tparms,
 	      elem = TREE_TYPE (fn);
 	      if (try_one_overload (tparms, targs, tempargs, parm,
 				    elem, strict, sub_strict, addr_p, explain_p)
-		  && (!goodfn || !same_type_p (goodfn, elem)))
+		  && (!goodargs || !comp_template_args (goodargs, tempargs)))
 		{
-		  goodfn = elem;
+		  if (!goodargs)
+		    goodargs = copy_node (tempargs);
 		  ++good;
 		}
 	    }
@@ -25546,6 +25734,12 @@ resolve_overloaded_unification (tree tparms,
        not just the function on its own.  */
     return false;
   else
+    /* [temp.deduct.call]/6.2: "If the argument is an overload set (not
+       containing function templates), trial argument deduction is attempted
+       using each of the members of the set whose associated constraints
+       ([temp.constr.constr]) are satisfied. If all successful deductions yield
+       the same deduced A, that deduced A is the result of deduction;
+       otherwise, the parameter is treated as a non-deduced context."  */
     for (lkp_iterator iter (arg); iter; ++iter)
       {
 	tree fn = *iter;
@@ -25556,12 +25750,20 @@ resolve_overloaded_unification (tree tparms,
 	tree elem = TREE_TYPE (fn);
 	if (try_one_overload (tparms, targs, tempargs, parm, elem,
 			      strict, sub_strict, addr_p, explain_p)
-	    && (!goodfn || !same_type_p (goodfn, elem)))
+	    /* Use the deduced parameters as a proxy for "the deduced A".  */
+	    && (!goodargs || !comp_template_args (goodargs, tempargs)))
 	  {
-	    goodfn = elem;
+	    if (!goodargs)
+	      goodargs = copy_node (tempargs);
 	    ++good;
 	  }
       }
+
+  if (goodargs)
+    {
+      ggc_free (tempargs);
+      tempargs = goodargs;
+    }
 
   /* [temp.deduct.type] A template-argument can be deduced from a pointer
      to function or pointer to member function argument if the set of
@@ -25590,6 +25792,8 @@ resolve_overloaded_unification (tree tparms,
 	    TREE_VEC_ELT (targs, i) = new_;
 	  }
     }
+  ggc_free (tempargs);
+
   if (good)
     return true;
 
@@ -26296,14 +26500,14 @@ unify_array_domain (tree tparms, tree targs,
      by adding one to the other bound.  */
   if (parm_cst && !arg_cst)
     parm_max = fold_build2_loc (input_location, PLUS_EXPR,
-				integer_type_node,
+				TREE_TYPE (parm_max),
 				parm_max,
-				integer_one_node);
+				build_int_cst (TREE_TYPE (parm_max), 1));
   else if (arg_cst && !parm_cst)
     arg_max = fold_build2_loc (input_location, PLUS_EXPR,
-			       integer_type_node,
+			       TREE_TYPE (arg_max),
 			       arg_max,
-			       integer_one_node);
+			       build_int_cst (TREE_TYPE (arg_max), 1));
 
   return unify (tparms, targs, parm_max, arg_max,
 		UNIFY_ALLOW_INTEGER, explain_p);
@@ -26865,7 +27069,7 @@ unify (tree tparms, tree targs, tree parm, tree arg, int strict,
     case VOID_TYPE:
     case OPAQUE_TYPE:
     case NULLPTR_TYPE:
-    case META_TYPE:
+    case LANG_TYPE:
       if (TREE_CODE (arg) != TREE_CODE (parm))
 	return unify_type_mismatch (explain_p, parm, arg);
 
@@ -26876,6 +27080,28 @@ unify (tree tparms, tree targs, tree parm, tree arg, int strict,
 
       /* As far as unification is concerned, this wins.	 Later checks
 	 will invalidate it if necessary.  */
+      return unify_success (explain_p);
+
+    case BITINT_TYPE:
+      if (TREE_CODE (arg) != BITINT_TYPE
+	  || TYPE_UNSIGNED (arg) != TYPE_UNSIGNED (parm))
+	return unify_type_mismatch (explain_p, parm, arg);
+      if (TYPE_PRECISION (arg) == 0 || TYPE_PRECISION (parm) == 0)
+	{
+	  tree arg_prec, parm_prec;
+	  if (TYPE_PRECISION (arg) == 0)
+	    arg_prec = BITINT_PREC (arg);
+	  else
+	    arg_prec = size_int (TYPE_PRECISION (arg));
+	  if (TYPE_PRECISION (parm) == 0)
+	    parm_prec = BITINT_PREC (parm);
+	  else
+	    parm_prec = size_int (TYPE_PRECISION (parm));
+	  return unify (tparms, targs, parm_prec, arg_prec,
+			UNIFY_ALLOW_INTEGER, explain_p);
+	}
+      if (!same_type_ignoring_top_level_qualifiers_p (arg, parm))
+	return unify_type_mismatch (explain_p, parm, arg);
       return unify_success (explain_p);
 
       /* Types INTEGER_CST and MINUS_EXPR can come from array bounds.  */
@@ -27173,6 +27399,13 @@ unify (tree tparms, tree targs, tree parm, tree arg, int strict,
     case DECLTYPE_TYPE:
     case TRAIT_TYPE:
     case PACK_INDEX_TYPE:
+    /* If the SPLICE_SCOPE survived to this point, the splice-specifier is
+       still dependent and we don't know what template it names, so we
+       can't deduce anything.  There is no point in recursing to the
+       SPLICE_EXPR in it.  This differs from for_each_template_parm_r, which
+       must still find T in [: R :]<T> because outer arguments haven't been
+       substituted yet.  */
+    case SPLICE_SCOPE:
       /* These are non-deduced contexts.  */
       return unify_success (explain_p);
 
@@ -28104,7 +28337,6 @@ most_specialized_partial_spec (tree target, tsubst_flags_t complain,
      get_partial_spec_bindings to be done in non-template context so that we'll
      fully resolve everything.  */
   processing_template_decl_sentinel ptds;
-
   tree list = NULL_TREE;
   for (tree t = specs; t; t = TREE_CHAIN (t))
     {
@@ -28723,7 +28955,7 @@ maybe_instantiate_noexcept (tree fn, tsubst_flags_t complain)
 	return true;
 
       ++function_depth;
-      maybe_synthesize_method (fn);
+      synthesize_method (fn);
       --function_depth;
       return !DECL_DELETED_FN (fn);
     }
@@ -29010,8 +29242,6 @@ instantiate_body (tree pattern, tree args, tree d, bool nested_p)
 
       if (DECL_OMP_DECLARE_REDUCTION_P (code_pattern))
 	cp_check_omp_declare_reduction (d);
-
-      check_consteval_only_fn (d);
 
       if (int errs = errorcount + sorrycount)
 	if (errs > current_tinst_level->errors)
@@ -29842,6 +30072,12 @@ dependent_type_p_r (tree type)
       || TREE_CODE (type) == TRAIT_TYPE)
     return true;
 
+  /* Bit-precise integer types with value-dependent width are dependent.  */
+  if (TREE_CODE (type) == BITINT_TYPE
+      && TYPE_PRECISION (type) == 0
+      && BITINT_PREC (type))
+    return true;
+
   /* A template argument pack is dependent if any of its packed
      arguments are.  */
   if (TREE_CODE (type) == TYPE_ARGUMENT_PACK)
@@ -30384,6 +30620,12 @@ type_dependent_expression_p (tree expression)
   if (identifier_p (expression)
       || TREE_CODE (expression) == USING_DECL)
     return true;
+
+  /* Most namespaces have void type and so wouldn't be considered
+     dependent, but some (::, std) have no type.  They are still not
+     dependent, though.  */
+  if (TREE_CODE (expression) == NAMESPACE_DECL)
+    return false;
 
   /* A lambda-expression in template context is dependent.  dependent_type_p is
      true for a lambda in the scope of a class or function template, but that
@@ -31198,7 +31440,6 @@ resolve_typename_type (tree type, bool only_current_p)
   tree scope;
   tree name;
   tree decl;
-  int quals;
   tree pushed_scope;
   tree result;
 
@@ -31320,7 +31561,7 @@ resolve_typename_type (tree type, bool only_current_p)
     }
 
   /* Qualify the resulting type.  */
-  quals = cp_type_quals (type);
+  auto quals = cp_type_quals (type);
   if (quals)
     result = cp_build_qualified_type (result, cp_type_quals (result) | quals);
 
@@ -33641,18 +33882,23 @@ add_mergeable_specialization (bool decl_p, spec_entry *elt, tree decl,
 
 struct expansion_stmt_bc
 {
+  tree name;
   tree break_label;
   tree continue_label;
+  tree break_name;
   hash_set<tree> *pset;
   location_t loc;
   bool in_switch;
+  bool in_loop;
 };
 
 /* Helper function for finish_expansion_stmt.  Find BREAK_STMT (not
    nested inside of other WHILE_STMT, FOR_STMT, DO_STMT, TEMPLATE_FOR_STMT
    or SWITCH_STMT) or CONTINUE_STMT (not nested inside those except
    perhaps SWITCH_STMT) and replace them with GOTO_EXPR to lazily created
-   label.  */
+   label.  If the expansion statement has TEMPLATE_FOR_NAME, also
+   walk the bodies of loops or nested switches and handle there
+   BREAK_STMT and CONTINUE_STMT with matching BREAK_NAME or CONTINUE_NAME.  */
 
 static tree
 expansion_stmt_find_bc_r (tree *tp, int *walk_subtrees, void *data)
@@ -33667,6 +33913,14 @@ expansion_stmt_find_bc_r (tree *tp, int *walk_subtrees, void *data)
 	if (&TREE_OPERAND (t, i) != &WHILE_BODY (t))
 	  cp_walk_tree (&TREE_OPERAND (t, i), expansion_stmt_find_bc_r,
 			data, bc_data->pset);
+      if (bc_data->name)
+	{
+	  bool save_in_loop = bc_data->in_loop;
+	  bc_data->in_loop = true;
+	  cp_walk_tree (&WHILE_BODY (t), expansion_stmt_find_bc_r,
+			data, bc_data->pset);
+	  bc_data->in_loop = save_in_loop;
+	}
       break;
     case FOR_STMT:
       *walk_subtrees = 0;
@@ -33674,6 +33928,14 @@ expansion_stmt_find_bc_r (tree *tp, int *walk_subtrees, void *data)
 	if (&TREE_OPERAND (t, i) != &FOR_BODY (t))
 	  cp_walk_tree (&TREE_OPERAND (t, i), expansion_stmt_find_bc_r,
 			data, bc_data->pset);
+      if (bc_data->name)
+	{
+	  bool save_in_loop = bc_data->in_loop;
+	  bc_data->in_loop = true;
+	  cp_walk_tree (&FOR_BODY (t), expansion_stmt_find_bc_r,
+			data, bc_data->pset);
+	  bc_data->in_loop = save_in_loop;
+	}
       break;
     case DO_STMT:
       *walk_subtrees = 0;
@@ -33681,6 +33943,14 @@ expansion_stmt_find_bc_r (tree *tp, int *walk_subtrees, void *data)
 	if (&TREE_OPERAND (t, i) != &DO_BODY (t))
 	  cp_walk_tree (&TREE_OPERAND (t, i), expansion_stmt_find_bc_r,
 			data, bc_data->pset);
+      if (bc_data->name)
+	{
+	  bool save_in_loop = bc_data->in_loop;
+	  bc_data->in_loop = true;
+	  cp_walk_tree (&DO_BODY (t), expansion_stmt_find_bc_r,
+			data, bc_data->pset);
+	  bc_data->in_loop = save_in_loop;
+	}
       break;
     case TEMPLATE_FOR_STMT:
       *walk_subtrees = 0;
@@ -33688,35 +33958,67 @@ expansion_stmt_find_bc_r (tree *tp, int *walk_subtrees, void *data)
 	if (&TREE_OPERAND (t, i) != &TEMPLATE_FOR_BODY (t))
 	  cp_walk_tree (&TREE_OPERAND (t, i), expansion_stmt_find_bc_r,
 			data, bc_data->pset);
+      if (bc_data->name)
+	{
+	  bool save_in_loop = bc_data->in_loop;
+	  bc_data->in_loop = true;
+	  cp_walk_tree (&TEMPLATE_FOR_BODY (t), expansion_stmt_find_bc_r,
+			data, bc_data->pset);
+	  bc_data->in_loop = save_in_loop;
+	}
       break;
     case SWITCH_STMT:
-      if (!bc_data->in_switch)
+      if (!bc_data->in_switch || bc_data->name)
 	{
 	  *walk_subtrees = 0;
 	  for (int i = 0; i < TREE_CODE_LENGTH (SWITCH_STMT); ++i)
 	    if (&TREE_OPERAND (t, i) != &SWITCH_STMT_BODY (t))
 	      cp_walk_tree (&TREE_OPERAND (t, i), expansion_stmt_find_bc_r,
 			    data, bc_data->pset);
+	  bool save_in_switch = bc_data->in_switch;
 	  bc_data->in_switch = true;
 	  cp_walk_tree (&SWITCH_STMT_BODY (t), expansion_stmt_find_bc_r,
 			data, bc_data->pset);
-	  bc_data->in_switch = false;
+	  bc_data->in_switch = save_in_switch;
 	}
       break;
     case BREAK_STMT:
-      if (!bc_data->in_switch)
+      if (BREAK_NAME (t))
 	{
-	  if (!bc_data->break_label)
-	    {
-	      bc_data->break_label = create_artificial_label (bc_data->loc);
-	      TREE_USED (bc_data->break_label) = 1;
-	      LABEL_DECL_BREAK (bc_data->break_label) = true;
-	    }
-	  *tp = build1_loc (EXPR_LOCATION (t), GOTO_EXPR, void_type_node,
-			    bc_data->break_label);
+	  if (BREAK_NAME (t) != bc_data->name)
+	    break;
 	}
+      else if (bc_data->in_switch || bc_data->in_loop)
+	break;
+      if (bc_data->in_switch || bc_data->in_loop)
+	{
+	  if (!bc_data->break_name)
+	    {
+	      bc_data->break_name = create_artificial_label (bc_data->loc);
+	      TREE_USED (bc_data->break_name) = 1;
+	      LABEL_DECL_LOOP_NAME (bc_data->break_name) = 1;
+	    }
+	  *tp = build_stmt (EXPR_LOCATION (t), BREAK_STMT,
+			    bc_data->break_name);
+	  break;
+	}
+      if (!bc_data->break_label)
+	{
+	  bc_data->break_label = create_artificial_label (bc_data->loc);
+	  TREE_USED (bc_data->break_label) = 1;
+	  LABEL_DECL_BREAK (bc_data->break_label) = true;
+	}
+      *tp = build1_loc (EXPR_LOCATION (t), GOTO_EXPR, void_type_node,
+			bc_data->break_label);
       break;
     case CONTINUE_STMT:
+      if (CONTINUE_NAME (t))
+	{
+	  if (CONTINUE_NAME (t) != bc_data->name)
+	    break;
+	}
+      else if (bc_data->in_loop)
+	break;
       if (!bc_data->continue_label)
 	{
 	  bc_data->continue_label = create_artificial_label (bc_data->loc);
@@ -33887,7 +34189,9 @@ finish_expansion_stmt (tree expansion_stmt, tree args,
     }
 
   tree stmt_list = push_stmt_list ();
-  expansion_stmt_bc bc_data = { NULL_TREE, NULL_TREE, NULL, loc, false };
+  expansion_stmt_bc bc_data = { TEMPLATE_FOR_NAME (expansion_stmt), NULL_TREE,
+				NULL_TREE, NULL_TREE, NULL, loc, false,
+				false };
 
   for (unsigned HOST_WIDE_INT i = 0; i < n; ++i)
     {
@@ -34085,17 +34389,18 @@ finish_expansion_stmt (tree expansion_stmt, tree args,
 			      bc_data.continue_label));
 	}
     }
-  if (bc_data.break_label)
+  if (bc_data.break_label || bc_data.break_name)
     {
       /* If break; is seen, wrap all the expansion stmt bodies in
 	 a single artificial do ... while (0); statement, so that
 	 constant evaluation handles break; correctly.  */
       tree do_stmt
-	= build_stmt (loc, DO_STMT, NULL_TREE, NULL_TREE, NULL_TREE);
+	= build_stmt (loc, DO_STMT, NULL_TREE, NULL_TREE, bc_data.break_name);
       DO_COND (do_stmt) = boolean_false_node;
       DO_BODY (do_stmt) = pop_stmt_list (stmt_list);
       add_stmt (do_stmt);
-      add_stmt (build1 (LABEL_EXPR, void_type_node, bc_data.break_label));
+      if (bc_data.break_label)
+	add_stmt (build1 (LABEL_EXPR, void_type_node, bc_data.break_label));
     }
   else
     add_stmt (pop_stmt_list (stmt_list));

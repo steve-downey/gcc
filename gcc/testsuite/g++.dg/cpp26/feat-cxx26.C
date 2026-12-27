@@ -481,8 +481,8 @@
 
 #ifndef __cpp_consteval
 #  error "__cpp_consteval"
-#elif __cpp_consteval != 202211L
-#  error "__cpp_consteval != 202211L"
+#elif __cpp_consteval != 202606L
+#  error "__cpp_consteval != 202606L"
 #endif
 
 #ifndef __cpp_concepts
@@ -655,8 +655,8 @@
 
 #ifndef __cpp_trivial_union
 #  error "__cpp_trivial_union"
-#elif __cpp_trivial_union != 202502
-#  error "__cpp_trivial_union != 202502"
+#elif __cpp_trivial_union != 202603
+#  error "__cpp_trivial_union != 202603"
 #endif
 
 // C++26 attributes:

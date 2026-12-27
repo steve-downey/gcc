@@ -47,14 +47,14 @@ produce ucnid.h.
 
 The procedure to update GCC's Unicode support is the following:
 
-1.  Update the six Unicode data files from the above URLs.
+1.  Update the ten Unicode data files from the above URLs.
 
 2.  Update the two glibc files in from_glibc/ from glibc's git.  Update
     the commit number above in this README.
 
 3.  Run ./gen_wcwidth.py X.Y > ../../libcpp/generated_cpp_wcwidth.h
     (where X.Y is the version of the Unicode standard corresponding to the
-    Unicode data files being used, most recently, 17.0.0).
+    Unicode data files being used, most recently, 18.0.0).
 
 4.  Update Unicode Copyright years in libcpp/makeucnid.cc and in
     libcpp/makeuname2c.cc up to the year in which the Unicode
@@ -69,7 +69,7 @@ The procedure to update GCC's Unicode support is the following:
 	PropList.txt > ../../libcpp/ucnid.h
 
 7.  Read the corresponding Unicode's standard and update correspondingly
-    generated_ranges table in libcpp/makeuname2c.cc (in Unicode 17 all
+    generated_ranges table in libcpp/makeuname2c.cc (in Unicode 18 all
     the needed information was in Table 4-8).
 
 8.  Compile makeuname2c, e.g. with:
@@ -78,6 +78,12 @@ The procedure to update GCC's Unicode support is the following:
 9:  Generate uname2c.h as follows:
       ../../libcpp/makeuname2c UnicodeData.txt NameAliases.txt \
 	> ../../libcpp/uname2c.h
+
+10: Run ./gen-printable-chars.py X.Y > ../../libcpp/printable-chars.inc
+    (for X.Y see above)
+
+11: Run ./gen-combining-chars.py X.Y > ../../libcpp/combining-chars.inc
+    (for X.Y see above)
 
 See gen_libstdcxx_unicode_data.py for instructions on updating the lookup
 tables in libstdc++.

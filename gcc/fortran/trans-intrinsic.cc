@@ -440,6 +440,19 @@ build_fix_expr (stmtblock_t * pblock, tree arg, tree type,
 }
 
 
+/* Copy the PDT components of the result for MERGE and TRAQNSFER.  */
+
+static void
+copy_pdt_components (gfc_se *se, gfc_expr *expr)
+{
+  tree tmp, pdt_tmp;
+  pdt_tmp = gfc_evaluate_now (se->expr, &se->pre);
+  tmp = gfc_copy_alloc_comp (expr->ts.u.derived,
+			     pdt_tmp, se->expr, expr->rank, 0);
+  gfc_add_expr_to_block (&se->pre, tmp);
+}
+
+
 /* Round a real value using the specified rounding mode.
    We use a temporary integer of that same kind size as the result.
    Values larger than those that can be represented by this kind are
@@ -1820,12 +1833,50 @@ conv_caf_sendget (gfc_code *code)
 }
 
 
+/* F2018:5.4.7(5): a subobject of a coarray is a coarray with the codimensions
+   of that coarray.  Return a copy of E cut back to the reference carrying the
+   codimensions, so that the descriptor built for it holds the cobounds.  */
+
+static gfc_expr *
+strip_subobject_of_coarray (gfc_expr *e)
+{
+  gfc_expr *coarray;
+  gfc_ref *ref;
+  gfc_typespec ts;
+
+  ts = e->symtree->n.sym->ts;
+  for (ref = e->ref; ref; ref = ref->next)
+    {
+      if (ref->type == REF_ARRAY && ref->u.ar.codimen > 0)
+	break;
+      if (ref->type == REF_COMPONENT)
+	ts = ref->u.c.component->ts;
+    }
+
+  coarray = gfc_copy_expr (e);
+  if (!ref || !ref->next)
+    return coarray;
+
+  for (ref = coarray->ref; ref; ref = ref->next)
+    if (ref->type == REF_ARRAY && ref->u.ar.codimen > 0)
+      break;
+
+  gfc_free_ref_list (ref->next);
+  ref->next = NULL;
+  coarray->ts = ts;
+  gfc_expression_rank (coarray);
+
+  return coarray;
+}
+
+
 static void
 trans_this_image (gfc_se * se, gfc_expr *expr)
 {
   stmtblock_t loop;
   tree type, desc, dim_arg, cond, tmp, m, loop_var, exit_label, min_var, lbound,
     ubound, extent, ml, team;
+  gfc_expr *coarray;
   gfc_se argse;
   int rank, corank;
 
@@ -1857,16 +1908,19 @@ trans_this_image (gfc_se * se, gfc_expr *expr)
   /* Coarray-argument version: THIS_IMAGE(coarray [, dim]).  */
 
   type = gfc_get_int_type (gfc_default_integer_kind);
-  corank = expr->value.function.actual->expr->corank;
-  rank = expr->value.function.actual->expr->rank;
+
+  coarray = strip_subobject_of_coarray (expr->value.function.actual->expr);
+  corank = coarray->corank;
+  rank = coarray->rank;
 
   /* Obtain the descriptor of the COARRAY.  */
   gfc_init_se (&argse, NULL);
   argse.want_coarray = 1;
-  gfc_conv_expr_descriptor (&argse, expr->value.function.actual->expr);
+  gfc_conv_expr_descriptor (&argse, coarray);
   gfc_add_block_to_block (&se->pre, &argse.pre);
   gfc_add_block_to_block (&se->post, &argse.post);
   desc = argse.expr;
+  gfc_free_expr (coarray);
 
   if (se->ss)
     {
@@ -2118,20 +2172,24 @@ trans_image_index (gfc_se * se, gfc_expr *expr)
 {
   tree num_images, cond, coindex, type, lbound, ubound, desc, subdesc, tmp,
     invalid_bound, team = null_pointer_node, team_number = null_pointer_node;
+  gfc_expr *coarray;
   gfc_se argse, subse;
   int rank, corank, codim;
 
   type = gfc_get_int_type (gfc_default_integer_kind);
-  corank = expr->value.function.actual->expr->corank;
-  rank = expr->value.function.actual->expr->rank;
+
+  coarray = strip_subobject_of_coarray (expr->value.function.actual->expr);
+  corank = coarray->corank;
+  rank = coarray->rank;
 
   /* Obtain the descriptor of the COARRAY.  */
   gfc_init_se (&argse, NULL);
   argse.want_coarray = 1;
-  gfc_conv_expr_descriptor (&argse, expr->value.function.actual->expr);
+  gfc_conv_expr_descriptor (&argse, coarray);
   gfc_add_block_to_block (&se->pre, &argse.pre);
   gfc_add_block_to_block (&se->post, &argse.post);
   desc = argse.expr;
+  gfc_free_expr (coarray);
 
   /* Obtain a handle to the SUB argument.  */
   gfc_init_se (&subse, NULL);
@@ -2145,13 +2203,19 @@ trans_image_index (gfc_se * se, gfc_expr *expr)
     {
       gfc_init_se (&argse, NULL);
       gfc_conv_expr_val (&argse, expr->value.function.actual->next->next->expr);
-      if (expr->value.function.actual->next->next->expr->ts.type == BT_DERIVED)
-	team = argse.expr;
-      else
-	team_number = gfc_build_addr_expr (
-	  NULL_TREE,
-	  gfc_trans_force_lval (&argse.pre,
-				fold_convert (integer_type_node, argse.expr)));
+      team = argse.expr;
+      gfc_add_block_to_block (&se->pre, &argse.pre);
+      gfc_add_block_to_block (&se->post, &argse.post);
+    }
+  else if (expr->value.function.actual->next->next->next->expr)
+    {
+      gfc_init_se (&argse, NULL);
+      gfc_conv_expr_val (&argse,
+			 expr->value.function.actual->next->next->next->expr);
+      team_number = gfc_build_addr_expr (
+	NULL_TREE,
+	gfc_trans_force_lval (&argse.pre,
+			      fold_convert (integer_type_node, argse.expr)));
       gfc_add_block_to_block (&se->pre, &argse.pre);
       gfc_add_block_to_block (&se->post, &argse.post);
     }
@@ -2257,13 +2321,18 @@ trans_num_images (gfc_se * se, gfc_expr *expr)
     {
       gfc_init_se (&argse, NULL);
       gfc_conv_expr_val (&argse, expr->value.function.actual->expr);
-      if (expr->value.function.actual->expr->ts.type == BT_DERIVED)
-	team = argse.expr;
-      else
-	team_number = gfc_build_addr_expr (
-	  NULL_TREE,
-	  gfc_trans_force_lval (&argse.pre,
-				fold_convert (integer_type_node, argse.expr)));
+      team = argse.expr;
+      gfc_add_block_to_block (&se->pre, &argse.pre);
+      gfc_add_block_to_block (&se->post, &argse.post);
+    }
+  else if (expr->value.function.actual->next->expr)
+    {
+      gfc_init_se (&argse, NULL);
+      gfc_conv_expr_val (&argse, expr->value.function.actual->next->expr);
+      team_number = gfc_build_addr_expr (
+	NULL_TREE,
+	gfc_trans_force_lval (&argse.pre,
+			      fold_convert (integer_type_node, argse.expr)));
       gfc_add_block_to_block (&se->pre, &argse.pre);
       gfc_add_block_to_block (&se->post, &argse.post);
     }
@@ -2628,6 +2697,7 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
 {
   gfc_actual_arglist *arg;
   gfc_actual_arglist *arg2;
+  gfc_expr *coarray;
   gfc_se argse;
   tree bound, lbound, resbound, resbound2, desc, cond, tmp;
   tree type;
@@ -2642,12 +2712,14 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
   arg2 = arg->next;
 
   gcc_assert (arg->expr->expr_type == EXPR_VARIABLE);
-  corank = arg->expr->corank;
+
+  coarray = strip_subobject_of_coarray (arg->expr);
+  corank = coarray->corank;
 
   gfc_init_se (&argse, NULL);
   argse.want_coarray = 1;
 
-  gfc_conv_expr_descriptor (&argse, arg->expr);
+  gfc_conv_expr_descriptor (&argse, coarray);
   gfc_add_block_to_block (&se->pre, &argse.pre);
   gfc_add_block_to_block (&se->post, &argse.post);
   desc = argse.expr;
@@ -2663,7 +2735,7 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
 
       bound = fold_convert_loc (input_location, gfc_array_dim_rank_type,
 				se->loop->loopvar[0]);
-      tree rank = gfc_rank_cst[arg->expr->rank];
+      tree rank = gfc_rank_cst[coarray->rank];
       bound = fold_build2_loc (input_location, PLUS_EXPR,
 			       gfc_array_dim_rank_type, bound, rank);
       gfc_advance_se_ss_chain (se);
@@ -2703,7 +2775,7 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
 
 
       /* Subtract 1 to get to zero based and add dimensions.  */
-      switch (arg->expr->rank)
+      switch (coarray->rank)
 	{
 	case 0:
 	  bound = fold_build2_loc (input_location, MINUS_EXPR,
@@ -2713,7 +2785,7 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
 	  break;
 	default:
 	  {
-	    tree rank = gfc_rank_cst[arg->expr->rank - 1];
+	    tree rank = gfc_rank_cst[coarray->rank - 1];
 	    bound = fold_build2_loc (input_location, PLUS_EXPR,
 				     gfc_array_dim_rank_type, bound, rank);
 	  }
@@ -2744,7 +2816,7 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
 	{
           tree cosize;
 
-	  cosize = gfc_conv_descriptor_cosize (desc, arg->expr->rank, corank);
+	  cosize = gfc_conv_descriptor_cosize (desc, coarray->rank, corank);
 	  tmp = build_call_expr_loc (input_location, gfor_fndecl_caf_num_images,
 				     2, null_pointer_node, null_pointer_node);
 	  tmp = fold_build2_loc (input_location, MINUS_EXPR,
@@ -2775,7 +2847,7 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
 	  cond = fold_build2_loc (input_location, EQ_EXPR, logical_type_node,
 				  bound,
 				  build_int_cst (TREE_TYPE (bound),
-						 arg->expr->rank + corank - 1));
+						 coarray->rank + corank - 1));
 
 	  resbound2 = gfc_conv_descriptor_ubound_get (desc, bound);
 	  se->expr = fold_build3_loc (input_location, COND_EXPR,
@@ -2802,6 +2874,8 @@ conv_intrinsic_cobound (gfc_se * se, gfc_expr * expr)
 
   type = gfc_typenode_for_spec (&expr->ts);
   se->expr = convert (type, se->expr);
+
+  gfc_free_expr (coarray);
 }
 
 
@@ -7889,6 +7963,9 @@ gfc_conv_intrinsic_merge (gfc_se * se, gfc_expr * expr)
   type = TREE_TYPE (tsource);
   se->expr = fold_build3_loc (input_location, COND_EXPR, type, mask, tsource,
 			      fold_convert (type, fsource));
+  se->expr = gfc_evaluate_now (se->expr, &se->pre);
+  if (IS_PDT (expr))
+    copy_pdt_components (se, expr);
 }
 
 
@@ -8763,6 +8840,9 @@ gfc_conv_intrinsic_transfer (gfc_se * se, gfc_expr * expr)
 	  tmp = size_of_string_in_bytes (arg->expr->ts.kind,
 					 argse.string_length);
 	  break;
+	case BT_HOLLERITH:
+	  tmp = fold_convert (gfc_array_index_type, argse.string_length);
+	  break;
 	case BT_CLASS:
 	  if (class_ref != NULL_TREE)
 	    {
@@ -9037,6 +9117,8 @@ gfc_conv_intrinsic_transfer (gfc_se * se, gfc_expr * expr)
 					   dest_word_len, tmp);
     }
 
+  if (IS_PDT (expr))
+      copy_pdt_components (se, expr);
   return;
 
 /* Deal with scalar results.  */
@@ -9126,8 +9208,10 @@ scalar_transfer:
       /* For CLASS results, set the _vptr.  */
       if (mold_expr->ts.type == BT_CLASS)
 	gfc_reset_vptr (&se->pre, nullptr, tmpdecl, source_expr->ts.u.derived);
-
       se->expr = tmpdecl;
+
+      if (IS_PDT (expr))
+	copy_pdt_components (se, expr);
     }
 }
 
@@ -12545,7 +12629,7 @@ conv_co_collective (gfc_code *code)
   if (errmsg_expr)
     {
       gfc_init_se (&argse, NULL);
-      gfc_conv_expr (&argse, errmsg_expr);
+      gfc_conv_expr_reference (&argse, errmsg_expr);
       gfc_add_block_to_block (&block, &argse.pre);
       gfc_add_block_to_block (&post_block, &argse.post);
       errmsg = argse.expr;
@@ -12841,13 +12925,13 @@ conv_intrinsic_atomic_op (gfc_code *code)
     case GFC_ISYM_ATOMIC_XOR:
       tmp = build_call_expr_loc (input_location, tmp, 3, atom,
 				 fold_convert (itype, value),
-				 build_int_cst (NULL, MEMMODEL_RELAXED));
+				 build_int_cst (integer_type_node, MEMMODEL_RELAXED));
       gfc_add_expr_to_block (&block, tmp);
       break;
     default:
       tmp = build_call_expr_loc (input_location, tmp, 3, atom,
 				 fold_convert (itype, value),
-				 build_int_cst (NULL, MEMMODEL_RELAXED));
+				 build_int_cst (integer_type_node, MEMMODEL_RELAXED));
       gfc_add_modify (&block, old, fold_convert (TREE_TYPE (old), tmp));
       break;
     }
@@ -13078,8 +13162,8 @@ conv_intrinsic_atomic_cas (gfc_code *code)
 			     gfc_build_addr_expr (NULL, old),
 			     fold_convert (TREE_TYPE (old), new_val),
 			     boolean_false_node,
-			     build_int_cst (NULL, MEMMODEL_RELAXED),
-			     build_int_cst (NULL, MEMMODEL_RELAXED));
+			     build_int_cst (integer_type_node, MEMMODEL_RELAXED),
+			     build_int_cst (integer_type_node, MEMMODEL_RELAXED));
   gfc_add_expr_to_block (&block, tmp);
 
   if (stat != NULL_TREE)
@@ -13425,9 +13509,9 @@ conv_intrinsic_move_alloc (gfc_code *code)
     {
       if (arg->expr)
 	{
-	  if (!strcmp ("stat", arg->name))
+	  if (!strcmp ("stat", arg->associated_dummy->u.intrinsic->name))
 	    tmp_sync_stat.stat = arg->expr;
-	  else if (!strcmp ("errmsg", arg->name))
+	  else if (!strcmp ("errmsg", arg->associated_dummy->u.intrinsic->name))
 	    tmp_sync_stat.errmsg = arg->expr;
 	}
       arg = arg->next;

@@ -106,13 +106,18 @@
 
     <row>
       <entry><literal>-fopenmp</literal></entry>
-      <entry>For <link linkend="manual.ext.parallel_mode">parallel</link> mode.</entry>
+      <entry>To use OpenMP as the source of parallelism for the execution
+	policies in <filename class="headerfile">&lt;execution&gt;</filename>.
+        Also needed for the deprecated
+	<link linkend="manual.ext.parallel_mode">parallel</link> mode
+	extensions.
+	</entry>
     </row>
 
     <row>
       <entry><literal>-ltbb</literal></entry>
-      <entry>Linking to tbb (Thread Building Blocks) is required for use of the
-        Parallel Standard Algorithms and execution policies in
+      <entry>Linking to tbb (Thread Building Blocks) is required when using
+        TBB as the source of parallelism for the execution policies in
         <filename class="headerfile">&lt;execution&gt;</filename>.
       </entry>
     </row>
@@ -605,7 +610,7 @@ Unless specified otherwise below, they are also available in later modes
 
 <para>
 <xref linkend="table.filesystemts_headers"/>,
-shows the additional include file define by the
+shows the additional include file defined by the
 File System Technical Specification, ISO/IEC TS 18822:2015.
 This is available in C++11 and later compilation modes.
 Including this header in earlier modes will not result in
@@ -629,7 +634,7 @@ compilation errors, but will not define anything.
 
 <para>
 <xref linkend="table.libfundts_headers"/>,
-shows the additional include files define by the C++ Extensions for
+shows the additional include files defined by the C++ Extensions for
 Library Fundamentals Technical Specification, ISO/IEC TS 19568:2015,
 ISO/IEC TS 19568:2017, and ISO/IEC TS 19568:2024.
 These are available in C++14 and later compilation modes, except for
@@ -699,7 +704,7 @@ compilation errors, but will not define anything.
 
 <para>
 <xref linkend="table.networkingts_headers"/>,
-shows the additional include files define by the
+shows the additional include files defined by the
 Networking Technical Specification, ISO/IEC TS 19216:2018.
 These are available in C++14 and later compilation modes.
 Including these headers in earlier modes will not result in
@@ -885,8 +890,8 @@ compiler supports scalar decimal floating-point types defined via
 <entry><filename class="headerfile">ext/new_allocator.h</filename></entry>
 <entry><filename class="headerfile">ext/numeric</filename></entry>
 <entry><filename class="headerfile">ext/numeric_traits.h</filename></entry>
-<entry><filename class="headerfile">ext/pb_ds/assoc_container.h</filename></entry>
-<entry><filename class="headerfile">ext/pb_ds/priority_queue.h</filename></entry>
+<entry><filename class="headerfile">ext/pb_ds/assoc_container.hpp</filename></entry>
+<entry><filename class="headerfile">ext/pb_ds/priority_queue.hpp</filename></entry>
 </row>
 <row>
 <entry><filename class="headerfile">ext/pod_char_traits.h</filename></entry>
@@ -1212,7 +1217,7 @@ g++ -Winvalid-pch -I. -include stdc++.h -H -g -O2 hello.cc -o test.exe
 	from the API.  This macro is dependent on the version of the
 	standard being tracked, and as a result may give different results for
 	different <code>-std</code> options.  This may
-	be useful in updating old C++ code which no longer meet the
+	be useful in updating old C++ code which no longer meets the
 	requirements of the language, or for checking current code
 	against new language standards.
     </para>
@@ -1228,7 +1233,7 @@ g++ -Winvalid-pch -I. -include stdc++.h -H -g -O2 hello.cc -o test.exe
         When defined to a non-zero value the library headers will use the
         new C++11-conforming ABI introduced in GCC 5, rather than the older
         ABI introduced in GCC 3.4. This changes the definition of several
-        class templates, including <classname>std:string</classname>,
+        class templates, including <classname>std::string</classname>,
         <classname>std::list</classname> and some locale facets.
         For more details see <xref linkend="manual.intro.using.abi"/>.
     </para>
@@ -1297,7 +1302,13 @@ g++ -Winvalid-pch -I. -include stdc++.h -H -g -O2 hello.cc -o test.exe
     <listitem>
       <para>Undefined by default. When defined, compiles user code
 	using the <link linkend="manual.ext.parallel_mode">parallel
-	mode</link>.
+	mode</link>. This non-standard extension is deprecated.
+      </para>
+    </listitem></varlistentry>
+    <varlistentry><term><code>_GLIBCXX_PARALLEL_NO_DEPRECATION_WARNING</code></term>
+    <listitem>
+      <para>Undefined by default. Define this macro to suppress warnings about
+      the parallel mode being deprecated.
       </para>
     </listitem></varlistentry>
     <varlistentry><term><code>_GLIBCXX_PARALLEL_ASSERTIONS</code></term>
@@ -1307,6 +1318,12 @@ g++ -Winvalid-pch -I. -include stdc++.h -H -g -O2 hello.cc -o test.exe
       <code>_GLIBCXX_ASSERTIONS</code> has a non-zero value, otherwise to zero.
       When defined to a non-zero value, it enables extra error checking and
       assertions in the parallel mode.
+      </para>
+    </listitem></varlistentry>
+    <varlistentry><term><code>_GLIBCXX_PBDS_NO_DEPRECATION_WARNING</code></term>
+    <listitem>
+      <para>Undefined by default. Define this macro to suppress warnings about
+      the policy-based data structures being deprecated.
       </para>
     </listitem></varlistentry>
 
@@ -1366,50 +1383,66 @@ g++ -Winvalid-pch -I. -include stdc++.h -H -g -O2 hello.cc -o test.exe
 	in GCC-16. Has no impact for C++20 or later modes.
       </para>
     </listitem></varlistentry>
-    <varlistentry><term><code>_GLIBCXX_NO_INLINE_PRINT</code></term>
-    <listitem>
-      <para>
-	Undefined by default. When defined <code>std::print</code> and
-	<code>std::println</code> are not implemented using inline functions.
-	This means that code using those functions will compile faster,
-	but <option>-lstdc++exp</option> must be used when linking.
-	The non-inline definitions are compiled using
-	<option>-fexec-charset=UTF-8</option> so might give incorrect results
-	if called from a source file that uses a non-Unicode encoding,
-	especially for format strings using non-ASCII fill characters.
-      </para>
-    </listitem></varlistentry>
-    <varlistentry><term><code>_GLIBCXX_USE_OLD_PIECEWISE_DISTRIBUTIONS</code></term>
+    <varlistentry><term><code>_GLIBCXX_USE_NEW_PIECEWISE_DISTRIBUTIONS</code></term>
      <listitem>
       <para>
-	Undefined by default.
-	When defined, the behavior of specializations of
+	Defined to the value <literal>1</literal>, if not provided.
+	ABI-changing when defined to the value <literal>2</literal>.
+
+	When defined to a non-zero value,
 	<code>piecewise_constant_distribution</code> and
-	<code>piecewise_linear_distribution</code>
-	is restored to their state prior the implementation
-	of <link xmlns:xlink="http://www.w3.org/1999/xlink"
+	<code>piecewise_linear_distribution</code> incorporates corrections
+	from <link xmlns:xlink="http://www.w3.org/1999/xlink"
 	xlink:href="https://gcc.gnu.org/bugzilla/show_bug.cgi?id=82749">
 	PR82749</link> (<link xmlns:xlink="http://www.w3.org/1999/xlink"
-	xlink:href="https://cplusplus.github.io/LWG/lwg-defects.html#1439">
-	LWG1439</link>), <link xmlns:xlink="http://www.w3.org/1999/xlink"
+	xlink:href="https://cplusplus.github.io/LWG/lwg-defects.html#1439"
+	>LWG1439</link>), <link xmlns:xlink="http://www.w3.org/1999/xlink"
 	xlink:href="https://cplusplus.github.io/LWG/lwg-defects.html#4052">
 	LWG4052</link>,	and <link xmlns:xlink="http://www.w3.org/1999/xlink"
 	xlink:href="https://gcc.gnu.org/bugzilla/show_bug.cgi?id=125548">
-	PR125548</link>) in GCC 17.
+	PR125548</link> in GCC 17.
       </para>
-    </listitem></varlistentry>
-    <varlistentry><term><code>_GLIBCXX_USE_RESULT_TYPE_FOR_PIECEWISE_DENSITIES</code></term>
-    <listitem>
       <para>
-	Undefined by default. ABI-changing.
-	When defined, specializations of
-	<code>piecewise_constant_distribution</code> and
-	<code>piecewise_linear_distribution</code> with a
-	<code>result_type</code> of either <code>float</code> or
-	<code>long double</code> will manage their internal state using
-	<code>result_type</code> values (instead of <code>double</code>).
+	When defined to the value <literal>0</literal>, their behavior
+	is restored to their state prior changes in GCC 17.
+      </para>
+      <para>
+	When defined to the value <literal>2</literal>, specializations of
+	beforementioned distributions with a <code>result_type</code> of
+	either <code>float</code> or <code>long double</code> will manage
+	their internal state using <code>result_type</code> values (instead
+	of <code>double</code>).
 	This is required for standard conformance, but is incompatible with
 	the default implementation of those class templates.
+      </para>
+    </listitem></varlistentry>
+    <varlistentry><term><code>_GLIBCXX_USE_OPENMP_PAR_BACKEND</code></term>
+     <listitem>
+      <para>
+	Defined to the value <literal>1</literal> if <literal>-fopenmp</literal>
+	is used and it has not been explicitly defined, undefined by default
+	otherwise. See <xref linkend="parallel.algorithms"/> for
+	the effects of defining this macro.
+      </para>
+    </listitem></varlistentry>
+    <varlistentry><term><code>_GLIBCXX_USE_TBB_PAR_BACKEND</code></term>
+     <listitem>
+      <para>
+	Undefined by default. See <xref linkend="parallel.algorithms"/> for
+	the effects of defining this macro.
+      </para>
+    </listitem></varlistentry>
+    <varlistentry><term><code>_GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT</code></term>
+    <listitem>
+      <para>
+	Undefined by default.  Configurable via
+	<code>--enable-atomic-cmpxchg-compat</code>.
+	When defined, forces atomic::compare_exchange_weak and
+	atomic::compare_exchange_strong to use slower implementation that
+	handles non-zero padding bits inside the stored object, that may be
+	produced by TUs compiled by GCC 12 or earlier.
+	Use for programs linked against binaries compiled with such GCC
+	version, that use atomic with types containing padding bits.
       </para>
     </listitem></varlistentry>
     </variablelist>
@@ -1661,7 +1694,7 @@ namespace gtk
 	As an added bonus,
 	<code>std::string</code> does not get imported into
 	the global namespace.  Additionally, a more elaborate arrangement can be made for backwards compatibility and portability, whereby the
-	<code>using</code>-declarations can wrapped in macros that
+	<code>using</code>-declarations can be wrapped in macros that
 	are set based on autoconf-tests to either "" or i.e. <code>using
 	  std::string;</code> (depending on whether the system has
 	libstdc++ in <code>std::</code> or not).  (ideas from
@@ -1766,7 +1799,7 @@ namespace gtk
 
       <para>
 	As of GCC 13, libstdc++ implements P1642, which brings in many more
-	headers, as well a quite a few ones not covered by the paper.
+	headers, as well as quite a few ones not covered by the paper.
 
 	In general, if a feature does not require traditionally libc-provided
 	facilities, or dynamic memory allocation, it's enabled in the
@@ -1827,7 +1860,7 @@ namespace gtk
     <para>
       If the only library built is the static library
       (<filename class="libraryfile">libstdc++.a</filename>), or if
-      specifying static linking, this section is can be skipped.  But
+      specifying static linking, this section can be skipped.  But
       if building or using a shared library
       (<filename class="libraryfile">libstdc++.so</filename>), then
       additional location information will need to be provided.
@@ -1973,7 +2006,7 @@ A quick read of the relevant part of the GCC
     <section xml:id="manual.intro.using.concurrency.prereq" xreflabel="Thread Prereq"><info><title>Prerequisites</title></info>
 
 
-   <para>All normal disclaimers aside, multithreaded C++ application are
+   <para>All normal disclaimers aside, multithreaded C++ applications are
       only supported when libstdc++ and all user code was built with
       compilers which report (via <code> gcc/g++ -v </code>) the same thread
       model and that model is not <emphasis>single</emphasis>.  As long as your
@@ -1988,7 +2021,7 @@ A quick read of the relevant part of the GCC
       with a user population that may have built GCC with either
       --enable-threads or --disable-threads.)
    </para>
-   <para>When you link a multithreaded application, you will probably
+   <para>When you link a multithreaded application, you might
       need to add a library or flag to g++.  This is a very
       non-standardized area of GCC across ports.  Some ports support a
       special flag (the spelling isn't even standardized yet) to add
@@ -1998,8 +2031,8 @@ A quick read of the relevant part of the GCC
       link time.  The documentation is weak.  On several targets (including
       GNU/Linux, Solaris and various BSDs) -pthread is honored.
       Some other ports use other switches.
-      This is not well documented anywhere other than
-      in "gcc -dumpspecs" (look at the 'lib' and 'cpp' entries).
+      See the GCC manual, or if that doesn't cover your target, see the
+      output of "gcc -dumpspecs" (look at the 'lib' and 'cpp' entries).
    </para>
 
    <para>
@@ -2111,7 +2144,7 @@ gcc version 4.1.2 20070925 (Red Hat 4.1.2-33)
 
       <para>All library types are safe to use in a multithreaded program
          if objects are not shared between threads or as
-	 long each thread carefully locks out access by any other
+	 long as each thread carefully locks out access by any other
 	 thread while it modifies any object visible to another thread.
 	 Unless otherwise documented, the only exceptions to these rules
          are atomic operations on the types in
@@ -2329,8 +2362,8 @@ gcc version 4.1.2 20070925 (Red Hat 4.1.2-33)
       (<emphasis>For most clients...</emphasis>), which points out that
       locking must nearly always be done outside the container, by
       client code (that'd be you, not us).  There is a notable
-      exceptions to this rule.  Allocators called while a container or
-      element is constructed uses an internal lock obtained and
+      exception to this rule.  Allocators called while a container or
+      element is constructed use an internal lock obtained and
       released solely within libstdc++ code (in fact, this is the
       reason STL requires any knowledge of the thread configuration).
    </para>

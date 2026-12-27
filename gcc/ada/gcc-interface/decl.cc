@@ -6,7 +6,7 @@
  *                                                                          *
  *                          C Implementation File                           *
  *                                                                          *
- *          Copyright (C) 1992-2026, Free Software Foundation, Inc.         *
+ *         Copyright (C) 1992-2026, Free Software Foundation, Inc.          *
  *                                                                          *
  * GNAT is free software;  you can  redistribute it  and/or modify it under *
  * terms of the  GNU General Public License as published  by the Free Soft- *
@@ -213,9 +213,8 @@ static bool same_discriminant_p (Entity_Id, Entity_Id);
 static bool array_type_has_nonaliased_component (tree, Entity_Id);
 static bool compile_time_known_address_p (Node_Id);
 static bool flb_cannot_be_superflat (Node_Id);
-static bool range_cannot_be_superflat (Node_Id);
 static bool constructor_address_p (tree);
-static bool allocatable_size_p (tree, bool);
+static bool allocatable_size_p (tree, bool, bool);
 static bool initial_value_needs_conversion (tree, tree);
 static tree update_n_elem (tree, tree, tree);
 static int compare_field_bitpos (const void *, const void *);
@@ -307,6 +306,7 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
   const bool artificial_p = is_artificial (gnat_entity);
   /* True if debug info is requested for this entity.  */
   const bool debug_info_p = Needs_Debug_Info (gnat_entity);
+  const bool exported_p = Is_Exported (gnat_entity);
   /* True if this entity is to be considered as imported.  */
   const bool imported_p
     = (Is_Imported (gnat_entity) && No (Address_Clause (gnat_entity)));
@@ -748,7 +748,7 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 	   objects by making them volatile.  */
 	bool volatile_flag
 	  = (Treat_As_Volatile (gnat_entity)
-	     || (!const_flag && (Is_Exported (gnat_entity) || imported_p)));
+	     || (!const_flag && (exported_p || imported_p)));
 	bool mutable_p = false;
 	bool used_by_ref = false;
 	tree gnu_ext_name = NULL_TREE;
@@ -939,7 +939,7 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 		    && kind != E_Out_Parameter
 		    && Is_Composite_Type (gnat_type)
 		    && !Is_Constr_Array_Subt_With_Bounds (gnat_type)
-		    && !Is_Exported (gnat_entity)
+		    && !exported_p
 		    && !imported_p
 		    && No (gnat_renamed_obj)
 		    && No (Address_Clause (gnat_entity))))
@@ -1137,7 +1137,11 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 		tree gnu_init = NULL_TREE;
 
 		if (type_annotate_only && TREE_CODE (gnu_expr) == ERROR_MARK)
-		  break;
+		  {
+		    gnu_decl = gnu_expr;
+		    saved = true;
+		    break;
+		  }
 
 		gnu_expr
 		  = elaborate_reference (gnu_expr, gnat_entity, definition,
@@ -1415,7 +1419,8 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 	if (!allocatable_size_p (TYPE_SIZE_UNIT (gnu_type),
 				 global_bindings_p ()
 				 || !definition
-				 || static_flag)
+				 || static_flag,
+				 exported_p || imported_p)
 	    || (gnu_size
 		&& !allocatable_size_p (convert (sizetype,
 						 size_binop
@@ -1423,29 +1428,20 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 						  bitsize_unit_node)),
 					global_bindings_p ()
 					|| !definition
-					|| static_flag)))
+					|| static_flag,
+					exported_p || imported_p)))
 	  {
 	    /* Give a warning if the size is constant.  */
 	    if ((TREE_CODE (TYPE_SIZE_UNIT (gnu_type)) == INTEGER_CST
 		 || (gnu_size && TREE_CODE (gnu_size) == INTEGER_CST))
-		&& definition)
+		&& definition
+		&& (global_bindings_p () || static_flag))
 	      {
-		if (imported_p)
-		  {
-		    post_error
-		      ("??too large object cannot be imported directly",
-		       gnat_entity);
-		    post_error ("\\??indirect import will be used instead",
+		post_error
+		  ("??too large object cannot be allocated statically",
+		   gnat_entity);
+		post_error ("\\??dynamic allocation will be used instead",
 				gnat_entity);
-		  }
-		else if (global_bindings_p () || static_flag)
-		  {
-		    post_error
-		      ("??too large object cannot be allocated statically",
-		       gnat_entity);
-		    post_error ("\\??dynamic allocation will be used instead",
-				gnat_entity);
-		  }
 	      }
 
 	    if (volatile_flag && !TYPE_VOLATILE (gnu_type))
@@ -2762,8 +2758,7 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 		 deal with the "superflat" case.  There are three ways to do
 		 this.  If we can prove that the array can never be superflat,
 		 we can just use the high bound of the index type.  */
-	      else if ((Nkind (gnat_index) == N_Range
-		        && range_cannot_be_superflat (gnat_index))
+	      else if (range_cannot_be_superflat (gnat_index)
 		       /* Bit-Packed Array Impl. Types are never superflat.  */
 		       || (Is_Packed_Array_Impl_Type (gnat_entity)
 			   && Is_Bit_Packed_Array
@@ -3045,9 +3040,10 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
 	      process_attributes (&gnu_type, &attr_list, false, gnat_entity);
 	      if (Treat_As_Volatile (gnat_entity))
 		{
-		  const int quals
+		  const auto quals
 		    = TYPE_QUAL_VOLATILE
-		      | (Is_Full_Access (gnat_entity) ? TYPE_QUAL_ATOMIC : 0);
+		      | (Is_Full_Access (gnat_entity)
+			 ? TYPE_QUAL_ATOMIC : TYPE_UNQUALIFIED);
 		  gnu_type = change_qualified_type (gnu_type, quals);
 		}
 	      /* Make it artificial only if the base type was artificial too.
@@ -4996,9 +4992,10 @@ gnat_to_gnu_entity (Entity_Id gnat_entity, tree gnu_expr, bool definition)
       if (Treat_As_Volatile (gnat_entity)
 	  && !Is_Packed_Array_Impl_Type (gnat_entity))
 	{
-	  const int quals
+	  const auto quals
 	    = TYPE_QUAL_VOLATILE
-	      | (Is_Full_Access (gnat_entity) ? TYPE_QUAL_ATOMIC : 0);
+	      | (Is_Full_Access (gnat_entity)
+		 ? TYPE_QUAL_ATOMIC : TYPE_UNQUALIFIED);
 	  /* This is required by free_lang_data_in_type to disable the ODR.  */
 	  if (TREE_CODE (gnu_type) == ENUMERAL_TYPE)
 	    TYPE_STUB_DECL (gnu_type)
@@ -5670,9 +5667,10 @@ gnat_to_gnu_component_type (Entity_Id gnat_array, bool definition,
 
   if (Has_Volatile_Components (gnat_array))
     {
-      const int quals
+      const auto quals
 	= TYPE_QUAL_VOLATILE
-	  | (Has_Atomic_Components (gnat_array) ? TYPE_QUAL_ATOMIC : 0);
+	  | (Has_Atomic_Components (gnat_array)
+	     ? TYPE_QUAL_ATOMIC : TYPE_UNQUALIFIED);
       gnu_type = change_qualified_type (gnu_type, quals);
     }
 
@@ -7042,19 +7040,27 @@ flb_cannot_be_superflat (Node_Id gnat_indic)
   return !tree_int_cst_lt (gnu_hb, gnu_lb_minus_one);
 }
 
-/* Return true if GNAT_RANGE, a N_Range node, cannot be superflat, i.e. if the
-   inequality HB >= LB - 1 is true.  LB and HB are the low and high bounds.  */
+/* Return true if GNAT_RANGE, denoting a discrete range, cannot be superflat,
+   i.e. if HB >= LB - 1 holds, where LB and HB are the low and high bounds.  */
 
-static bool
+bool
 range_cannot_be_superflat (Node_Id gnat_range)
 {
-  Node_Id gnat_lb = Low_Bound (gnat_range), gnat_hb = High_Bound (gnat_range);
-  Node_Id gnat_scalar_range;
-  tree gnu_lb, gnu_hb, gnu_lb_minus_one;
+  /* We expected either an N_Range node or a name denoting a discrete subtype
+     whose Scalar_Range is an N_Range node.  */
+  if (Is_Entity_Name (gnat_range))
+    gnat_range = Scalar_Range (Entity (gnat_range));
+
+  if (Nkind (gnat_range) != N_Range)
+    return false;
 
   /* This is the easy case.  */
   if (Cannot_Be_Superflat (gnat_range))
     return true;
+
+  Node_Id gnat_lb = Low_Bound (gnat_range), gnat_hb = High_Bound (gnat_range);
+  Node_Id gnat_scalar_range;
+  tree gnu_lb, gnu_hb, gnu_lb_minus_one;
 
   /* If the low bound is not constant, take the worst case by finding an upper
      bound for its type, repeatedly if need be.  */
@@ -7110,17 +7116,20 @@ constructor_address_p (tree gnu_expr)
 
 /* Return true if the size in units represented by GNU_SIZE can be handled by
    an allocation.  If STATIC_P is true, consider only what can be done with a
-   static allocation.  */
+   static allocation.  If INTERFACE_P is true, the allocation is intended to
+   be part of an explicit interface to other units, possibly foreign.  */
 
 static bool
-allocatable_size_p (tree gnu_size, bool static_p)
+allocatable_size_p (tree gnu_size, bool static_p, bool interface_p)
 {
   /* We can allocate a fixed size if it is a valid for the middle-end but, for
      a static allocation, we do not allocate more than 2 GB because this would
-     very likely be unintended and problematic for usual code models.  */
-  if (TREE_CODE (gnu_size) == INTEGER_CST)
-    return valid_constant_size_p (gnu_size)
-	   && (!static_p || tree_to_uhwi (gnu_size) <= INT_MAX);
+     very likely be unintended and problematic for usual code models.  But we
+     do not try to fiddle with allocations that are part of an interface.  */
+   if (TREE_CODE (gnu_size) == INTEGER_CST)
+    return (interface_p
+	    || (valid_constant_size_p (gnu_size)
+		&& (!static_p || tree_to_uhwi (gnu_size) <= INT_MAX)));
 
   /* We can allocate a variable size if this isn't a static allocation.  */
   else

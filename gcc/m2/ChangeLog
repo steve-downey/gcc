@@ -1,3 +1,397 @@
+2026-12-17  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/129629
+	* gm2-libs-log/InOut.mod (ReadS): Exit the loop if nul
+	is seen.
+	(ReadString): Add early return if nul is seen.
+	Set Done according to the result of a successful read.
+	Authored-by: Pavel Jurečka <jurecka.pavel@gmail.com>
+
+2026-12-16  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	* Make-lang.in (m2/gm2-libs/gm2-libs-host.aci): New rule.
+	(m2/gm2-libs/gm2-libs-host.h): Rewrite and strip out PACKAGE_
+	defines using grep -v.
+	(m2.clean): Add remove m2/gm2-libs/gm2-libs-host.aci,
+	m2/gm2-libs/gm2-libs-host.h.tmp and m2/gm2config.aci.
+	* gm2-libs/config-host: Rebuild.
+	* gm2-libs/config-host.ac (AC_CONFIG_HEADERS): Build
+	gm2-libs-host.aci from gm2-libs-host.h.in.
+
+2026-12-02  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127794
+	* gm2-libs/LongSysStorage.def (Available): Correct comment.
+	* gm2-libs/LongSysStorage.mod (Available): Replace variable a with addr.
+	* gm2-libs/SysStorage.def (ALLOCATE): Rename parameter
+	a to addr.
+	(DEALLOCATE): Ditto.
+	(REALLOCATE): Ditto.
+	(Available): Correct comment.
+	* gm2-libs/SysStorage.mod: Rewrite.
+
+2026-12-02  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	* gm2-libs/config-host: Regenerate.
+	* gm2-libs/config-host.ac: Add guards to the generated header.
+	* gm2-libs/gm2-libs-host.h.in: Regenerate.
+
+2026-12-02  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127794
+	* gm2-libs/LongSysStorage.def (ALLOCATE): Rename parameter
+	a to addr.
+	(DEALLOCATE): Ditto.
+	(REALLOCATE): Ditto.
+	* gm2-libs/LongSysStorage.mod: Rewrite to check for size
+	overflowing CSIZE_T.
+
+2026-11-27  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/128891
+	* gm2-compiler/M2Base.def (IsRealGCC): New procedure function.
+	* gm2-compiler/M2Base.mod (IsRealGCC): Implement new procedure
+	function.
+	* gm2-compiler/M2ALU.mod (PushTypeOfTree): Replace IsRealType with
+	IsRealGCC.
+	* gm2-compiler/M2GCCDeclare.mod (TryDeclareConst): Ditto.
+	(DeclareConst): Ditto.
+	* gm2-compiler/M2GenGCC.mod (IsCoerceableParameter): Ditto.
+	(CheckConvertCoerceParameter): Ditto.
+	(BinaryOperandRealFamily): Ditto.
+	(FoldUnary): Ditto.
+	(PopKindTree): Ditto.
+	(FoldConvert): Ditto.
+	* gm2-compiler/M2Quads.mod (BuildTruncFunction): Ditto.
+	* gm2-compiler/M2Range.mod (GetMinMax): Ditto.
+	(DoCodeAssignmentExprType): Ditto.
+	* gm2-compiler/PCSymBuild.mod (TypeToMeta): Ditto.
+
+2026-11-25  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	* Make-lang.in (GM2_1): Add -B./.
+	(GM2_1_WHOLE_PROGRAM_DEBUG): Added.
+	(GM2_LIBS_C_OBJS): Added.
+	(m2/debug/cc1gm2.o): New rule.
+	(m2-debug): Ditto.
+	(m2/debug/cc1gm2$(exeext)): Ditto.
+	(m2/gm2-libs/UnixArgs.o): Ditto.
+	(m2/gm2-libs/dtoa.o): Ditto.
+	(m2/gm2-libs/ldtoa.o): Ditto.
+	(m2/gm2-libs/choosetemp.o): Ditto.
+	(m2/gm2-libs/termios.o): Ditto.
+	(m2/gm2-compiler/%.o): Rewrite.
+	(m2/gm2-compiler/m2flex.o): Rewrite.
+	(m2/gm2-libs/choosetemp.o): Remove.
+	(check-gm2-debug): New rule.
+	* gm2-compiler/M2Comp.mod (M2Defaults): Import.
+	(Environment): Import.
+	(Args): Import.
+	(TimeString): Import.
+	(FpuIO): Import.
+	(M2StateCheck): Import.
+	(P2SymBuild): Import.
+	(P3SymBuild): Import.
+	* gm2-compiler/PCBuild.bnf (CreateQualident): Remove sym.
+	* gm2-libs/gm2-libs-host.h.in (PACKAGE_BUGREPORT): Remove.
+	(PACKAGE_NAME): Ditto.
+	(PACKAGE_STRING): Ditto.
+	(PACKAGE_TARNAME): Ditto.
+	(PACKAGE_URL): Ditto.
+	(PACKAGE_VERSION): Ditto.
+
+2026-11-18  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/128683
+	* Make-maintainer.in (gm2.maintainer-reconfigure): Rewrite
+	referencing source file config-host.ac.
+	* gm2-libs/config-host: Regenerate.
+	* gm2-libs/gm2-libs-host.h.in: Regenerate.
+	* gm2-libs/config-host.in: Move to...
+	* gm2-libs/config-host.ac: ...here.
+
+2026-11-09  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	* gm2-ici/M2Emit.mod: Removed.
+	* gm2-ici/README: Removed.
+	* gm2-ici/m2linemap.c: Removed.
+
+2026-11-04  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* gm2-libs/config-host.in: Replace AC_CONFIG_HEADER with AC_CONFIG_HEADERS.
+
+2026-10-26  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127991
+	* gm2-gcc/m2decl.cc (m2decl_DeclareKnownConstant): Build the
+	anonymous constant declaration without a name.
+
+2026-10-12  Iain Sandoe  <iain@sandoe.co.uk>
+
+	* Make-lang.in: Do not makr m2.pod as .INTERMEDIATE but delete it
+	explicitly in clean targets.
+
+2026-10-09  Sam James  <sam@gentoo.org>
+
+	PR bootstrap/112422
+	* gm2-libs/config-host.in: Drop AC_HEADER_STDC.
+
+2026-10-09  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127794
+	* gm2-libs/M2Diagnostic.def (MemIncrLong): New procedure.
+	(MemDecrLong): Ditto.
+	(MemSetLong): Ditto.
+	(TotalHeapIncrLong): Ditto.
+	(TotalHeapDecrLong): Ditto.
+	* gm2-libs/M2Diagnostic.mod (MemIncrLong): New procedure.
+	(MemDecrLong): Ditto.
+	(MemSetLong): Ditto.
+	(TotalHeapIncrLong): Ditto.
+	(TotalHeapDecrLong): Ditto.
+	(MemIncr): Reimplement.
+	(MemDecr): Ditto.
+	(MemSet): Ditto.
+	(TotalHeapIncr): Ditto.
+	(TotalHeapDecr): Ditto.
+	* gm2-libs/LongStorage.def: New file.
+	* gm2-libs/LongStorage.mod: New file.
+	* gm2-libs/LongSysStorage.def: New file.
+	* gm2-libs/LongSysStorage.mod: New file.
+
+2026-09-29  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127657
+	* gm2-compiler/M2Quads.mod (BuildValFunction): Add filtering
+	spell check for unknown symbols.
+
+2026-09-26  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127622
+	* gm2-compiler/M2Base.mod (CheckCompatible): Rename t1 to left.
+	Rename t2 to right.
+	Add spellcheck hint format specifiers to unknown types.
+	* gm2-compiler/M2MetaError.mod (ConfigureFilter): New procedure.
+	(errorBlock): filterVar new field.
+	filterType new field.
+	filterConst new field.
+	(continuation): Add T V C filter modifiers.
+	(FilterOnType): New procedure.
+	(FilterOnVariable): Ditto.
+	(FilrerOnConst): Ditto.
+	(SpellHint): Call ConfigureFilter.
+	* gm2-compiler/M2StackSpell.def (FilterType): New procedure.
+	(FilterVariable): Ditto.
+	(FilrerConst): Ditto.
+	* gm2-compiler/M2StackSpell.mod (FilterKind): New type.
+	(FilterSet): Ditto.
+	(CurrentFilter): New variable.
+	(PushNameFilter): New procedure.
+	(PushCandidates): Pass PushNameFilter as callback.
+	(GetSpellHintFilter): New procedure.
+	(GetSpellHint): Reimplement.
+	(FilterType): New procedure.
+	(FilterVariable): Ditto.
+	(FilterConst): Ditto.
+	(Init): Initialize CurrentFilter.
+	* gm2-compiler/P3SymBuild.mod (P3StartBuildDefModule): Push base
+	module.
+	(P3EndBuildDefModule): Pop base module.
+	(P3StartBuildImpModule): Push base module.
+	(P3EndBuildImpModule): Pop base module.
+	(P3StartBuildProgModule): Push base module.
+	(P3EndBuildProgModule): Pop base module.
+	(StartBuildInnerModule): Push base module.
+	(EndBuildInnerModule): Pop base module.
+	* gm2-compiler/PCSymBuild.mod (PCEndBuildDefModule): Pop
+	base module.
+	(PCStartBuildImpModule): Push base module.
+	(PCEndBuildImpModule): Pop base module.
+	(PCStartBuildProgModule): Push base module.
+	(PCEndBuildProgModule): Pop base module.
+	(StartBuildInnerModule): Push base module.
+	(EndBuildInnerModule): Pop base module.
+
+2026-09-25  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127567
+	* gm2-compiler/P1SymBuild.mod (BuildImportInnerModule): Call
+	PutImported if sym is a defimp or module.
+	* gm2-compiler/SymbolConversion.def (Gcc2Mod): Correct parameter
+	name.
+	* gm2-compiler/SymbolConversion.mod (Gcc2Mod): Ditto.
+	* gm2-compiler/SymbolTable.mod (IsExternalModule): New procedure
+	function.
+	(AddSymToModuleScope): Only generate an error if the symbol is
+	not an external module.
+
+2026-09-22  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127554
+	* gm2-compiler/M2MetaError.mod (SpellHint): Allow error symbols to
+	be spell checked.
+	* gm2-compiler/M2Quads.mod (BuildConstructor): Generate a spelling
+	hint error message if the name is set and an error is seen.
+	(PopTntok): New procedure.
+	* gm2-compiler/PCBuild.bnf (CreateQualident): New procedure.
+	(PushQualident): Reimplement.
+	* gm2-compiler/PCSymBuild.mod (PCStartBuildDefModule): Push
+	module to spelling stack.
+	(PCStartBuildImpModule): Ditto.
+	(PCStartBuildInnerModule): Ditto.
+	(PCEndBuildDefModule): Pop top of spell stack.
+	(PCEndBuildImpModule): Ditto.
+	(PCEndBuildProgModule): Ditto.
+	(PCEndBuildInnerModule): Ditto.
+	(PCEndBuildProcedure): Ditto.
+	(PCBuildProcedureHeading): Ditto.
+	(PCEndBuildForward): Reimplement.
+
+2026-09-21  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127469
+	* gm2-compiler/M2Quads.mod (BuildConstructor): Check for
+	tok UnknownTokenNo and if not equal generate an error message
+	at tok stating the type is unknown.
+	* gm2-compiler/PCSymBuild.mod (WalkConvert): Check totype for
+	NulSym and if so return FALSE.
+
+2026-09-17  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/126174
+	* Make-lang.in (m2/gm2-libs.texi): Add test for
+	m2/gm2-libs-pim-common and create if necessary.
+	Add test for m2/gm2-libs-iso-common and create if necessary.
+	Add test for m2/gm2-libs-cor-common and create if necessary.
+	* tools-src/def2doc.py (Base_Libs): Change section heading name.
+	(library_classifications): Add PIM_Common, ISO_Common and
+	COR_Common.
+	(PIM_Common): New list.
+	(ISO_Common): New list.
+	(COR_Common): New list.
+	* gm2-libs-cor-common/README.texi: New file.
+	* gm2-libs-iso-common/README.texi: New file.
+	* gm2-libs-pim-common/README.texi: New file.
+
+2026-09-16  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127359
+	* tools-src/makeSystem: Replace echo with printf equivalent.
+
+2026-09-11  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	* gm2-gcc/m2builtins.cc (define_builtin): Reimplement.
+	(do_define_builtin): New function.
+	(data_type_supported): Ditto.
+	(param_data_type_supported): Ditto.
+	(dump_builtin): Call dump_available if
+	param_data_type_supported.
+	* gm2-libs-iso-common/ComplexMath.def (arcsin): Replace
+	with template tag.
+	(arccos): Ditto.
+	(arctan): Ditto.
+	* gm2-libs-iso-common/ComplexMath.mod (arcsin): Replace
+	with template tag.
+	(arccos): Ditto.
+	(arctan): Ditto.
+	* gm2-libs-iso-common/LongComplexMath.def (arcsin): Replace
+	with template tag.
+	(arccos): Ditto.
+	(arctan): Ditto.
+	* gm2-libs-iso-common/LongComplexMath.mod (arcsin): Replace
+	with template tag.
+	(arccos): Ditto.
+	(arctan): Ditto.
+	* gm2-libs-iso-common/ShortComplexMath.def (arcsin): Replace
+	with template tag.
+	(arccos): Ditto.
+	(arctan): Ditto.
+	* gm2-libs-iso-common/ShortComplexMath.mod (arcsin): Replace
+	with template tag.
+	(arccos): Ditto.
+	(arctan): Ditto.
+	* gm2-libs-pim-common/Builtins.def (carcsinf): Replace
+	with template tag.
+	(carcsin): Ditto.
+	(carcsinl): Ditto.
+	(carccosf): Ditto.
+	(carccos): Ditto.
+	(carccosl): Ditto.
+	(carctanf): Ditto.
+	(carctan): Ditto.
+	(carctanl): Ditto.
+	* gm2-libs-pim-common/Builtins.mod: (carcsinf): Replace
+	with template tag.
+	(carcsin): Ditto.
+	(carcsinl): Ditto.
+	(carccosf): Ditto.
+	(carccos): Ditto.
+	(carccosl): Ditto.
+	(carctanf): Ditto.
+	(carctan): Ditto.
+	(carctanl): Ditto.
+	* gm2-libs-pim-common/cbuiltin.def (casinf): Replace
+	with template tag.
+	(casin): Ditto.
+	(casinl): Ditto.
+	(cacosf): Ditto.
+	(cacos): Ditto.
+	(cacosl): Ditto.
+	(catanf): Ditto.
+	(catan): Ditto.
+	(catanl): Ditto.
+	* gm2spec.cc (lang_specific_driver): Comment formatting.
+	* tools-src/mktargetsrc.py (do_output_mod_builtin): New
+	function.
+	(output_mod_builtin): Ditto.
+	(list_of_builtins): Add casin, casinf, casinl, cacos, cacosf,
+	cacosl, catan, catanf and catanl.
+
+2026-09-07  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/126847
+	* Make-lang.in (TEXILIBSRC): New define.
+	(m2/stage1/cc1gm2$(exeext)): Rewrite.
+	(m2/gm2-gcc/$(SRC_PREFIX)%.h): Add order-only dependancy.
+	(m2/gm2-libs-boot/M2RTS.o): Ditto.
+	(m2/gm2-libs-boot/%.o): Ditto.
+	(m2/gm2-libs-boot/$(SRC_PREFIX)%.h): Ditto.
+	(m2/gm2-libs-boot/RTintdummy.o): Ditto.
+	(m2/gm2-libs-boot/wrapc.o): Ditto.
+	(m2/gm2-libs-boot/UnixArgs.o): Ditto.
+	(m2/gm2-libs-boot/choosetemp.o): Ditto.
+	(m2/gm2-libs-boot/errno.o): Ditto.
+	(m2/gm2-libs-boot/dtoa.o): Ditto.
+	(m2/gm2-libs-boot/ldtoa.o): Ditto.
+	(m2/gm2-libs-boot/termios.o): Ditto.
+	(m2/gm2-libs-boot/SysExceptions.o): Ditto.
+	(m2/gm2-libs-boot/SysStorage.o): Ditto.
+	(m2/gm2-libs-boot/Selective.o): Ditto.
+	(m2/gm2-compiler-boot/M2GCCDeclare.o): Ditto.
+	(m2/gm2-compiler-boot/M2Error.o): Ditto.
+	(m2/gm2-compiler-boot/%.o): Ditto.
+	(m2/gm2-compiler-boot/$(SRC_PREFIX)%.h): Ditto.
+	(m2/gm2-compiler-boot/P0SyntaxCheck.c): Ditto.
+	(m2/gm2-compiler-boot/P0SyntaxCheck.o): Ditto.
+	(m2/gm2-compiler-boot/P1Build.c): Ditto.
+	(m2/gm2-compiler-boot/P1Build.o): Ditto.
+	(m2/gm2-compiler-boot/P2Build.c): Ditto.
+	(m2/gm2-compiler-boot/P2Build.o): Ditto.
+	(m2/gm2-compiler-boot/P3Build.c): Ditto.
+	(m2/gm2-compiler-boot/P3Build.o): Ditto.
+	(m2/gm2-compiler-boot/PCBuild.c): Ditto.
+	(m2/gm2-compiler-boot/PCBuild.o): Ditto.
+	(m2/gm2-compiler-boot/PHBuild.c): Ditto.
+	(m2/gm2-compiler-boot/PHBuild.o): Ditto.
+	(m2/gm2-compiler-boot/m2flex.o): Ditto.
+	(m2/gm2-libiberty/$(SRC_PREFIX)%.h): Ditto.
+	(m2/gm2-compiler/%.o): Ditto.
+	(m2/gm2-compiler/m2flex.o): Ditto.
+	(m2/gm2-libs/choosetemp.o): Ditto.
+	(m2/gm2-libs-boot/libgm2.a): Ditto.
+	(m2/gm2-compiler-boot/gm2.a): Ditto.
+
 2026-08-24  Gaius Mulley  <gaiusmod2@gmail.com>
 
 	* Make-lang.in (GM2_FOR_TARGET_ESC): Remove.

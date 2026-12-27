@@ -80,7 +80,6 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-vrp.h"
 #include "tree-ssanames.h"
 #include "selftest.h"
-#include "stringpool.h"
 #include "attribs.h"
 #include "tree-vector-builder.h"
 #include "vec-perm-indices.h"
@@ -100,10 +99,11 @@ int folding_initializer = 0;
    during folding in that context.  */
 bool folding_cxx_constexpr = false;
 
+namespace {
 /* The following constants represent a bit based encoding of GCC's
    comparison operators.  This encoding simplifies transformations
    on relational comparison operators, such as AND and OR.  */
-enum comparison_code {
+enum comparison_code : unsigned char {
   COMPCODE_FALSE = 0,
   COMPCODE_LT = 1,
   COMPCODE_EQ = 2,
@@ -121,6 +121,48 @@ enum comparison_code {
   COMPCODE_UNGE = 14,
   COMPCODE_TRUE = 15
 };
+
+// Implements bitwise operators on comparison_code so the
+// upper unused bits are cleared.
+
+// Implements bitwise not on comparison_code
+// clearing the upper unused bits.
+comparison_code
+operator ~(comparison_code cmp)
+{
+  unsigned char newcmp = cmp;
+  newcmp = ~newcmp & 0xF;
+  return (comparison_code)newcmp;
+}
+
+// Implements bitwise ior on comparison_code.
+comparison_code
+operator |(comparison_code cmp0, comparison_code cmp1)
+{
+  unsigned char newcmp = ((unsigned char)cmp0) | cmp1;
+  newcmp = newcmp & 0xF;
+  return (comparison_code)newcmp;
+}
+
+// Implements bitwise and on comparison_code.
+comparison_code
+operator &(comparison_code cmp0, comparison_code cmp1)
+{
+  unsigned char newcmp = ((unsigned char)cmp0) & cmp1;
+  newcmp = newcmp & 0xF;
+  return (comparison_code)newcmp;
+}
+
+// Implements bitwise xor on comparison_code.
+comparison_code
+operator ^(comparison_code cmp0, comparison_code cmp1)
+{
+  unsigned char newcmp = ((unsigned char)cmp0) ^ cmp1;
+  newcmp = newcmp & 0xF;
+  return (comparison_code)newcmp;
+}
+
+}
 
 static bool negate_expr_p (tree);
 static tree negate_expr (tree);
@@ -155,8 +197,8 @@ static tree fold_negate_expr (location_t, tree);
    The form is "(exp0 CMP cst1) ? exp0 : cst2". */
 tree_code
 minmax_from_comparison (tree_code cmp, tree exp0,
-			const widest_int cst1,
-			const widest_int cst2)
+			const widest_int &cst1,
+			const widest_int &cst2)
 {
   if (cst1 == cst2)
     {
@@ -1464,10 +1506,14 @@ const_binop (enum tree_code code, tree arg1, tree arg2)
       /* Don't constant fold this floating point operation if the
 	 result may dependent upon the run-time rounding mode and
 	 flag_rounding_math is set, or if GCC's software emulation
-	 is unable to accurately represent the result.  */
+	 is unable to accurately represent the result.  When the
+	 result is known to be exactly zero, rounding may affect
+	 the sign for modes that support signed zeros.  */
       if ((flag_rounding_math
 	   || (MODE_COMPOSITE_P (mode) && !flag_unsafe_math_optimizations))
-	  && (inexact || !real_identical (&result, &value)))
+	  && (inexact
+	      || !real_identical (&result, &value)
+	      || (real_iszero (&value) && HONOR_SIGNED_ZEROS (mode))))
 	return NULL_TREE;
 
       t = build_real (type, result);
@@ -1906,22 +1952,14 @@ const_unop (enum tree_code code, tree type, tree arg0)
     case VEC_UNPACK_FIX_TRUNC_LO_EXPR:
     case VEC_UNPACK_FIX_TRUNC_HI_EXPR:
       {
-	unsigned HOST_WIDE_INT out_nelts, in_nelts, i;
+	poly_uint64 out_nelts = TYPE_VECTOR_SUBPARTS (type);
+	unsigned HOST_WIDE_INT npatterns, nelts_per_pattern, i, offset = 0;
 	enum tree_code subcode;
 
 	if (TREE_CODE (arg0) != VECTOR_CST)
 	  return NULL_TREE;
 
-	if (!VECTOR_CST_NELTS (arg0).is_constant (&in_nelts))
-	  return NULL_TREE;
-	out_nelts = in_nelts / 2;
-	gcc_assert (known_eq (out_nelts, TYPE_VECTOR_SUBPARTS (type)));
-
-	unsigned int offset = 0;
-	if ((!BYTES_BIG_ENDIAN) ^ (code == VEC_UNPACK_LO_EXPR
-				   || code == VEC_UNPACK_FLOAT_LO_EXPR
-				   || code == VEC_UNPACK_FIX_TRUNC_LO_EXPR))
-	  offset = out_nelts;
+	gcc_assert (known_eq (VECTOR_CST_NELTS (arg0), out_nelts * 2));
 
 	if (code == VEC_UNPACK_LO_EXPR || code == VEC_UNPACK_HI_EXPR)
 	  subcode = NOP_EXPR;
@@ -1931,8 +1969,40 @@ const_unop (enum tree_code code, tree type, tree arg0)
 	else
 	  subcode = FIX_TRUNC_EXPR;
 
-	tree_vector_builder elts (type, out_nelts, 1);
-	for (i = 0; i < out_nelts; i++)
+	bool low_p = (code == VEC_UNPACK_LO_EXPR
+		      || code == VEC_UNPACK_FLOAT_LO_EXPR
+		      || code == VEC_UNPACK_FIX_TRUNC_LO_EXPR);
+
+	npatterns = VECTOR_CST_NPATTERNS (arg0);
+	nelts_per_pattern = VECTOR_CST_NELTS_PER_PATTERN (arg0);
+	if (nelts_per_pattern <= 2 && multiple_p (out_nelts, npatterns))
+	  /* The input is:
+
+		{ a1,...,an,b1,...,bn,b1,...,bn,b1,...,bn,... }
+
+	     where N == NPATTERNS and where ai == bi for NELTS_PER_PATTERN == 1
+	     but not necessarily for NELTS_PER_PATTERN == 2.
+
+	     When unpacking the first half, the shape of the output is the same
+	     as the input.  That shape would also work for the second half,
+	     but setting the output nelts_per_patterns to 1 is always enough
+	     in that case (since the output always starts on b1).  */
+	  ;
+	else
+	  {
+	    if (!out_nelts.is_constant (&npatterns))
+	      return NULL_TREE;
+	    nelts_per_pattern = 1;
+	  }
+
+	if ((!BYTES_BIG_ENDIAN) ^ low_p)
+	  {
+	    offset = npatterns;
+	    nelts_per_pattern = 1;
+	  }
+
+	tree_vector_builder elts (type, npatterns, nelts_per_pattern);
+	for (i = 0; i < npatterns * nelts_per_pattern; i++)
 	  {
 	    tree elt = fold_convert_const (subcode, TREE_TYPE (type),
 					   VECTOR_CST_ELT (arg0, i + offset));
@@ -2919,6 +2989,32 @@ compcode_to_comparison (enum comparison_code code)
     }
 }
 
+/* Return the value of A CODE B, where CODE is LT_EXPR, LE_EXPR, EQ_EXPR,
+   NE_EXPR, GE_EXPR or GT_EXPR, and CMP is negative, zero or positive if A
+   is less than, equal to or greater than B.  */
+
+bool
+comparison_result_p (tree_code code, int cmp)
+{
+  switch (code)
+    {
+    case LT_EXPR:
+      return cmp < 0;
+    case LE_EXPR:
+      return cmp <= 0;
+    case EQ_EXPR:
+      return cmp == 0;
+    case NE_EXPR:
+      return cmp != 0;
+    case GE_EXPR:
+      return cmp >= 0;
+    case GT_EXPR:
+      return cmp > 0;
+    default:
+      gcc_unreachable ();
+    }
+}
+
 /* Return true if COND1 tests the opposite condition of COND2.  */
 
 bool
@@ -2944,13 +3040,21 @@ inverse_conditions_p (const_tree cond1, const_tree cond2)
 
 enum tree_code
 combine_comparisons (enum tree_code code, enum tree_code lcode,
-		       enum tree_code rcode, tree truth_type,
-		       bool honor_nans, tree *res)
+		     enum tree_code rcode, tree truth_type,
+		     tree inner_truth_type,
+		     bool honor_nans, tree *res)
 {
   enum comparison_code lcompcode = comparison_to_compcode (lcode);
   enum comparison_code rcompcode = comparison_to_compcode (rcode);
   int compcode;
   *res = NULL_TREE;
+  if (TREE_CODE (inner_truth_type) == VECTOR_TYPE)
+    inner_truth_type = TREE_TYPE (inner_truth_type);
+  bool signed_bool = false;
+  if (TYPE_SIGN (inner_truth_type) == SIGNED
+      && (TREE_CODE (inner_truth_type) == BOOLEAN_TYPE
+          || TYPE_PRECISION (inner_truth_type) == 1))
+    signed_bool = true;
 
   switch (code)
     {
@@ -2962,6 +3066,51 @@ combine_comparisons (enum tree_code code, enum tree_code lcode,
     case TRUTH_OR_EXPR: case TRUTH_ORIF_EXPR:
     case BIT_IOR_EXPR:
       compcode = lcompcode | rcompcode;
+      break;
+
+    case BIT_XOR_EXPR:
+    case NE_EXPR:
+      compcode = lcompcode ^ rcompcode;
+      break;
+
+    case EQ_EXPR:
+      compcode = ~(lcompcode ^ rcompcode);
+      break;
+
+    //`bool0 < bool1` is `!bool0 & bool1` for unsigned
+    //`bool0 < bool1` is `bool0 & !bool1` for signed
+    case LT_EXPR:
+      if (signed_bool)
+        compcode = lcompcode & ~rcompcode;
+      else
+        compcode = ~lcompcode & rcompcode;
+      break;
+
+    //`bool0 > bool1` is `bool0 & !bool1` for unsigned
+    //`bool0 > bool1` is `!bool0 & bool1` for signed
+    case GT_EXPR:
+      if (signed_bool)
+        compcode = ~lcompcode & rcompcode;
+      else
+        compcode = lcompcode & ~rcompcode;
+      break;
+
+    // `bool0 <= bool1` as !bool0 | bool1 for unsigned
+    // `bool0 <= bool1` as bool0 | !bool1 for signed
+    case LE_EXPR:
+      if (signed_bool)
+        compcode = lcompcode | ~rcompcode;
+      else
+        compcode = ~lcompcode | rcompcode;
+      break;
+
+    //`bool0 >= bool1` is `bool0 | !bool1` for unsigned
+    //`bool0 >= bool1` is `bool0 | !bool1` for signed
+    case GE_EXPR:
+      if (signed_bool)
+        compcode = ~lcompcode | rcompcode;
+      else
+        compcode = lcompcode | ~rcompcode;
       break;
 
     default:
@@ -2990,7 +3139,9 @@ combine_comparisons (enum tree_code code, enum tree_code lcode,
 		     && (rcompcode != COMPCODE_ORD);
 	bool trap = (compcode & COMPCODE_UNORD) == 0
 		    && (compcode != COMPCODE_EQ)
-		    && (compcode != COMPCODE_ORD);
+		    && (compcode != COMPCODE_ORD)
+		    && (compcode != COMPCODE_FALSE)
+		    && (compcode != COMPCODE_TRUE);
 
         /* In a short-circuited boolean expression the LHS might be
 	   such that the RHS, if evaluated, will never trap.  For
@@ -3039,12 +3190,14 @@ tree
 combine_comparisons (location_t loc,
 		     enum tree_code code, enum tree_code lcode,
 		     enum tree_code rcode, tree truth_type,
+		     tree inner_truth_type,
 		     tree ll_arg, tree lr_arg)
 {
   bool honor_nans = HONOR_NANS (ll_arg);
   tree_code rescode;
   tree res;
-  rescode = combine_comparisons (code, lcode, rcode, truth_type,
+  rescode = combine_comparisons (code, lcode, rcode,
+				 truth_type, inner_truth_type, 
 				 honor_nans, &res);
   if (rescode == ERROR_MARK)
     return NULL_TREE;
@@ -5963,7 +6116,6 @@ fold_cond_expr_with_comparison (location_t loc, tree type,
 				enum tree_code comp_code,
 				tree arg00, tree arg01, tree arg1, tree arg2)
 {
-  tree arg1_type = TREE_TYPE (arg1);
   tree tem;
 
   STRIP_NOPS (arg1);
@@ -6006,8 +6158,8 @@ fold_cond_expr_with_comparison (location_t loc, tree type,
       {
       case EQ_EXPR:
       case UNEQ_EXPR:
-	tem = fold_convert_loc (loc, arg1_type, arg1);
-	return fold_convert_loc (loc, type, negate_expr (tem));
+	/* Reuse the negate/minus expression for overflow reasons. */
+	return fold_convert_loc (loc, type, arg2);
       case NE_EXPR:
       case LTGT_EXPR:
 	return fold_convert_loc (loc, type, arg1);
@@ -6407,7 +6559,8 @@ fold_truth_andor_1 (location_t loc, enum tree_code code, tree truth_type,
           && operand_equal_p (lr_arg, rr_arg, 0))
 	{
           result = combine_comparisons (loc, code, lcode, rcode,
-					truth_type, ll_arg, lr_arg);
+					truth_type, TREE_TYPE (lhs),
+					ll_arg, lr_arg);
 	  if (result)
 	    return result;
 	}
@@ -6416,7 +6569,8 @@ fold_truth_andor_1 (location_t loc, enum tree_code code, tree truth_type,
 	{
           result = combine_comparisons (loc, code, lcode,
 					swap_tree_comparison (rcode),
-					truth_type, ll_arg, lr_arg);
+					truth_type,  TREE_TYPE (lhs),
+					ll_arg, lr_arg);
 	  if (result)
 	    return result;
 	}
@@ -6916,6 +7070,11 @@ fold_binary_op_with_conditional_arg (location_t loc,
   if (TREE_CODE (cond) == COND_EXPR
       || TREE_CODE (cond) == VEC_COND_EXPR)
     {
+      /* Do not sink an operation with a scalar result, such as an
+	 equality comparison of two vectors, into the arms of a
+	 VEC_COND_EXPR.  */
+      if (TREE_CODE (cond) == VEC_COND_EXPR && !VECTOR_TYPE_P (type))
+	return NULL_TREE;
       test = TREE_OPERAND (cond, 0);
       true_value = TREE_OPERAND (cond, 1);
       false_value = TREE_OPERAND (cond, 2);
@@ -7041,9 +7200,10 @@ fold_real_zero_addition_p (const_tree type, const_tree arg,
    due to truncation/rounding.
 */
 bool
-fold_cmp_float_cst_p (wide_int lo, wide_int hi, enum tree_code cmp,
+fold_cmp_float_cst_p (const wide_int &lo, const wide_int &hi,
+		      enum tree_code cmp,
 		      const REAL_VALUE_TYPE *r, format_helper fmt,
-		      wide_int i, signop isign)
+		      const wide_int &i, signop isign)
 {
   REAL_VALUE_TYPE raw;
   REAL_VALUE_TYPE rnd;
@@ -7944,6 +8104,8 @@ native_encode_initializer (tree init, unsigned char *ptr, int len,
       return r;
     case CONSTRUCTOR:
       tree type = TREE_TYPE (init);
+      if (AGGREGATE_TYPE_P (type) && TYPE_REVERSE_STORAGE_ORDER (type))
+	return 0;
       HOST_WIDE_INT total_bytes = int_size_in_bytes (type);
       if (total_bytes < 0)
 	return 0;
@@ -9025,6 +9187,18 @@ fold_view_convert_vector_encoding (tree type, tree expr)
 
   poly_uint64 type_units = TYPE_VECTOR_SUBPARTS (type);
   poly_uint64 expr_units = TYPE_VECTOR_SUBPARTS (expr_type);
+
+  /* Vectors with container padding (such as AVX512 2-lane or 4-lane masks
+     where TYPE_SIZE is 8 bits but only 2 or 4 bits are used) cannot be
+     represented safely by operating directly on the vector encoding.
+     Let the general VIEW_CONVERT handling cope with that case.  */
+  if (VECTOR_BOOLEAN_TYPE_P (type)
+      && maybe_ne (type_bits, type_units * TYPE_PRECISION (TREE_TYPE (type))))
+    return NULL_TREE;
+  if (VECTOR_BOOLEAN_TYPE_P (expr_type)
+      && maybe_ne (expr_bits, expr_units * TYPE_PRECISION (TREE_TYPE (expr_type))))
+    return NULL_TREE;
+
   unsigned int type_elt_bits = vector_element_size (type_bits, type_units);
   unsigned int expr_elt_bits = vector_element_size (expr_bits, expr_units);
 
@@ -12860,6 +13034,7 @@ fold_ternary_loc (location_t loc, enum tree_code code, tree type,
 
       /* A < 0 ? <sign bit of A> : 0 is simply (A & <sign bit of A>).  */
       if (TREE_CODE (arg0) == LT_EXPR
+	  && !TYPE_UNSIGNED (TREE_TYPE (TREE_OPERAND (arg0, 0)))
 	  && integer_zerop (TREE_OPERAND (arg0, 1))
 	  && integer_zerop (op2)
 	  && (tem = sign_bit_p (TREE_OPERAND (arg0, 0), arg1)))
@@ -14180,6 +14355,28 @@ multiple_of_p (tree type, const_tree top, const_tree bottom, bool nowrap)
     }
 }
 
+/* Helper function to determine if VAL, of a integral type, can
+   be represented by floating point type RTYPE, i.e. if (RTYPE)VAL
+   can be guaranteed not to return +Inf or -Inf.  */
+
+static bool
+int_expr_fits_real_p (const_tree val, const_tree rtype)
+{
+  machine_mode rmode = element_mode (rtype);
+  const struct real_format *fmt = REAL_MODE_FORMAT (rmode);
+  tree itype = TREE_TYPE (val);
+  int prec = element_precision (itype);
+  if (!TYPE_UNSIGNED (itype))
+    prec--;
+  if (fmt->b == 2 && prec < fmt->emax)
+    return true;
+  /* log2(10) is 3.3219, but err on the side of caution.  */
+  if (fmt->b == 10 && prec < 3*fmt->emax)
+    return true;
+
+  return false;
+}
+
 /* Return true if expression X cannot be (or contain) a NaN or infinity.
    This function returns true for integer expressions, and returns
    false if uncertain.  */
@@ -14198,7 +14395,7 @@ tree_expr_finite_p (const_tree x)
       return tree_expr_finite_p (TREE_REALPART (x))
 	     && tree_expr_finite_p (TREE_IMAGPART (x));
     case FLOAT_EXPR:
-      return true;
+      return int_expr_fits_real_p (TREE_OPERAND (x,0), TREE_TYPE (x));
     case ABS_EXPR:
     case CONVERT_EXPR:
     case NON_LVALUE_EXPR:
@@ -14272,7 +14469,7 @@ tree_expr_maybe_infinite_p (const_tree x)
     case REAL_CST:
       return real_isinf (TREE_REAL_CST_PTR (x));
     case FLOAT_EXPR:
-      return false;
+      return !int_expr_fits_real_p (TREE_OPERAND (x,0), TREE_TYPE (x));
     case ABS_EXPR:
     case NEGATE_EXPR:
       return tree_expr_maybe_infinite_p (TREE_OPERAND (x, 0));
@@ -14320,6 +14517,13 @@ tree_expr_maybe_signaling_nan_p (const_tree x)
     {
     case REAL_CST:
       return real_issignaling_nan (TREE_REAL_CST_PTR (x));
+    case PLUS_EXPR:
+    case MINUS_EXPR:
+    case MULT_EXPR:
+    case RDIV_EXPR:
+    case MIN_EXPR:
+    case MAX_EXPR:
+    case FIX_TRUNC_EXPR:
     case FLOAT_EXPR:
       return false;
     case ABS_EXPR:
@@ -14328,10 +14532,6 @@ tree_expr_maybe_signaling_nan_p (const_tree x)
     case NON_LVALUE_EXPR:
     case SAVE_EXPR:
       return tree_expr_maybe_signaling_nan_p (TREE_OPERAND (x, 0));
-    case MIN_EXPR:
-    case MAX_EXPR:
-      return tree_expr_maybe_signaling_nan_p (TREE_OPERAND (x, 0))
-	     || tree_expr_maybe_signaling_nan_p (TREE_OPERAND (x, 1));
     case COND_EXPR:
       return tree_expr_maybe_signaling_nan_p (TREE_OPERAND (x, 1))
 	     || tree_expr_maybe_signaling_nan_p (TREE_OPERAND (x, 2));
@@ -14341,12 +14541,44 @@ tree_expr_maybe_signaling_nan_p (const_tree x)
 	CASE_CFN_FABS:
 	CASE_CFN_FABS_FN:
 	  return tree_expr_maybe_signaling_nan_p (CALL_EXPR_ARG (x, 0));
+	CASE_CFN_COPYSIGN:
+	CASE_CFN_COPYSIGN_FN:
+	  return tree_expr_maybe_signaling_nan_p (CALL_EXPR_ARG (x, 0));
+	CASE_CFN_ATAN:
+	CASE_CFN_ATAN_FN:
+	CASE_CFN_CEIL:
+	CASE_CFN_CEIL_FN:
+	CASE_CFN_COS:
+	CASE_CFN_COS_FN:
+	CASE_CFN_ERF:
+	CASE_CFN_ERF_FN:
+	CASE_CFN_EXP:
+	CASE_CFN_EXP_FN:
+	CASE_CFN_FLOOR:
+	CASE_CFN_FLOOR_FN:
 	CASE_CFN_FMAX:
 	CASE_CFN_FMAX_FN:
 	CASE_CFN_FMIN:
 	CASE_CFN_FMIN_FN:
-	  return tree_expr_maybe_signaling_nan_p (CALL_EXPR_ARG (x, 0))
-		 || tree_expr_maybe_signaling_nan_p (CALL_EXPR_ARG (x, 1));
+	CASE_CFN_FMOD:
+	CASE_CFN_FMOD_FN:
+	CASE_CFN_HYPOT:
+	CASE_CFN_HYPOT_FN:
+	CASE_CFN_MODF:
+	CASE_CFN_MODF_FN:
+	CASE_CFN_POW:
+	CASE_CFN_POW_FN:
+	CASE_CFN_ROUND:
+	CASE_CFN_ROUND_FN:
+	CASE_CFN_SIN:
+	CASE_CFN_SIN_FN:
+	CASE_CFN_SQRT:
+	CASE_CFN_SQRT_FN:
+	CASE_CFN_TAN:
+	CASE_CFN_TAN_FN:
+	CASE_CFN_TRUNC:
+	CASE_CFN_TRUNC_FN:
+	  return false;
 	default:
 	  return true;
 	}
@@ -14759,6 +14991,9 @@ tree_call_nonnegative_p (tree type, combined_fn fn, tree arg0, tree arg1,
     CASE_CFN_CLRSB:
     CASE_CFN_BSWAP:
     CASE_CFN_BITREVERSE:
+    case CFN_CLMUL:
+    case CFN_BITCOMPRESS:
+    case CFN_BITEXPAND:
       /* Always true.  */
       return true;
 
@@ -17681,6 +17916,168 @@ test_vec_duplicate_folding ()
   ASSERT_TRUE (operand_equal_p (dup5_expr, dup5_cst, 0));
 }
 
+/* Verify folding of VEC_UNPACK_{LO,HI}_EXPRs.  */
+
+static void
+test_vec_unpack_folding ()
+{
+  machine_mode vmode;
+  FOR_EACH_MODE_IN_CLASS (vmode, MODE_VECTOR_INT)
+    {
+      poly_uint64 in_nelts = GET_MODE_NUNITS (vmode);
+      if (!test_fold_vec_perm_cst::is_simple_vla_size (in_nelts)
+	  || in_nelts.coeffs[0] < 2
+	  || !targetm.vector_mode_supported_p (vmode))
+	continue;
+
+      unsigned int in_bits = GET_MODE_UNIT_BITSIZE (vmode);
+      if (in_bits >= HOST_BITS_PER_WIDE_INT)
+	continue;
+
+      unsigned int min_out_nelts = in_nelts.coeffs[0] / 2;
+      tree in_inner_type = lang_hooks.types.type_for_mode
+	(GET_MODE_INNER (vmode), 1);
+      tree out_inner_type = build_nonstandard_integer_type (in_bits * 2, 1);
+      tree in_type = build_vector_type_for_mode (in_inner_type, vmode);
+      poly_uint64 out_nelts = exact_div (in_nelts, 2);
+      tree out_type = build_vector_type (out_inner_type, out_nelts);
+
+      tree_vector_builder builder (in_type, min_out_nelts, 2);
+      for (unsigned int i = 0; i < min_out_nelts; ++i)
+	builder.quick_push (build_int_cst (in_inner_type, i + 1));
+      for (unsigned int i = 0; i < min_out_nelts; ++i)
+	builder.quick_push (build_int_cst (in_inner_type, 77));
+      tree arg = builder.build ();
+
+      /* Check integer unpacking with a duplicated scalable high half.  */
+      tree lo = const_unop (VEC_UNPACK_LO_EXPR, out_type, arg);
+      ASSERT_TRUE (lo != NULL_TREE);
+      tree hi = const_unop (VEC_UNPACK_HI_EXPR, out_type, arg);
+      ASSERT_TRUE (hi != NULL_TREE);
+
+      tree prefix = (!BYTES_BIG_ENDIAN ? lo : hi);
+      tree dup = (!BYTES_BIG_ENDIAN ? hi : lo);
+
+      ASSERT_EQ (VECTOR_CST, TREE_CODE (prefix));
+      ASSERT_EQ (VECTOR_CST, TREE_CODE (dup));
+      ASSERT_KNOWN_EQ (TYPE_VECTOR_SUBPARTS (out_type),
+		       VECTOR_CST_NELTS (prefix));
+      ASSERT_KNOWN_EQ (TYPE_VECTOR_SUBPARTS (out_type),
+		       VECTOR_CST_NELTS (dup));
+      ASSERT_EQ (min_out_nelts, VECTOR_CST_NPATTERNS (prefix));
+      ASSERT_EQ (2, VECTOR_CST_NELTS_PER_PATTERN (prefix));
+      ASSERT_EQ (1, VECTOR_CST_NPATTERNS (dup));
+      ASSERT_EQ (1, VECTOR_CST_NELTS_PER_PATTERN (dup));
+
+      for (unsigned int i = 0; i < min_out_nelts; ++i)
+	{
+	  tree elt = build_int_cst (out_inner_type, i + 1);
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT (prefix, i),
+					elt, 0));
+	  tree fill = build_int_cst (out_inner_type, 77);
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT
+					  (prefix, min_out_nelts + i),
+					fill, 0));
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT (dup, i),
+					fill, 0));
+	}
+
+      /* Check int-to-float unpacking with the same scalable shape.  */
+      tree float_out_type = build_vector_type (float_type_node, out_nelts);
+      tree float_lo = const_unop (VEC_UNPACK_FLOAT_LO_EXPR, float_out_type,
+				  arg);
+      ASSERT_TRUE (float_lo != NULL_TREE);
+      tree float_hi = const_unop (VEC_UNPACK_FLOAT_HI_EXPR, float_out_type,
+				  arg);
+      ASSERT_TRUE (float_hi != NULL_TREE);
+
+      tree float_prefix = (!BYTES_BIG_ENDIAN ? float_lo : float_hi);
+      tree float_dup = (!BYTES_BIG_ENDIAN ? float_hi : float_lo);
+      ASSERT_EQ (VECTOR_CST, TREE_CODE (float_prefix));
+      ASSERT_EQ (VECTOR_CST, TREE_CODE (float_dup));
+      ASSERT_EQ (min_out_nelts, VECTOR_CST_NPATTERNS (float_prefix));
+      ASSERT_EQ (2, VECTOR_CST_NELTS_PER_PATTERN (float_prefix));
+      ASSERT_EQ (1, VECTOR_CST_NPATTERNS (float_dup));
+      ASSERT_EQ (1, VECTOR_CST_NELTS_PER_PATTERN (float_dup));
+
+      for (unsigned int i = 0; i < min_out_nelts; ++i)
+	{
+	  tree elt = fold_convert_const (FLOAT_EXPR, float_type_node,
+					 build_int_cst (in_inner_type, i + 1));
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT (float_prefix, i),
+					elt, 0));
+	  tree fill = fold_convert_const (FLOAT_EXPR, float_type_node,
+					  build_int_cst (in_inner_type, 77));
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT
+					  (float_prefix, min_out_nelts + i),
+					fill, 0));
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT (float_dup, i),
+					fill, 0));
+	}
+
+      /* Check float-to-int unpacking with the same scalable shape.  */
+      tree float_in_type = build_vector_type (float_type_node, in_nelts);
+      tree_vector_builder fix_builder (float_in_type, min_out_nelts, 2);
+      for (unsigned int i = 0; i < min_out_nelts; ++i)
+	fix_builder.quick_push
+	  (build_real_from_int_cst (float_type_node,
+				    build_int_cst (integer_type_node, i + 1)));
+      for (unsigned int i = 0; i < min_out_nelts; ++i)
+	fix_builder.quick_push
+	  (build_real_from_int_cst (float_type_node,
+				    build_int_cst (integer_type_node, 77)));
+      tree fix_arg = fix_builder.build ();
+      tree fix_out_type = build_vector_type (integer_type_node, out_nelts);
+      tree fix_lo = const_unop (VEC_UNPACK_FIX_TRUNC_LO_EXPR, fix_out_type,
+				fix_arg);
+      ASSERT_TRUE (fix_lo != NULL_TREE);
+      tree fix_hi = const_unop (VEC_UNPACK_FIX_TRUNC_HI_EXPR, fix_out_type,
+				fix_arg);
+      ASSERT_TRUE (fix_hi != NULL_TREE);
+
+      tree fix_prefix = (!BYTES_BIG_ENDIAN ? fix_lo : fix_hi);
+      tree fix_dup = (!BYTES_BIG_ENDIAN ? fix_hi : fix_lo);
+      ASSERT_EQ (VECTOR_CST, TREE_CODE (fix_prefix));
+      ASSERT_EQ (VECTOR_CST, TREE_CODE (fix_dup));
+      ASSERT_EQ (min_out_nelts, VECTOR_CST_NPATTERNS (fix_prefix));
+      ASSERT_EQ (2, VECTOR_CST_NELTS_PER_PATTERN (fix_prefix));
+      ASSERT_EQ (1, VECTOR_CST_NPATTERNS (fix_dup));
+      ASSERT_EQ (1, VECTOR_CST_NELTS_PER_PATTERN (fix_dup));
+
+      for (unsigned int i = 0; i < min_out_nelts; ++i)
+	{
+	  tree elt = build_int_cst (integer_type_node, i + 1);
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT (fix_prefix, i),
+					elt, 0));
+	  tree fill = build_int_cst (integer_type_node, 77);
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT
+					  (fix_prefix, min_out_nelts + i),
+					fill, 0));
+	  ASSERT_TRUE (operand_equal_p (VECTOR_CST_ELT (fix_dup, i),
+					fill, 0));
+	}
+
+      /* Reject scalable constants whose high half is not duplicated.  */
+      tree_vector_builder varied (in_type, in_nelts.coeffs[0], 2);
+      for (unsigned int i = 0; i < in_nelts.coeffs[0]; ++i)
+	varied.quick_push (build_int_cst (in_inner_type, i + 1));
+      for (unsigned int i = 0; i < in_nelts.coeffs[0]; ++i)
+	varied.quick_push (build_int_cst (in_inner_type, 100 + i));
+      ASSERT_EQ (NULL_TREE, const_unop (VEC_UNPACK_LO_EXPR, out_type,
+					varied.build ()));
+
+      /* Reject stepped scalable constants.  */
+      tree_vector_builder stepped (in_type, 1, 3);
+      stepped.quick_push (build_int_cst (in_inner_type, 1));
+      stepped.quick_push (build_int_cst (in_inner_type, 2));
+      stepped.quick_push (build_int_cst (in_inner_type, 3));
+      ASSERT_EQ (NULL_TREE, const_unop (VEC_UNPACK_LO_EXPR, out_type,
+					stepped.build ()));
+
+      return;
+    }
+}
+
 /* Run all of the selftests within this file.  */
 
 void
@@ -17689,6 +18086,7 @@ fold_const_cc_tests ()
   test_arithmetic_folding ();
   test_vector_folding ();
   test_vec_duplicate_folding ();
+  test_vec_unpack_folding ();
   test_fold_vec_perm_cst::test ();
   test_operand_equality::test ();
 }

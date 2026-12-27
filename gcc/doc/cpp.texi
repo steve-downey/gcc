@@ -1912,8 +1912,8 @@ selected, the value of the macro is
 @code{201703L} for the 2017 C++ standard,
 @code{202002L} for the 2020 C++ standard,
 @code{202302L} for the 2023 C++ standard,
-@code{202603L} for the 2026 C++ standard,
-or an unspecified value strictly larger than @code{202603L} for the
+@code{202611L} for the 2026 C++ standard,
+or an unspecified value strictly larger than @code{202611L} for the
 experimental languages enabled by @option{-std=c++29} and
 @option{-std=gnu++29}.
 
@@ -2484,6 +2484,10 @@ by another option such as @option{-ffast-math} or by default.
 
 @item __ROUNDING_MATH__
 This macro is defined if @option{-frounding-math} is used.
+
+@item __UNSAFE_MATH_OPTIMIZATIONS__
+This macro is defined if @option{-funsafe-math-optimizations} is used,
+or enabled by another option such as @option{-ffast-math}.
 
 @item __GNUC_EXECUTION_CHARSET_NAME
 @itemx __GNUC_WIDE_EXECUTION_CHARSET_NAME

@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -1767,10 +1767,6 @@ package Sem_Util is
    --  the return value and have its accessibility level tied to that of the
    --  result of the enclosing function.
 
-   function In_Reverse_Storage_Order_Object (N : Node_Id) return Boolean;
-   --  Returns True if N denotes a component in an array or a record that has
-   --  Reverse_Storage_Order.
-
    function In_Same_Declarative_Part
      (Context : Node_Id;
       N       : Node_Id) return Boolean;
@@ -2501,6 +2497,11 @@ package Sem_Util is
    function Is_Renamed_Entry (Proc_Nam : Entity_Id) return Boolean;
    --  Return True if Proc_Nam is a procedure renaming of an entry
 
+   function Is_Reverse_Storage_Order_Object (N : Node_Id) return Boolean;
+   --  Return True if N denotes an elementary component of an array or record
+   --  that has Reverse_Storage_Order set, or an unchecked conversion to an
+   --  elementary type of such an array or record.
+
    function Is_Reversible_Iterator (Typ : Entity_Id) return Boolean;
    --  AI05-0139-2: Check whether Typ is derived from the predefined interface
    --  Ada.Iterator_Interfaces.Reversible_Iterator.
@@ -2771,10 +2772,10 @@ package Sem_Util is
    --  such statement exists, Empty is returned.
 
    procedure Mark_Coextensions (Context_Nod : Node_Id; Root_Nod : Node_Id);
-   --  Given a node which designates the context of analysis and an origin in
-   --  the tree, traverse from Root_Nod and mark all allocators as either
-   --  dynamic or static depending on Context_Nod. Any incorrect marking is
-   --  cleaned up during resolution.
+   --  Given Context_Nod that designates the context of analysis, traverse
+   --  the tree from Root_Nod and mark all allocators as either dynamic or
+   --  static coextensions depending on Context_Nod. Any incorrect marking
+   --  is cleaned up during resolution.
 
    procedure Mark_Elaboration_Attributes
      (N_Id     : Node_Or_Entity_Id;
@@ -3612,9 +3613,6 @@ package Sem_Util is
    --  of private parents and progenitors is available then it is used to
    --  generate the list of visible ancestors; otherwise their partial
    --  view is added to the resulting list.
-
-   function Within_Init_Proc return Boolean;
-   --  Determines if Current_Scope is within an init proc
 
    function Within_Protected_Type (E : Entity_Id) return Boolean;
    --  Returns True if entity E is declared within a protected type

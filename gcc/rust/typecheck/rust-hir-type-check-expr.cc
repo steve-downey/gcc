@@ -44,16 +44,16 @@ namespace Resolver {
 
 TypeCheckExpr::TypeCheckExpr () : TypeCheckBase (), infered (nullptr) {}
 
-// Perform type checking on expr. Also runs type unification algorithm.
-// Returns the unified type of expr
 TyTy::BaseType *
 TypeCheckExpr::Resolve (HIR::Expr &expr)
 {
   TypeCheckExpr resolver;
   expr.accept_vis (resolver);
 
+  // the error type has to go in the context like any other, autoderef
+  // looks this expression's type up by ref later and would get nullptr
   if (resolver.infered == nullptr)
-    return new TyTy::ErrorType (expr.get_mappings ().get_hirid ());
+    resolver.infered = new TyTy::ErrorType (expr.get_mappings ().get_hirid ());
 
   if (resolver.infered->get_kind () != TyTy::TypeKind::CONST)
     {
@@ -75,24 +75,32 @@ TyTy::BaseType *
 TypeCheckExpr::ResolveOpOverload (LangItem::Kind lang_item_type,
 				  HIR::OperatorExprMeta expr,
 				  TyTy::BaseType *lhs, TyTy::BaseType *rhs,
-				  HIR::PathIdentSegment specified_segment)
+				  HIR::PathIdentSegment specified_segment,
+				  TyTy::BaseType *result_type)
 {
   TypeCheckExpr resolver;
 
   resolver.resolve_operator_overload (lang_item_type, expr, lhs, rhs,
-				      specified_segment);
+				      specified_segment, false, result_type);
   return resolver.infered;
 }
 
 void
 TypeCheckExpr::visit (HIR::TupleIndexExpr &expr)
 {
-  auto resolved = TypeCheckExpr::Resolve (expr.get_tuple_expr ());
+  auto resolved
+    = TypeCheckExpr::Resolve (expr.get_tuple_expr ())->destructure ();
   if (resolved->get_kind () == TyTy::TypeKind::ERROR)
     {
       rust_error_at (expr.get_tuple_expr ().get_locus (),
 		     "failed to resolve TupleIndexExpr receiver");
       return;
+    }
+
+  // Box<T> autoderef
+  if (auto resolved_base = TyTy::try_get_box_inner_type (resolved))
+    {
+      resolved = *resolved_base;
     }
 
   // FIXME does this require autoderef here?
@@ -191,11 +199,8 @@ TypeCheckExpr::visit (HIR::BoxExpr &expr)
     = mappings.get_lang_item (LangItem::Kind::OWNED_BOX, expr.get_locus ());
 
   HIR::Item *item = mappings.lookup_defid (owned_box_defid).value ();
-  TyTy::BaseType *item_type = nullptr;
+  TyTy::BaseType *item_type = TypeCheckItem::Resolve (*item);
 
-  bool ok
-    = context->lookup_type (item->get_mappings ().get_hirid (), &item_type);
-  rust_assert (ok);
   if (item_type->get_kind () != TyTy::TypeKind::ADT)
     {
       rust_error_at (item->get_locus (), ErrorCode::E0718,
@@ -402,6 +407,9 @@ TypeCheckExpr::visit (HIR::AssignmentExpr &expr)
   auto lhs = TypeCheckExpr::Resolve (expr.get_lhs ());
   auto rhs = TypeCheckExpr::Resolve (expr.get_rhs ());
 
+  if (lhs->is<TyTy::ErrorType> () || rhs->is<TyTy::ErrorType> ())
+    return;
+
   coercion_site (expr.get_mappings ().get_hirid (),
 		 TyTy::TyWithLocation (lhs, expr.get_lhs ().get_locus ()),
 		 TyTy::TyWithLocation (rhs, expr.get_rhs ().get_locus ()),
@@ -416,12 +424,8 @@ TypeCheckExpr::visit (HIR::CompoundAssignmentExpr &expr)
   auto lhs = TypeCheckExpr::Resolve (expr.get_lhs ());
   auto rhs = TypeCheckExpr::Resolve (expr.get_rhs ());
 
-  // we dont care about the result of the unify from a compound assignment
-  // since this is a unit-type expr
-  coercion_site (expr.get_mappings ().get_hirid (),
-		 TyTy::TyWithLocation (lhs, expr.get_lhs ().get_locus ()),
-		 TyTy::TyWithLocation (rhs, expr.get_rhs ().get_locus ()),
-		 expr.get_locus ());
+  if (lhs->is<TyTy::ErrorType> () || rhs->is<TyTy::ErrorType> ())
+    return;
 
   auto lang_item_type
     = LangItem::CompoundAssignmentOperatorToLangItem (expr.get_expr_type ());
@@ -441,6 +445,26 @@ TypeCheckExpr::visit (HIR::CompoundAssignmentExpr &expr)
 		     lhs->as_string ().c_str (), rhs->as_string ().c_str ());
       return;
     }
+
+  switch (expr.get_expr_type ())
+    {
+    case ArithmeticOrLogicalOperator::LEFT_SHIFT:
+    case ArithmeticOrLogicalOperator::RIGHT_SHIFT:
+      {
+	TyTy::TyWithLocation from (rhs, expr.get_rhs ().get_locus ());
+	TyTy::TyWithLocation to (lhs, expr.get_lhs ().get_locus ());
+	cast_site (expr.get_mappings ().get_hirid (), from, to,
+		   expr.get_locus ());
+	break;
+      }
+    default:
+      // we dont care about the result of the unify from a compound assignment
+      // since this is a unit-type expr
+      coercion_site (expr.get_mappings ().get_hirid (),
+		     TyTy::TyWithLocation (lhs, expr.get_lhs ().get_locus ()),
+		     TyTy::TyWithLocation (rhs, expr.get_rhs ().get_locus ()),
+		     expr.get_locus ());
+    }
 }
 
 void
@@ -455,6 +479,9 @@ TypeCheckExpr::visit (HIR::ArithmeticOrLogicalExpr &expr)
 {
   auto lhs = TypeCheckExpr::Resolve (expr.get_lhs ());
   auto rhs = TypeCheckExpr::Resolve (expr.get_rhs ());
+
+  if (lhs->is<TyTy::ErrorType> () || rhs->is<TyTy::ErrorType> ())
+    return;
 
   auto lang_item_type = LangItem::OperatorToLangItem (expr.get_expr_type ());
   bool operator_overloaded
@@ -504,6 +531,14 @@ TypeCheckExpr::visit (HIR::ComparisonExpr &expr)
   auto lhs = TypeCheckExpr::Resolve (expr.get_lhs ());
   auto rhs = TypeCheckExpr::Resolve (expr.get_rhs ());
 
+  if (lhs->is<TyTy::ErrorType> () || rhs->is<TyTy::ErrorType> ())
+    return;
+
+  auto borrowed_lhs
+    = new TyTy::ReferenceType (mappings.get_next_hir_id (),
+			       TyTy::TyVar (lhs->get_ref ()), Mutability::Imm);
+  context->insert_implicit_type (borrowed_lhs->get_ref (), borrowed_lhs);
+
   auto borrowed_rhs
     = new TyTy::ReferenceType (mappings.get_next_hir_id (),
 			       TyTy::TyVar (rhs->get_ref ()), Mutability::Imm);
@@ -515,7 +550,7 @@ TypeCheckExpr::visit (HIR::ComparisonExpr &expr)
 
   bool operator_overloaded
     = resolve_operator_overload (lang_item_type, expr, lhs, borrowed_rhs,
-				 segment);
+				 segment, true, nullptr, borrowed_lhs);
   if (operator_overloaded)
     return;
 
@@ -533,6 +568,9 @@ TypeCheckExpr::visit (HIR::LazyBooleanExpr &expr)
 {
   auto lhs = TypeCheckExpr::Resolve (expr.get_lhs ());
   auto rhs = TypeCheckExpr::Resolve (expr.get_rhs ());
+
+  if (lhs->is<TyTy::ErrorType> () || rhs->is<TyTy::ErrorType> ())
+    return;
 
   // we expect the lhs and rhs must be bools at this point
   TyTy::BaseType *boolean_node = nullptr;
@@ -563,6 +601,9 @@ void
 TypeCheckExpr::visit (HIR::NegationExpr &expr)
 {
   auto negated_expr_ty = TypeCheckExpr::Resolve (expr.get_expr ());
+
+  if (negated_expr_ty->is<TyTy::ErrorType> ())
+    return;
 
   // check for operator overload
   auto lang_item_type
@@ -605,6 +646,8 @@ TypeCheckExpr::visit (HIR::NegationExpr &expr)
 	  = (negated_expr_ty->get_kind () == TyTy::TypeKind::BOOL)
 	    || (negated_expr_ty->get_kind () == TyTy::TypeKind::INT)
 	    || (negated_expr_ty->get_kind () == TyTy::TypeKind::UINT)
+	    || (negated_expr_ty->get_kind () == TyTy::TypeKind::ISIZE)
+	    || (negated_expr_ty->get_kind () == TyTy::TypeKind::USIZE)
 	    || (negated_expr_ty->get_kind () == TyTy::TypeKind::INFER
 		&& (((TyTy::InferType *) negated_expr_ty)->get_infer_kind ()
 		    == TyTy::InferType::INTEGRAL));
@@ -823,10 +866,7 @@ TypeCheckExpr::visit (HIR::RangeFromToExpr &expr)
   // look it up and it _must_ be a struct definition
   HIR::Item *item = mappings.lookup_defid (respective_lang_item_id).value ();
 
-  TyTy::BaseType *item_type = nullptr;
-  bool ok
-    = context->lookup_type (item->get_mappings ().get_hirid (), &item_type);
-  rust_assert (ok);
+  TyTy::BaseType *item_type = TypeCheckItem::Resolve (*item);
   rust_assert (item_type->get_kind () == TyTy::TypeKind::ADT);
   TyTy::ADTType *adt = static_cast<TyTy::ADTType *> (item_type);
 
@@ -874,10 +914,7 @@ TypeCheckExpr::visit (HIR::RangeFromExpr &expr)
   // look it up and it _must_ be a struct definition
   HIR::Item *item = mappings.lookup_defid (respective_lang_item_id).value ();
 
-  TyTy::BaseType *item_type = nullptr;
-  bool ok
-    = context->lookup_type (item->get_mappings ().get_hirid (), &item_type);
-  rust_assert (ok);
+  TyTy::BaseType *item_type = TypeCheckItem::Resolve (*item);
   rust_assert (item_type->get_kind () == TyTy::TypeKind::ADT);
   TyTy::ADTType *adt = static_cast<TyTy::ADTType *> (item_type);
 
@@ -918,10 +955,7 @@ TypeCheckExpr::visit (HIR::RangeToExpr &expr)
   // look it up and it _must_ be a struct definition
   HIR::Item *item = mappings.lookup_defid (respective_lang_item_id).value ();
 
-  TyTy::BaseType *item_type = nullptr;
-  bool ok
-    = context->lookup_type (item->get_mappings ().get_hirid (), &item_type);
-  rust_assert (ok);
+  TyTy::BaseType *item_type = TypeCheckItem::Resolve (*item);
   rust_assert (item_type->get_kind () == TyTy::TypeKind::ADT);
   TyTy::ADTType *adt = static_cast<TyTy::ADTType *> (item_type);
 
@@ -1015,13 +1049,15 @@ TypeCheckExpr::visit (HIR::InlineAsm &expr)
 void
 TypeCheckExpr::visit (HIR::LlvmInlineAsm &expr)
 {
+  // TODO: verify input/output types?
+
   for (auto &i : expr.inputs)
     TypeCheckExpr::Resolve (*i.expr);
 
   for (auto &o : expr.outputs)
     TypeCheckExpr::Resolve (*o.expr);
 
-  // Black box hint is unit type
+  // always unit type
   infered = TyTy::TupleType::get_unit_type ();
 }
 
@@ -1057,10 +1093,7 @@ TypeCheckExpr::visit (HIR::RangeFullExpr &expr)
   // look it up and it _must_ be a struct definition
   HIR::Item *item = mappings.lookup_defid (respective_lang_item_id).value ();
 
-  TyTy::BaseType *item_type = nullptr;
-  bool ok
-    = context->lookup_type (item->get_mappings ().get_hirid (), &item_type);
-  rust_assert (ok);
+  TyTy::BaseType *item_type = TypeCheckItem::Resolve (*item);
   rust_assert (item_type->is_unit ());
 
   infered = item_type;
@@ -1084,8 +1117,14 @@ TypeCheckExpr::visit (HIR::ArrayIndexExpr &expr)
       // lets try and deref it since rust allows this
       auto ref = static_cast<TyTy::ReferenceType *> (direct_array_expr_ty);
       auto base = ref->get_base ();
-      if (base->get_kind () == TyTy::TypeKind::ARRAY)
+      if (base->get_kind () == TyTy::TypeKind::ARRAY
+	  || base->get_kind () == TyTy::TypeKind::SLICE)
 	direct_array_expr_ty = base;
+    }
+  // Box<T> autoderef
+  else if (auto base = TyTy::try_get_box_inner_type (direct_array_expr_ty))
+    {
+      direct_array_expr_ty = *base;
     }
 
   TyTy::BaseType *size_ty;
@@ -1096,8 +1135,11 @@ TypeCheckExpr::visit (HIR::ArrayIndexExpr &expr)
     = types_compatable (TyTy::TyWithLocation (index_expr_ty),
 			TyTy::TyWithLocation (size_ty), expr.get_locus (),
 			false);
+
+  auto base_kind = direct_array_expr_ty->get_kind ();
   if (maybe_simple_array_access
-      && direct_array_expr_ty->get_kind () == TyTy::TypeKind::ARRAY)
+      && (base_kind == TyTy::TypeKind::ARRAY
+	  || base_kind == TyTy::TypeKind::SLICE))
     {
       unify_site (expr.get_index_expr ().get_mappings ().get_hirid (),
 		  TyTy::TyWithLocation (size_ty),
@@ -1105,9 +1147,21 @@ TypeCheckExpr::visit (HIR::ArrayIndexExpr &expr)
 					expr.get_index_expr ().get_locus ()),
 		  expr.get_locus ());
 
-      TyTy::ArrayType *array_type
-	= static_cast<TyTy::ArrayType *> (direct_array_expr_ty);
-      infered = array_type->get_element_type ()->clone ();
+      if (base_kind == TyTy::TypeKind::ARRAY)
+	{
+	  TyTy::ArrayType *array_type
+	    = static_cast<TyTy::ArrayType *> (direct_array_expr_ty);
+	  infered = array_type->get_element_type ()->clone ();
+	}
+      else
+	{
+	  // is slice type instead
+	  rust_assert (base_kind == TyTy::TypeKind::SLICE);
+	  TyTy::SliceType *slice_type
+	    = static_cast<TyTy::SliceType *> (direct_array_expr_ty);
+	  infered = slice_type->get_element_type ()->clone ();
+	}
+
       return;
     }
 
@@ -1148,13 +1202,16 @@ TypeCheckExpr::visit (HIR::ArrayExpr &expr)
   HIR::Expr *capacity_expr = nullptr;
   TyTy::BaseType *element_type = nullptr;
   TyTy::BaseType *capacity_type = nullptr;
+
   switch (elements.get_array_expr_type ())
     {
     case HIR::ArrayElems::ArrayExprType::COPIED:
       {
 	HIR::ArrayElemsCopied &elems
 	  = static_cast<HIR::ArrayElemsCopied &> (elements);
+	context->push_const_context ();
 	element_type = TypeCheckExpr::Resolve (elems.get_elem_to_copy ());
+	context->pop_const_context ();
 
 	auto capacity_expr_ty
 	  = TypeCheckExpr::Resolve (elems.get_num_copies_expr ());
@@ -1181,18 +1238,23 @@ TypeCheckExpr::visit (HIR::ArrayExpr &expr)
       {
 	HIR::ArrayElemsValues &elems
 	  = static_cast<HIR::ArrayElemsValues &> (elements);
-
+	context->push_const_context ();
 	std::vector<TyTy::BaseType *> types;
 	for (auto &elem : elems.get_values ())
 	  {
-	    types.push_back (TypeCheckExpr::Resolve (*elem));
+	    auto elem_ty = TypeCheckExpr::Resolve (*elem);
+	    types.push_back (elem_ty);
 	  }
+	context->pop_const_context ();
 
 	// this is a LUB
 	element_type
 	  = TyTy::TyVar::get_implicit_infer_var (expr.get_locus ()).get_tyty ();
 	for (auto &type : types)
 	  {
+	    if (type->is<TyTy::ErrorType> ())
+	      return;
+
 	    element_type
 	      = unify_site (expr.get_mappings ().get_hirid (),
 			    TyTy::TyWithLocation (element_type),
@@ -1200,7 +1262,12 @@ TypeCheckExpr::visit (HIR::ArrayExpr &expr)
 			    expr.get_locus ());
 	  }
 
-	auto crate_num = mappings.get_current_crate ();
+	// a failed unify leaves the shared error node here, whose ref
+	// isn't in the context
+	if (element_type->is<TyTy::ErrorType> ())
+	  return;
+
+	auto crate_num = mappings.crate.get_current_crate ();
 	Analysis::NodeMapping mapping (crate_num, UNKNOWN_NODEID,
 				       mappings.get_next_hir_id (crate_num),
 				       UNKNOWN_LOCAL_DEFID);
@@ -1858,6 +1925,22 @@ TypeCheckExpr::visit (HIR::MatchExpr &expr)
 	  continue;
 	}
 
+      // the guard is a bool condition evaluated with the bindings of the
+      // pattern in scope
+      if (kase_arm.has_match_arm_guard ())
+	{
+	  TyTy::BaseType *bool_ty = nullptr;
+	  bool ok = context->lookup_builtin ("bool", &bool_ty);
+	  rust_assert (ok);
+
+	  HIR::Expr &guard = kase_arm.get_guard_expr ();
+	  TyTy::BaseType *guard_ty = TypeCheckExpr::Resolve (guard);
+	  unify_site (guard.get_mappings ().get_hirid (),
+		      TyTy::TyWithLocation (bool_ty),
+		      TyTy::TyWithLocation (guard_ty, guard.get_locus ()),
+		      guard.get_locus ());
+	}
+
       // check the kase type
       TyTy::BaseType *kase_block_ty = TypeCheckExpr::Resolve (kase.get_expr ());
       kase_block_tys.push_back (kase_block_ty);
@@ -1969,16 +2052,8 @@ TypeCheckExpr::visit (HIR::ClosureExpr &expr)
 
   LangItem::Kind lang_item_type = LangItem::Kind::FN_ONCE;
 
-  auto lang_item_defined = mappings.lookup_lang_item (lang_item_type);
-  if (!lang_item_defined)
-    {
-      // FIXME
-      // we need to have a unified way or error'ing when we are missing lang
-      // items that is useful
-      rust_fatal_error (expr.get_locus (), "unable to find lang item: %qs",
-			LangItem::ToString (lang_item_type).c_str ());
-    }
-  DefId &respective_lang_item_id = lang_item_defined.value ();
+  DefId respective_lang_item_id
+    = mappings.get_lang_item (lang_item_type, expr.get_locus ());
 
   // these lang items are always traits
   HIR::Item *item = mappings.lookup_defid (respective_lang_item_id).value ();
@@ -1996,7 +2071,7 @@ TypeCheckExpr::visit (HIR::ClosureExpr &expr)
 
   // lets generate an implicit Type so that it resolves to the implict tuple
   // type we have created
-  auto crate_num = mappings.get_current_crate ();
+  auto crate_num = mappings.crate.get_current_crate ();
   Analysis::NodeMapping mapping (crate_num, expr.get_mappings ().get_nodeid (),
 				 implicit_args_id, UNKNOWN_LOCAL_DEFID);
   HIR::TupleType *implicit_tuple
@@ -2011,14 +2086,15 @@ TypeCheckExpr::visit (HIR::ClosureExpr &expr)
   predicate.apply_generic_arguments (&args, false, false);
 
   // finally inherit the trait bound
-  infered->inherit_bounds ({predicate});
+  infered->inherit_bound (predicate);
 }
 
 bool
 TypeCheckExpr::resolve_operator_overload (
   LangItem::Kind lang_item_type, HIR::OperatorExprMeta expr,
   TyTy::BaseType *lhs, TyTy::BaseType *rhs,
-  HIR::PathIdentSegment specified_segment)
+  HIR::PathIdentSegment specified_segment, bool allow_defer,
+  TyTy::BaseType *result_type, TyTy::BaseType *probe_lhs)
 {
   // look up lang item for arithmetic type
   std::string associated_item_name = LangItem::ToString (lang_item_type);
@@ -2035,8 +2111,6 @@ TypeCheckExpr::resolve_operator_overload (
   HIR::Item *def_item = def_lookup.value ();
   rust_assert (def_item->get_item_kind () == HIR::Item::ItemKind::Trait);
   HIR::Trait &trait = *static_cast<HIR::Trait *> (def_item);
-  TraitReference *defid_trait_reference = TraitResolver::Resolve (trait);
-  rust_assert (!defid_trait_reference->is_error ());
 
   // we might be in a static or const context and unknown is fine
   TypeCheckContextItem current_context = TypeCheckContextItem::get_error ();
@@ -2048,7 +2122,9 @@ TypeCheckExpr::resolve_operator_overload (
   auto segment = specified_segment.is_error ()
 		   ? HIR::PathIdentSegment (associated_item_name)
 		   : specified_segment;
-  auto candidates = MethodResolver::Probe (lhs, segment);
+  TyTy::BaseType *method_receiver = probe_lhs == nullptr ? lhs : probe_lhs;
+  auto candidates
+    = MethodResolver::Probe (method_receiver, segment, false, &trait);
 
   // remove any recursive candidates
   std::set<MethodCandidate> resolved_candidates;
@@ -2059,6 +2135,12 @@ TypeCheckExpr::resolve_operator_overload (
 
       const TyTy::FnType &fn
 	= *static_cast<const TyTy::FnType *> (candidate_type);
+
+      if (probe_lhs != nullptr
+	  && !types_compatable (TyTy::TyWithLocation (fn.get_self_type ()),
+				TyTy::TyWithLocation (probe_lhs),
+				UNDEF_LOCATION, false /* emit_errors */))
+	continue;
 
       DefId current_fn_defid = current_context.get_defid ();
       bool recursive_candidated = fn.get_id () == current_fn_defid;
@@ -2072,7 +2154,8 @@ TypeCheckExpr::resolve_operator_overload (
   if (rhs != nullptr)
     select_args = {rhs};
   auto selected_candidates
-    = MethodResolver::Select (resolved_candidates, lhs, select_args);
+    = MethodResolver::Select (resolved_candidates, method_receiver, select_args,
+			      result_type);
 
   bool have_implementation_for_lang_item = selected_candidates.size () > 0;
   if (!have_implementation_for_lang_item)
@@ -2080,53 +2163,33 @@ TypeCheckExpr::resolve_operator_overload (
 
   if (selected_candidates.size () > 1)
     {
-      auto infer
-	= TyTy::TyVar::get_implicit_infer_var (expr.get_locus ()).get_tyty ();
-      auto trait_subst = defid_trait_reference->get_trait_substs ();
-      rust_assert (trait_subst.size () > 0);
+      if (!allow_defer)
+	return false;
 
-      TyTy::TypeBoundPredicate pred (respective_lang_item_id, trait_subst,
-				     BoundPolarity::RegularBound,
-				     expr.get_locus ());
-
-      std::vector<TyTy::SubstitutionArg> mappings;
-      auto &self_param_mapping = trait_subst[0];
-      mappings.emplace_back (&self_param_mapping, lhs);
-
-      if (rhs != nullptr)
-	{
-	  rust_assert (trait_subst.size () == 2);
-	  auto &rhs_param_mapping = trait_subst[1];
-	  mappings.emplace_back (&rhs_param_mapping, lhs);
-	}
-
-      std::map<std::string, TyTy::BaseType *> binding_args;
-      binding_args["Output"] = infer;
-
-      TyTy::SubstitutionArgumentMappings arg_mappings (mappings, binding_args,
-						       TyTy::RegionParamList (
-							 trait_subst.size ()),
-						       expr.get_locus ());
-      pred.apply_argument_mappings (arg_mappings, false);
-
-      infer->inherit_bounds ({pred});
+      TyTy::TyVar result_type
+	= TyTy::TyVar::get_implicit_infer_var (expr.get_locus ());
+      TyTy::BaseType *result_tyty = result_type.get_tyty ();
+      rust_assert (result_tyty != nullptr);
+      rust_debug ("deferring operator expr=%u result-ref=%u result-ty-ref=%u "
+		  "lhs-ref=%u rhs-ref=%u",
+		  expr.get_mappings ().get_hirid (), result_type.get_ref (),
+		  result_tyty->get_ty_ref (), lhs->get_ref (),
+		  rhs == nullptr ? UNKNOWN_HIRID : rhs->get_ref ());
       DeferredOpOverload defer (expr.get_mappings ().get_hirid (),
-				lang_item_type, specified_segment, pred, expr);
+				lang_item_type, specified_segment, expr,
+				result_type);
       context->insert_deferred_operator_overload (std::move (defer));
 
-      if (rhs != nullptr)
-	lhs = unify_site (expr.get_mappings ().get_hirid (),
-			  TyTy::TyWithLocation (lhs),
-			  TyTy::TyWithLocation (rhs), expr.get_locus ());
-
-      infered = unify_site (expr.get_mappings ().get_hirid (),
-			    TyTy::TyWithLocation (lhs),
-			    TyTy::TyWithLocation (infer), expr.get_locus ());
+      infered = result_tyty;
       return true;
     }
 
   // Get the adjusted self
   MethodCandidate candidate = *selected_candidates.begin ();
+  if (probe_lhs != nullptr)
+    candidate.adjustments.insert (
+      candidate.adjustments.begin (),
+      Adjustment (Adjustment::AdjustmentType::IMM_REF, lhs, probe_lhs));
   Adjuster adj (lhs);
   TyTy::BaseType *adjusted_self = adj.adjust_type (candidate.adjustments);
 
@@ -2411,8 +2474,9 @@ TypeCheckExpr::resolve_fn_trait_call (HIR::CallExpr &expr,
 
   // crate implicit tuple
   HirId implicit_arg_id = mappings.get_next_hir_id ();
-  Analysis::NodeMapping mapping (mappings.get_current_crate (), UNKNOWN_NODEID,
-				 implicit_arg_id, UNKNOWN_LOCAL_DEFID);
+  Analysis::NodeMapping mapping (mappings.crate.get_current_crate (),
+				 UNKNOWN_NODEID, implicit_arg_id,
+				 UNKNOWN_LOCAL_DEFID);
 
   TyTy::TupleType *tuple
     = new TyTy::TupleType (implicit_arg_id, expr.get_locus (), call_args);

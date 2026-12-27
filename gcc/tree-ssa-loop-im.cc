@@ -162,7 +162,7 @@ record_loop_dependence (class loop *loop, im_mem_ref *ref,
 			dep_kind kind, dep_state state)
 {
   gcc_assert (state != dep_unknown);
-  unsigned bit = 6 * loop->num + kind * 2 + state == dep_dependent ? 1 : 0;
+  unsigned bit = 6 * loop->num + kind * 2 + (state == dep_dependent);
   bitmap_set_bit (&ref->dep_loop, bit);
 }
 
@@ -262,7 +262,7 @@ static struct
   vec<bitmap_head> all_refs_stored_in_loop;
 
   /* Cache for expanding memory addresses.  */
-  hash_map<tree, name_expansion *> *ttae_cache;
+  name_expansion_cache_t ttae_cache;
 } memory_accesses;
 
 /* Obstack for the bitmaps in the above data structures.  */
@@ -399,8 +399,8 @@ movement_possibility_1 (gimple *stmt)
       ret = MOVE_PRESERVE_EXECUTION;
       lhs = gimple_call_lhs (stmt);
     }
-  else if (is_gimple_assign (stmt))
-    lhs = gimple_assign_lhs (stmt);
+  else if (auto assign = dyn_cast<gassign *> (stmt))
+    lhs = gimple_assign_lhs (assign);
   else
     return MOVE_IMPOSSIBLE;
 
@@ -416,9 +416,9 @@ movement_possibility_1 (gimple *stmt)
     {
       auto code = gimple_assign_rhs_code (stmt);
       tree type = TREE_TYPE (gimple_assign_rhs1 (stmt));
-      /* For shifts and rotates and possibly out-of-bound shift operands
-	 we currently cannot rewrite them into something unconditionally
-	 well-defined.  */
+      /* A shift or rotate by a possibly out-of-bound count moves only where
+	 rewrite_to_defined_unconditional can reduce the count, and not at
+	 all when optimizing for size.  */
       if ((code == LSHIFT_EXPR
 	   || code == RSHIFT_EXPR
 	   || code == LROTATE_EXPR
@@ -426,7 +426,9 @@ movement_possibility_1 (gimple *stmt)
 	  && (TREE_CODE (gimple_assign_rhs2 (stmt)) != INTEGER_CST
 	      /* We cannot use ranges at 'stmt' here.  */
 	      || wi::geu_p (wi::to_wide (gimple_assign_rhs2 (stmt)),
-			    element_precision (type))))
+			    element_precision (type)))
+	  && (!gimple_needing_rewrite_undefined (stmt, true)
+	      || optimize_loop_for_size_p (loop_containing_stmt (stmt))))
 	ret = MOVE_PRESERVE_EXECUTION;
     }
 
@@ -644,10 +646,11 @@ stmt_cost (gimple *stmt)
   if (gimple_references_memory_p (stmt))
     return LIM_EXPENSIVE;
 
-  if (gimple_code (stmt) != GIMPLE_ASSIGN)
+  auto assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return 1;
 
-  enum tree_code code = gimple_assign_rhs_code (stmt);
+  enum tree_code code = gimple_assign_rhs_code (assign);
   switch (code)
     {
     case MULT_EXPR:
@@ -684,7 +687,7 @@ stmt_cost (gimple *stmt)
     case CONSTRUCTOR:
       /* Make vector construction cost proportional to the number
          of elements.  */
-      return CONSTRUCTOR_NELTS (gimple_assign_rhs1 (stmt));
+      return CONSTRUCTOR_NELTS (gimple_assign_rhs1 (assign));
 
     case SSA_NAME:
     case PAREN_EXPR:
@@ -778,6 +781,27 @@ extract_true_false_args_from_phi (basic_block dom, gphi *phi,
     *false_arg_p = PHI_ARG_DEF (phi, fe->dest_idx);
 
   return true;
+}
+
+/* Return true if STMT is a shift or rotate whose count would have to be
+   masked when moved out of LOOP, because STMT is not always executed
+   when LOOP is entered.  An out-of-range constant count folds instead.  */
+
+static bool
+shift_needs_mask_p (gimple *stmt, class loop *loop)
+{
+  if (!is_gimple_assign (stmt)
+      || !gimple_needing_rewrite_undefined (stmt, true))
+    return false;
+  enum tree_code code = gimple_assign_rhs_code (stmt);
+  if ((code != LSHIFT_EXPR
+       && code != RSHIFT_EXPR
+       && code != LROTATE_EXPR
+       && code != RROTATE_EXPR)
+      || TREE_CODE (gimple_assign_rhs2 (stmt)) == INTEGER_CST)
+    return false;
+  class loop *always = get_lim_data (stmt)->always_executed_in;
+  return !always || !(always == loop || flow_loop_nested_p (always, loop));
 }
 
 /* Determine the outermost loop to that it is possible to hoist a statement
@@ -929,7 +953,11 @@ determine_max_movement (gimple *stmt, bool must_preserve_exec)
 	return false;
     }
 
-  lim_data->cost += stmt_cost (stmt);
+  /* A shift that needs its count masked is not worth moving on its own.  */
+  unsigned cost = stmt_cost (stmt);
+  if (cost >= LIM_EXPENSIVE && shift_needs_mask_p (stmt, lim_data->max_loop))
+    cost = 1;
+  lim_data->cost += cost;
 
   return true;
 }
@@ -1024,7 +1052,7 @@ static gimple *
 rewrite_bittest (gimple_stmt_iterator *bsi)
 {
   gassign *stmt;
-  gimple *stmt1;
+  gassign *stmt1;
   gassign *stmt2;
   gimple *use_stmt;
   gcond *cond_stmt;
@@ -1048,8 +1076,8 @@ rewrite_bittest (gimple_stmt_iterator *bsi)
     return stmt;
 
   /* Get at the operands of the shift.  The rhs is TMP1 & 1.  */
-  stmt1 = SSA_NAME_DEF_STMT (gimple_assign_rhs1 (stmt));
-  if (gimple_code (stmt1) != GIMPLE_ASSIGN)
+  stmt1 = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (gimple_assign_rhs1 (stmt)));
+  if (!stmt1)
     return stmt;
 
   /* There is a conversion in between possibly inserted by fold.  */
@@ -1059,8 +1087,8 @@ rewrite_bittest (gimple_stmt_iterator *bsi)
       if (TREE_CODE (t) != SSA_NAME
 	  || !has_single_use (t))
 	return stmt;
-      stmt1 = SSA_NAME_DEF_STMT (t);
-      if (gimple_code (stmt1) != GIMPLE_ASSIGN)
+      stmt1 = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (t));
+      if (!stmt1)
 	return stmt;
     }
 
@@ -1427,7 +1455,7 @@ move_computations_worker (basic_block bb)
          when the target loop header is executed and the stmt may
 	 invoke undefined integer or pointer overflow rewrite it to
 	 unsigned arithmetic.  */
-      if (gimple_needing_rewrite_undefined (stmt)
+      if (gimple_needing_rewrite_undefined (stmt, true)
 	  && (!ALWAYS_EXECUTED_IN (bb)
 	      || !(ALWAYS_EXECUTED_IN (bb) == level
 		   || flow_loop_nested_p (ALWAYS_EXECUTED_IN (bb), level))))
@@ -1716,10 +1744,7 @@ gather_mem_refs_stmt (class loop *loop, gimple *stmt)
 		 a canonical ref which is a bare MEM_REF.  */
 	      if (TREE_CODE (*mem) == MEM_REF
 		  || TREE_CODE (*mem) == TARGET_MEM_REF)
-		{
-		  (*slot)->mem.ref = *mem;
-		  (*slot)->mem.base_alias_set = ao_ref_base_alias_set (&aor);
-		}
+		(*slot)->mem = aor;
 	      else
 		{
 		  tree ref_alias_type = reference_alias_ptr_type (*mem);
@@ -1734,6 +1759,8 @@ gather_mem_refs_stmt (class loop *loop, gimple *stmt)
 				   build_int_cst (ref_alias_type, mem_off));
 		  if ((*slot)->mem.volatile_p)
 		    TREE_THIS_VOLATILE (new_ref) = 1;
+		  if (reverse_storage_order_for_component_p (*mem))
+		    REF_REVERSE_STORAGE_ORDER (new_ref) = 1;
 		  (*slot)->mem.ref = new_ref;
 		  /* Make sure the recorded base and offset are consistent
 		     with the newly built ref.  */
@@ -1896,7 +1923,7 @@ analyze_memory_references (bool store_motion)
 
 static bool
 mem_refs_may_alias_p (im_mem_ref *mem1, im_mem_ref *mem2,
-		      hash_map<tree, name_expansion *> **ttae_cache,
+		      name_expansion_cache_t *ttae_cache,
 		      bool tbaa_p)
 {
   gcc_checking_assert (mem1->mem.ref != error_mark_node
@@ -3351,6 +3378,8 @@ ref_in_loop_hot_body::operator () (mem_ref_loc *loc)
 static bool
 can_sm_ref_p (class loop *loop, im_mem_ref *ref)
 {
+  bool store_could_trap;
+
   /* Can't hoist unanalyzable refs.  */
   if (!MEM_ANALYZABLE (ref))
     return false;
@@ -3365,12 +3394,18 @@ can_sm_ref_p (class loop *loop, im_mem_ref *ref)
       || !for_each_index (&ref->mem.ref, may_move_till, loop))
     return false;
 
-  /* If it can throw fail, we do not properly update EH info.  */
-  if (tree_could_throw_p (ref->mem.ref))
+  store_could_trap = lhs_could_trap_p (ref->mem.ref);
+
+  /* Do not move a load or store that can throw.  Store motion does not
+     update EH information.  */
+  if (tree_could_throw_p (ref->mem.ref)
+      || (flag_exceptions
+	  && cfun->can_throw_non_call_exceptions
+	  && store_could_trap))
     return false;
 
-  /* If the store can trap, it must be always executed in LOOP.  */
-  if (lhs_could_trap_p (ref->mem.ref)
+  /* If a store can trap, it must be always executed in LOOP.  */
+  if (store_could_trap
       /* ???  We can at least use false here, allowing loads?  We
 	 are forcing conditional stores if the ref is not always
 	 stored to later anyway.  So this would only guard

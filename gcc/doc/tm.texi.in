@@ -1985,18 +1985,10 @@ stack.
 Currently, GCC can only handle one group of stack-like registers, and
 they must be consecutively numbered.  Furthermore, the existing
 support for stack-like registers is specific to the 80387 floating
-point coprocessor.  If you have a new architecture that uses
-stack-like registers, you will need to do substantial work on
-@file{reg-stack.cc} and write your machine description to cooperate
-with it, as well as defining these macros.
+point coprocessor.
 
 @defmac STACK_REGS
 Define this if the machine has any stack-like registers.
-@end defmac
-
-@defmac STACK_REG_COVER_CLASS
-This is a cover class containing the stack registers.  Define this if
-the machine has any stack-like registers.
 @end defmac
 
 @defmac FIRST_STACK_REG
@@ -2135,6 +2127,9 @@ register.
 A macro whose definition is the name of the class to which a valid
 base register must belong.  A base register is one used in an address
 which is the register value plus a displacement.
+
+This macro is obsolete, new ports should use the target hook
+@code{TARGET_BASE_REG_CLASS} instead.
 @end defmac
 
 @defmac MODE_BASE_REG_CLASS (@var{mode})
@@ -2142,6 +2137,9 @@ This is a variation of the @code{BASE_REG_CLASS} macro which allows
 the selection of a base register in a mode dependent manner.  If
 @var{mode} is VOIDmode then it should return the same value as
 @code{BASE_REG_CLASS}.
+
+This macro is obsolete, new ports should use the target hook
+@code{TARGET_BASE_REG_CLASS} instead.
 @end defmac
 
 @defmac MODE_BASE_REG_REG_CLASS (@var{mode})
@@ -2149,6 +2147,9 @@ A C expression whose value is the register class to which a valid
 base register must belong in order to be used in a base plus index
 register address.  You should define this macro if base plus index
 addresses have different requirements than other base register uses.
+
+This macro is obsolete, new ports should use the target hook
+@code{TARGET_BASE_REG_CLASS} instead.
 @end defmac
 
 @defmac MODE_CODE_BASE_REG_CLASS (@var{mode}, @var{address_space}, @var{outer_code}, @var{index_code})
@@ -2160,16 +2161,12 @@ the code of the immediately enclosing expression (@code{MEM} for the top level
 of an address, @code{ADDRESS} for something that occurs in an
 @code{address_operand}).  @var{index_code} is the code of the corresponding
 index expression if @var{outer_code} is @code{PLUS}; @code{SCRATCH} otherwise.
+
+This macro is obsolete, new ports should use the target hook
+@code{TARGET_BASE_REG_CLASS} instead.
 @end defmac
 
-@defmac INSN_BASE_REG_CLASS (@var{insn})
-A C expression whose value is the register class to which a valid
-base register for a specified @var{insn} must belong. This macro is
-used when some backend insns may have limited usage of base register
-compared with other insns. If you define this macro, the compiler will
-use it instead of all other defined macros that relate to
-BASE_REG_CLASS.
-@end defmac
+@hook TARGET_BASE_REG_CLASS
 
 @defmac INDEX_REG_CLASS
 A macro whose definition is the name of the class to which a valid
@@ -2411,6 +2408,8 @@ in the reload pass.
 @hook TARGET_CAN_CHANGE_MODE_CLASS
 
 @hook TARGET_IRA_CHANGE_PSEUDO_ALLOCNO_CLASS
+
+@hook TARGET_IRA_LOOP_REGION_FLATTEN_COST
 
 @hook TARGET_LRA_P
 
@@ -6353,6 +6352,22 @@ the @samp{%} specification that was used to request printing of the
 operand.  If the specification was just @samp{%@var{digit}} then
 @var{code} is 0; if the specification was @samp{%@var{ltr}
 @var{digit}} then @var{code} is the ASCII code for @var{ltr}.
+If the specification used the multi-character form
+@samp{%[@var{name}:@var{digit}]}, then @var{code} is the value
+returned by @code{TARGET_PRINT_OPERAND_MODIFIER}.
+User @code{asm} statements can combine this form with symbolic operand names
+by writing @samp{%[@var{name}:@var{asmSymbolicName}]}.  The front end
+resolves the symbolic operand name before final output, so the
+@code{PRINT_OPERAND} implementation still sees the same @var{code} as it
+would for @samp{%[@var{name}:@var{digit}]}.
+
+@findex output_operand_modifier_operand
+For @samp{%[@var{name}:@var{n},@var{m}]}, use
+@code{output_operand_modifier_operand (@var{code}, @var{i})} to access
+operand @var{i} in the list, counting from zero, using the @var{code}
+passed to @code{PRINT_OPERAND}.  It resolves @code{SUBREG}s and records
+symbol references as @code{output_operand} does.  It returns null if the
+position is absent.
 
 @findex reg_names
 If @var{x} is a register, this macro should print the register's name.
@@ -6365,6 +6380,8 @@ When the machine description has a specification @samp{%@var{punct}}
 with a null pointer for @var{x} and the punctuation character for
 @var{code}.
 @end defmac
+
+@hook TARGET_PRINT_OPERAND_MODIFIER
 
 @defmac PRINT_OPERAND_PUNCT_VALID_P (@var{code})
 A C expression which evaluates to true if @var{code} is a valid
@@ -6547,6 +6564,10 @@ of the preceding label.
 If this macro is not defined, nothing special is output at the end of
 the jump-table.
 @end defmac
+
+@hook TARGET_ASM_JUMP_TABLE_BASE
+
+@hook TARGET_CAN_SHARE_JUMP_TABLE_P
 
 @hook TARGET_ASM_POST_CFI_STARTPROC
 
@@ -8004,6 +8025,8 @@ lists.
 @hook TARGET_HAVE_CONDITIONAL_EXECUTION
 
 @hook TARGET_GEN_CCMP_FIRST
+
+@hook TARGET_CCMP_FIRST_PREFERENCE
 
 @hook TARGET_GEN_CCMP_NEXT
 

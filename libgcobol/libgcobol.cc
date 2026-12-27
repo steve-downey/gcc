@@ -8,7 +8,6 @@
  * * Redistributions of source code must retain the above copyright
  *   notice, this list of conditions and the following disclaimer.
  * * Redistributions in binary form must reproduce the above
- * * Redistributions in binary form must reproduce the above
  *   copyright notice, this list of conditions and the following disclaimer
  *   in the documentation and/or other materials provided with the
  *   distribution.
@@ -60,6 +59,7 @@
 
 #include "config.h"
 #include "libgcobol-fp.h"
+#include "perform-stack.h"
 
 #include "ec.h"
 #include "common-defs.h"
@@ -67,6 +67,7 @@
 #include "gcobolio.h"
 #include "cobol-endian.h"
 #include "libgcobol.h"
+#include "literal-call-descriptor.h"
 #include "gfileio.h"
 #include "charmaps.h"
 #include "valconv.h"
@@ -81,6 +82,76 @@
 
 #define NO_RDIGITS (0)
 
+/*  How to use symbol versioning.
+    (Disclaimer:  As of this writing, I have gotten this far looking at
+    documentation.  The .map files seem to work; I haven't yet tried to
+    incorporate altered versions of existing functions.)
+
+    Imagine we discover a bug in __gg__acos(), but it is a bug that somebody
+    is counting on.  That's kind of absurd, but ride with me, here.
+
+    We want to create a second version of __gg__acos() for GCC17.2 that will
+    become the default in libgcobol.so going forward.  But we need the library
+    to continue to support the one released with GCC17.1 because people are
+    still using the older compiler, or running executables created with the
+    older compiler, even in the face up updating their libgcobol.so file.
+
+    The process:
+
+    Rename the __gg__acos() routine to __gg__acos_17_1().  The contents of that
+    routine must stay functionally the same, for ever and ever.
+
+    Write the new __gg__acos_17_2() routine.
+
+    The libgcobol/libgcobol.map file needs to be modified as well:
+
+        GCOBOL_17.1
+          {
+          global:
+            // The entire list, including __gg__acos, is left alone
+
+          local:
+            *;
+          };
+
+        GCOBOL_17.2
+          {
+          global:
+            __gg__acos;
+          } GCOBOL_17.1;
+
+    There are two ways of routing the symbol versions in the source code.
+
+    First method:
+
+    Add the following directives at file scope in the .cc file that contains
+    __gg__acos_17_1() and __gg__acos_17_1():
+
+        __asm__(".symver __gg__acos_17_1,__gg__acos@GCOBOL_17.1");
+        __asm__(".symver __gg__acos_17_2,__gg__acos@@GCOBOL_17.2");
+
+    Second method:
+
+        extern "C" void
+        __attribute__((symver("__gg__acos@GCOBOL_17.1")))
+        __gg__acos_17_1()
+          {
+          // Preserved implementation.
+          }
+
+        extern "C" void
+        __attribute__((symver("__gg__acos@@GCOBOL_17.2")))
+        __gg__acos_17_2()
+          {
+          // New implementation.
+          }
+
+    In either case, those specify that somebody trying to link to
+    __gg__acos@GCOBOL_17.1 will actually link to __gg__acos_17_1().  The @@
+    in __gg__acos@@GCOBOL_17.2 means that somebody linking to __gg__acos()
+    will actually be linked to __gg__acos_17_2().
+
+    And that's supposedly how symbol versioning works.   */
 
 static inline char *
 as_chars(unsigned char *p)
@@ -182,7 +253,7 @@ strfromf64 (char *s, size_t n, const char *f, double v)
 #endif
 
 // Enable Declarative tracing via "match_declarative" environment variable.
-#if defined(MATCH_DECLARATIVE) || true
+#if defined(MATCH_DECLARATIVE)
 # undef  MATCH_DECLARATIVE
 # define MATCH_DECLARATIVE getenv("match_declarative")
 #else
@@ -503,7 +574,7 @@ struct program_state
   int rt_quote_character;
   int rt_low_value_character;
   int rt_high_value_character;
-  std::vector<std::string> rt_currency_signs;
+  currency_state *rt_currency_signs;
   const unsigned short *rt_collation;  // Points to a table of 256 values;
   cbl_encoding_t rt_display_encoding;
   cbl_encoding_t rt_national_encoding;
@@ -511,7 +582,7 @@ struct program_state
   cbl_char_t rt_working_init;
   cbl_char_t rt_local_init;
 
-  program_state() : rt_currency_signs(256)
+  program_state() : rt_currency_signs(nullptr)
     {
     // IBM defaults to the \" QUOTE compiler option.  quote_character must
     // be set to \' when the APOST compiler option is in effect
@@ -631,7 +702,8 @@ initialize_program_state()
   console_init();
   program_state initial_value = {};
   program_states.push_back(initial_value);
-  __gg__currency_signs = program_states.back().rt_currency_signs;
+  __gg__currency_sign_init();
+  program_states.back().rt_currency_signs = __gg__active_currency_state;
   }
 
 extern "C"
@@ -645,9 +717,11 @@ extern "C"
 void
 __gg__push_program_state()
   {
+  // Save the immutable state by pointer, without copying its strings or view.
+  program_states.back().rt_currency_signs = __gg__active_currency_state;
   // Duplicate the state at the back of the stack
   program_states.push_back(program_states.back());
-  __gg__currency_signs = program_states.back().rt_currency_signs;
+  __gg__activate_currency_state(program_states.back().rt_currency_signs);
   }
 
 extern "C"
@@ -662,7 +736,7 @@ __gg__pop_program_state()
   __gg__high_value_character = program_states.back().rt_high_value_character ;
   __gg__display_encoding     = program_states.back().rt_display_encoding     ;
   __gg__national_encoding    = program_states.back().rt_national_encoding    ;
-  __gg__currency_signs       = program_states.back().rt_currency_signs       ;
+  __gg__activate_currency_state(program_states.back().rt_currency_signs);
   __gg__working_init         = program_states.back().rt_working_init         ;
   __gg__local_init           = program_states.back().rt_local_init           ;
 
@@ -1639,168 +1713,6 @@ binary_to_native_binary(void      *dest,
   }
 
 static __int128
-int128_to_int128_rounded( cbl_round_t rounded,
-                          __int128    value,
-                          __int128    factor,
-                          __int128    remainder,
-                          int        *compute_error)
-  {
-  // value is signed, and is scaled to the target
-  GCOB_FP128 fpart = ((GCOB_FP128)remainder) / ((GCOB_FP128)factor);
-  __int128 retval = value;
-
-  if(rounded == nearest_even_e
-     && fpart != GCOB_FP128_LITERAL (-0.5)
-     && fpart != GCOB_FP128_LITERAL (0.5))
-    {
-    // "bankers rounding" has been requested.
-    //
-    // Since the fraction is not 0.5, this is an ordinary rounding
-    // problem
-    rounded =  nearest_away_from_zero_e;
-    }
-
-  switch(rounded)
-    {
-    case truncation_e:
-      break;
-
-    case nearest_away_from_zero_e:
-      {
-      // This is ordinary rounding, like you learned in grade school
-      // 0.0 through 0.4 becomes 0
-      // 0.5 through 0.9 becomes 1
-      if( value < 0 )
-        {
-        if( fpart <= GCOB_FP128_LITERAL(-0.5) )
-          {
-          retval -= 1;
-          }
-        }
-      else
-        {
-        if( fpart >= GCOB_FP128_LITERAL(0.5) )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case away_from_zero_e:
-      {
-      // zero stays zero, otherwise head for the next number away from zero
-      if( value < 0 )
-        {
-        if( fpart != 0 )
-          {
-          retval -= 1;
-          }
-        }
-      else
-        {
-        if( fpart != 0 )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case nearest_toward_zero_e:
-      {
-      // 0.0 through 0.5 becomes 0
-      // 0.6 through 0.9 becomes 1
-      if( value < 0 )
-        {
-        if( fpart < GCOB_FP128_LITERAL(-0.5) )
-          {
-          retval -= 1;
-          }
-        }
-      else
-        {
-        if( fpart > GCOB_FP128_LITERAL(0.5) )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case toward_greater_e:
-      {
-      if( value > 0 )
-        {
-        if( fpart != 0 )
-          {
-          retval += 1;
-          }
-        }
-      break;
-      }
-
-    case toward_lesser_e:
-      {
-      if( value < 0 )
-        {
-        if(fpart != 0)
-          {
-          retval -= 1;
-          }
-        }
-      break;
-      }
-
-    case nearest_even_e:
-      {
-      // This is "banker's rounding"
-      // 3.4 -> 3.0
-      // 3.5 -> 4.0
-      // 3.6 -> 4.0
-
-      // 4.4 -> 4.0
-      // 4.5 -> 4.0
-      // 4.6 -> 5.0
-
-     // We know that the fractional part is 0.5 or -0.5, and we know that
-     // we want 3 to become 4 and for 4 to stay 4.
-
-    if( value < 0 )
-      {
-      if( retval & 1 )
-        {
-        retval -= 1;
-        }
-      }
-    else
-      {
-      if( retval & 1 )
-        {
-        retval += 1;
-        }
-      }
-      break;
-      }
-
-    case prohibited_e:
-      {
-      if( fpart != 0 )
-        {
-        *compute_error |= compute_error_truncate;
-        }
-
-      break;
-      }
-
-    default:
-      abort();
-      break;
-    }
-  return retval;
-  }
-
-static __int128
 f128_to_i128_rounded( cbl_round_t rounded,
                     GCOB_FP128   value,
                     int        *compute_error)
@@ -2066,7 +1978,6 @@ int128_to_field(cblc_field_t   *var,
         // to hold the value we've been given:
         target_rdigits = source_rdigits;
         var->rdigits = target_rdigits;
-        var->digits = MAX_FIXED_POINT_DIGITS;
         }
       else if( var->attr & scaled_e )
         {
@@ -2114,7 +2025,7 @@ int128_to_field(cblc_field_t   *var,
         {
         // The source (value), has fewer rdigits than the target (var)
 
-        // Multiply value by ten until the source_rdigits matches the
+        // Multiply value by a power of ten so that source_rdigits matches the
         // target_rdigits.  No rounding will be necessary
         value *= __gg__power_of_ten(target_rdigits - source_rdigits);
         source_rdigits = target_rdigits;
@@ -2127,15 +2038,11 @@ int128_to_field(cblc_field_t   *var,
         // Extract those extra digits; we'll need them for rounding:
         __int128 factor = __gg__power_of_ten(source_rdigits - target_rdigits);
 
-        __int128 remainder = value % factor;
-        value /= factor;
         source_rdigits = target_rdigits;
-
-        value = int128_to_int128_rounded( rounded,
-                                          value,
-                                          factor,
-                                          remainder,
-                                          compute_error);
+        value = __gg__int128_to_int128_rounded( rounded,
+                                                value,
+                                                factor,
+                                                compute_error);
         }
 
       // The documentation for ROUNDED MODE PHOHIBITED says that if the value
@@ -2151,7 +2058,7 @@ int128_to_field(cblc_field_t   *var,
         // Value is now scaled to the target's target_rdigits
         bool size_error = false;
 
-        bool is_negative = value < 0 ;
+        bool is_negative = var->type != FldPointer && value < 0 ;
 
         if( !(var->attr & signable_e) && is_negative )
           {
@@ -2305,12 +2212,10 @@ int128_to_field(cblc_field_t   *var,
               ach[var->digits] = NULLCH;
 
               // Convert that string according to the PICTURE clause
-              size_error |= __gg__string_to_numeric_edited(
-                                 as_chars( location),
-                                ach,
-                                target_rdigits,
-                                is_negative,
-                                var->picture);
+              __gg__string_to_numeric_edited(as_chars(location),
+                                             ach,
+                                             is_negative,
+                                             var->picture);
               size_t outlength;
               const char *converted = __gg__iconverter(
                                      DEFAULT_SOURCE_ENCODING,
@@ -2448,9 +2353,40 @@ int128_to_field(cblc_field_t   *var,
           *compute_error |= size_error ? compute_error_truncate : 0;
           }
         }
-      }
       break;
+      }
     }
+  }
+
+extern "C"
+int
+__gg__int128_to_ascii_numeric_display(const cblc_field_t  *var,
+                                      unsigned char       *location,
+                                      __int128             value)
+  {
+  bool size_error = false;
+  if( value == 0 && (var->attr & blank_zero_e) )
+    {
+    memset(location, ascii_space, var->capacity);
+    }
+  else
+    {
+    char ach[512];
+    bool is_negative = value < 0;
+
+    // At this point, value is scaled to the target's rdigits
+    size_error |= __gg__binary_to_string_ascii(ach,
+                                               var->digits,
+                                               value);
+    ach[var->digits] = NULLCH;
+
+    // Convert that string according to the PICTURE clause
+    __gg__string_to_numeric_edited(as_chars(location),
+                                   ach,
+                                   is_negative,
+                                   var->picture);
+    }
+  return size_error;
   }
 
 #pragma GCC diagnostic ignored "-Wformat-overflow"
@@ -2754,6 +2690,8 @@ extern "C"
 int
 __gg__setop_compare(
   const cblc_field_t *candidate_field,
+  size_t candidate_offset,
+  size_t candidate_size,
   char *domain)
   {
   // This routine is called to compare the characters of 'candidate'
@@ -2776,8 +2714,8 @@ __gg__setop_compare(
   size_t nbytes_converted;
   const char *candidate = __gg__iconverter(candidate_field->encoding,
                                             HOST_32_ENCODING,
-                                            candidate_field->data,
-                                            candidate_field->capacity,
+                                            candidate_field->data+candidate_offset,
+                                            candidate_size,
                                             &nbytes_converted);
   const char *candidate_end = candidate + nbytes_converted;
   while(candidate < candidate_end)
@@ -3286,7 +3224,7 @@ __gg__get_integer_binary_value(cblc_field_t *var)
   return retval;
   }
 
-static int
+int
 get_scaled_rdigits(const cblc_field_t *field)
   {
   int retval;
@@ -3501,7 +3439,6 @@ format_for_display_internal(char **dest,
                         + (var->attr & leading_e  ? 1 : 0);
         unsigned char *signloc;
         unsigned char *digits;
-        const unsigned char *digits_e;
         // This is the running index into our output destination.
         int index = 0;
         bool is_negative=false;
@@ -3515,7 +3452,6 @@ format_for_display_internal(char **dest,
             // not signable
             signloc  = converted;
             digits   = converted;
-            digits_e = converted + outlength;
             is_negative = false;
             break;
           case 4:
@@ -3523,7 +3459,6 @@ format_for_display_internal(char **dest,
             // internal trailing
             signloc  = converted + outlength-1;
             digits   = converted;
-            digits_e = converted + outlength;
             /*  In ascii, negative is indicated by turning bit 0x40 on.
                 In ebcdic, by turning bit 0x20 off.  In both cases, the result
                 is outside of the range '0' through '9'.  Working this way is
@@ -3611,7 +3546,6 @@ format_for_display_internal(char **dest,
             // internal leading
             signloc  = converted;
             digits   = converted;
-            digits_e = converted + outlength;
             const charmap_t *charmap_src = __gg__get_charmap(var->encoding);
             if( charmap_src->is_like_ebcdic() )
               {
@@ -3692,7 +3626,6 @@ format_for_display_internal(char **dest,
             // separate trailing
             signloc  = converted + outlength-1;
             digits   = converted;
-            digits_e = converted + outlength-1;
             switch(*signloc)
               {
               case ascii_plus:
@@ -3715,7 +3648,6 @@ format_for_display_internal(char **dest,
             // separate leading
             signloc  = converted;
             digits   = converted+1;
-            digits_e = converted + outlength;
             is_negative = *signloc == ascii_minus;
             switch(*signloc)
               {
@@ -3735,21 +3667,9 @@ format_for_display_internal(char **dest,
             break;
             }
           }
-        // We have the sign sorted out; make sure that the digits are valid:
-        unsigned char *running_location = digits;
-        while(running_location < digits_e)
-          {
-          if( *running_location < ascii_0 || *running_location > ascii_9 )
-            {
-            // An invalid digit becomes '0', and the value is flagged positive
-            *running_location = ascii_0;
-            is_negative = false;
-            }
-          running_location += 1;
-          }
 
-        // converted[] is now full of valid digits, and is_negative has been
-        // established.
+        // is_negative has been established.  Everything but the sign byte is
+        // shown verbatim.
 
         switch(signtype)
           {
@@ -3774,7 +3694,7 @@ format_for_display_internal(char **dest,
             (*dest)[index++] = is_negative ? ascii_minus : ascii_plus;
             break;
           }
-        running_location = digits;
+        const unsigned char *running_location = digits;
 
         // copy over the characters to the left of the decimal point:
         for(int i=0; i<ldigits; i++ )
@@ -6560,33 +6480,157 @@ __gg__move( cblc_field_t        *fdest,
               }
             else
               {
-              // We are moving a integer NumericDisplay to an
-              // alphanumeric.  We ignore any sign bit, and just
-              // move the characters:
+              // We are moving a integer NumericDisplay to an alphanumeric.
+              // In accordance with the specification, we skip any separate
+              // sign character.  We also turn a sign character into its
+              // positive form, and then do the move verbatim.
+              char ach_source[256];
+              memcpy(ach_source, fsource->data + source_offset, source_size);
 
-              size_t source_digits
-                = fsource->digits + ( fsource->rdigits < 0
-                                      ? -fsource->rdigits : 0) ;
+              char *source_p = ach_source;
 
-              // Pick up the absolute value of the source
-              value = __gg__int128_from_qualified_field(fsource,
-                                                        source_offset,
-                                                        source_size);
+              charmap_t *charmap_source = __gg__get_charmap(fsource->encoding);
+              int source_stride = charmap_source->stride();
+              cbl_char_t source_zero =
+                                  charmap_source->mapped_character(ascii_zero);
 
-              char ach[128];
+              int ssl =   (fsource->attr & signable_e ? 4 : 0 )
+                        + (fsource->attr & separate_e ? 2 : 0 )
+                        + (fsource->attr & leading_e  ? 1 : 0 );
+              switch(ssl)
+                {
+                case 0:
+                case 1:
+                case 2:
+                case 3:
+                  // not signable
+                  break;
+                case 4:
+                  {
+                  // signable, internal, trailing.
+                  char *signloc = source_p + source_size - source_stride;
+                  if( charmap_source->is_big_endian() && signloc)
+                    {
+                    signloc += source_stride-1;
+                    }
+                  if( charmap_source->is_like_ebcdic() )
+                    {
+                    // Turn on the "ebcdic is positive" bit.
+                    *signloc |= 0x20;
+                    }
+                  else
+                    {
+                    // Turn off the "ascii is negative" bit.
+                    *signloc &= ~0x40;
+                    }
+                  break;
+                  }
+                case 5:
+                  {
+                  // signable, internal, leading.
+                  char *signloc = source_p;
+                  if( charmap_source->is_big_endian() && signloc)
+                    {
+                    signloc += source_stride-1;
+                    }
+                  if( charmap_source->is_like_ebcdic() )
+                    {
+                    // Turn on the "ebcdic is positive" bit.
+                    *signloc |= 0x20;
+                    }
+                  else
+                    {
+                    // Turn off the "ascii is negative" bit.
+                    *signloc &= ~0x40;
+                    }
+                  break;
+                  }
+                case 6:
+                  {
+                  // signable, separate, trailing.
+                  char *signloc = source_p + source_size - source_stride;
+                  source_size -= 1;
+                  if( charmap_source->is_big_endian() && signloc)
+                    {
+                    signloc += source_stride-1;
+                    }
+                  if( charmap_source->is_like_ebcdic() )
+                    {
+                    // Turn on the "ebcdic is positive" bit.
+                    *signloc |= 0x20;
+                    }
+                  else
+                    {
+                    // Turn off the "ascii is negative" bit.
+                    *signloc &= ~0x40;
+                    }
+                  break;
+                  }
+                case 7:
+                  {
+                  // signable, separate, leading.
+                  char *signloc = source_p;
+                  source_size -= source_stride;
+                  source_p += source_stride;
+                  if( charmap_source->is_big_endian() && signloc)
+                    {
+                    signloc += source_stride-1;
+                    }
+                  if( charmap_source->is_like_ebcdic() )
+                    {
+                    // Turn on the "ebcdic is positive" bit.
+                    *signloc |= 0x20;
+                    }
+                  else
+                    {
+                    // Turn off the "ascii is negative" bit.
+                    *signloc &= ~0x40;
+                    }
+                  break;
+                  }
+                }
+              // source_p, source_size, and signloc (if any) have been
+              // adjusted.
 
-              // Convert it to the full complement of digits available
-              // from the source...but no more
-              __gg__binary_to_string_encoded(ach,
-                                             source_digits,
-                                             value,
-                                             fdest->encoding);
+
+              if( fsource->attr & scaled_e )
+                {
+                if( fsource->rdigits < 0 )
+                  {
+                  // We are dealing with 9999PPP.  We need to tack zeroes onto
+                  // the end of source_p
+                  charmap_source->memset(source_p+source_size,
+                                         source_zero,
+                                         -fsource->rdigits * source_stride);
+                  source_size += -fsource->rdigits * source_stride;
+                  }
+                else
+                  {
+                  // We are dealing with PPP999, and we need to insert zeroes
+                  // at the front of source_p:
+                  memmove(source_p + fsource->rdigits * source_stride,
+                          source_p,
+                          fsource->rdigits * source_stride);
+                  charmap_source->memset(source_p,
+                                         source_zero,
+                                         fsource->rdigits * source_stride);
+                  source_size += fsource->rdigits * source_stride;
+                  }
+                }
+
+              // We convert the source to the destination character set
+              size_t nbytes;
+              char *converted = __gg__iconverter(fsource->encoding,
+                                                 fdest->encoding,
+                                                 source_p,
+                                                 source_size,
+                                                 &nbytes);
 
               if( !(fdest->attr & rjust_e) )
                 {
-                min_length = std::min(  source_digits*stride,
+                min_length = std::min(  source_size,
                                         dest_size);
-                memmove(fdest->data + dest_offset, ach, min_length);
+                memmove(fdest->data + dest_offset, converted, min_length);
                 if( min_length < dest_size )
                   {
                   // min_length is smaller than dest_length, so we
@@ -6601,14 +6645,13 @@ __gg__move( cblc_field_t        *fdest,
                 {
                 // Destination is right-justified, so things are
                 // slightly more complex
-                if( source_digits*stride >= dest_size )
+                if( source_size >= dest_size )
                   {
                   // We need to truncate the source data on the
                   // left:
-                  memmove(
-                    fdest->data + dest_offset,
-                    ach + (source_digits*stride - dest_size),
-                    dest_size );
+                  memmove(fdest->data + dest_offset,
+                          converted + (source_size - dest_size),
+                          dest_size );
                   }
                 else
                   {
@@ -6616,12 +6659,12 @@ __gg__move( cblc_field_t        *fdest,
                   // the right side of the destination, and space-fill
                   //  the prefix:
                   memmove(fdest->data
-                            + dest_offset + (dest_size - source_digits*stride),
-                          ach,
-                          source_digits*stride );
+                            + dest_offset + (dest_size - source_size),
+                          converted,
+                          source_size );
                   charmap->memset( fdest->data + dest_offset,
-                                  charmap->mapped_character(ascii_space),
-                                  dest_size - source_digits*stride);
+                                   charmap->mapped_character(ascii_space),
+                                   dest_size - source_size);
                   }
                 }
               }
@@ -7961,450 +8004,6 @@ normalize_for_inspect_format_4(const cblc_field_t  *var,
   return retval;
   }
 
-// The compiler ensures that every operand uses the target encoding, so an
-// ordinary operand can be used directly.
-static inline const char *
-string_operand(const cblc_referlet_t &refer,
-               charmap_t             *charmap,
-               size_t                 stride,
-               char                   figurative[4],
-               size_t                *size)
-  {
-  const cblc_field_t *field = refer.field;
-  if( !field )
-    {
-    *size = 0;
-    return figurative;
-    }
-
-  cbl_figconst_t figconst =
-                  static_cast<cbl_figconst_t>(field->attr & FIGCONST_MASK);
-  // We have a corner case to deal with:
-  if(    !figconst
-      && field->name[0] == 'N'
-      && strcmp(field->name, "NULLS") == 0 )
-    {
-    figconst = null_value_e;
-    }
-
-  if( figconst )
-    {
-    cbl_char_t figchar = '\0';
-    switch( figconst )
-      {
-      case low_value_e   :
-        figchar = charmap->low_value_character();
-        break;
-      case zero_value_e  :
-        figchar = charmap->mapped_character(ascii_0);
-        break;
-      case space_value_e :
-        figchar = charmap->mapped_character(ascii_space);
-        break;
-      case quote_value_e :
-        figchar = charmap->quote_character();
-        break;
-      case high_value_e  :
-        figchar = charmap->high_value_character();
-        break;
-      case null_value_e:
-        break;
-      default:
-        abort();
-        break;
-      }
-    charmap->putch(figchar, figurative, size_t(0));
-    *size = stride;
-    return figurative;
-    }
-
-  *size = refer.size;
-  return as_chars(field->data + refer.offset);
-  }
-
-extern "C"
-int
-__gg__string_1(const size_t integers[], const cblc_referlet_t *ref)
-  {
-  // The first integer is the count of identifier-2 values.  Call it N
-  // The following N integers are the counts of each of the identifier-1
-  // values,
-  // one for each identifier-1.  Call them M.
-
-  // The first refer is the target
-  // The second refer is the pointer
-  // The third refer is identifier-2 for N1
-  // That's followed by M1 identifier-1 values
-  // That's followed by identifier2 for N2
-  // And so on
-
-  static const int INDEX_OF_POINTER = 1;
-
-  size_t index_cblc = 0 ;
-
-  // Pick up the target
-  const cblc_field_t *tgt = ref[index_cblc].field;
-
-  // Pick up the target encoding, which according to the ISO specification
-  // controls all the parameters.
-  cbl_encoding_t tgt_encoding = tgt->encoding;
-  charmap_t *charmap = __gg__get_charmap(tgt_encoding);
-
-  // Pick up the rest of the parameters
-  size_t tgt_o = ref[index_cblc].offset;
-  size_t tgt_s = ref[index_cblc].size;
-  index_cblc += 1;
-
-  char  *dest         = as_chars(tgt->data + tgt_o);
-  size_t dest_length = tgt_s;
-
-  // Skip over the index of POINTER:
-  index_cblc += 1;
-
-  // Pick up the pointer, if any
-  size_t pointer = 0;
-  int overflow = 0;
-  if( ref[INDEX_OF_POINTER].field )
-    {
-    __int128 p = __gg__int128_from_qualified_field(
-                                              ref[INDEX_OF_POINTER].field,
-                                              ref[INDEX_OF_POINTER].offset,
-                                              ref[INDEX_OF_POINTER].size);
-    if( p < 1 || static_cast<unsigned __int128>(p) > dest_length )
-      {
-      overflow = 1;
-      }
-    else
-      {
-      pointer = static_cast<size_t>(p - 1);
-      }
-    }
-
-  // Make sure that the destination pointer is within the destination
-  if( !overflow && pointer < dest_length )
-    {
-    // We are go for looping through identifier-2 values:
-
-    size_t index_int  = 0;
-
-    // Pick up the number of identifier-2 values
-    size_t N = integers[index_int++];
-
-    std::string delimiter;
-    for( size_t i=0; i<N; i++ )
-      {
-      // Pick up the number of M identifier-1 values for this list of
-      // identifier-2 values:
-      size_t M = integers[index_int++];
-
-      // Pick up the identifier_2 DELIMITED BY value
-      char fig_id2[4];
-      size_t str_id2_size;
-      const char *str_id2 = string_operand(ref[index_cblc],
-                                            charmap,
-                                            1,
-                                            fig_id2,
-                                            &str_id2_size);
-      index_cblc += 1;
-
-      // Preserve the delimiter in case it overlaps the target.
-      delimiter.assign(str_id2, str_id2_size);
-
-      for(size_t j=0; j<M; j++)
-        {
-        // Pick up the next id-1 source string for the current id-2 delimiter
-        char fig_id1[4];
-        size_t str_id1_size;
-        const char *str_id1 = string_operand(ref[index_cblc],
-                                              charmap,
-                                              1,
-                                              fig_id1,
-                                              &str_id1_size);
-        index_cblc += 1;
-
-        size_t nfound;
-        if( delimiter.empty() )
-          {
-          // No given delimiter means DELIMITED BY SIZE
-          nfound = str_id1_size;
-          }
-        else if( delimiter.size() == 1 )
-          {
-          // A one-character delimiter is overwhelmingly the common case.
-          const void *found = memchr(str_id1,
-                                     static_cast<unsigned char>(delimiter[0]),
-                                     str_id1_size);
-          nfound = found
-                 ? static_cast<size_t>(
-                              static_cast<const char *>(found) - str_id1)
-                 : str_id1_size;
-          }
-        else
-          {
-          // We have an id2, so we look for it inside id1
-          const char *found = std::search(str_id1,
-                                          str_id1 + str_id1_size,
-                                          delimiter.begin(),
-                                          delimiter.end());
-          nfound = static_cast<size_t>(found - str_id1);
-          }
-
-        // We have found id2 inside id1 at location nfound.
-        size_t available = dest_length - pointer;
-        size_t count = std::min(nfound, available);
-        memmove(dest + pointer, str_id1, count);
-        pointer += count;
-        if( count != nfound )
-          {
-          overflow = 1;
-          }
-        if( overflow )
-          {
-          break;
-          }
-        }
-      if( overflow )
-        {
-        break;
-        }
-      }
-
-    // Update the pointer, if there is one
-    if( ref[INDEX_OF_POINTER].field )
-      {
-      __gg__int128_to_qualified_field(ref[INDEX_OF_POINTER].field,
-                                      ref[INDEX_OF_POINTER].offset,
-                                      ref[INDEX_OF_POINTER].size,
-                                      (__int128)(pointer+1),
-                                      0,
-                                      truncation_e);
-      }
-    }
-  else
-    {
-    // The initial pointer is not inside the destination
-    overflow = 1;
-    }
-
-  return overflow;
-  }
-
-static size_t
-find_string_24(const char *str_id1,
-               size_t      str_id1_size,
-               const char *str_id2,
-               size_t      str_id2_size,
-               size_t      stride)
-  {
-  size_t id1_characters = str_id1_size / stride;
-  size_t id2_characters = str_id2_size / stride;
-
-  if( id2_characters == 0 || id2_characters > id1_characters )
-    {
-    return id1_characters;
-    }
-
-  size_t last = id1_characters - id2_characters;
-  if( stride == 2 )
-    {
-    uint16_t first = load_unaligned<uint16_t>(str_id2);
-    for(size_t i=0; i<=last; i++)
-      {
-      const char *candidate = str_id1 + i * stride;
-      if(    load_unaligned<uint16_t>(candidate) == first
-          && (   id2_characters == 1
-              || memcmp(candidate, str_id2, str_id2_size) == 0) )
-        {
-        return i;
-        }
-      }
-    }
-  else
-    {
-    uint32_t first = load_unaligned<uint32_t>(str_id2);
-    for(size_t i=0; i<=last; i++)
-      {
-      const char *candidate = str_id1 + i * stride;
-      if(    load_unaligned<uint32_t>(candidate) == first
-          && (   id2_characters == 1
-              || memcmp(candidate, str_id2, str_id2_size) == 0) )
-        {
-        return i;
-        }
-      }
-    }
-  return id1_characters;
-  }
-
-extern "C"
-int
-__gg__string_24(const size_t integers[], const cblc_referlet_t *ref)
-  {
-  // The first integer is the count of identifier-2 values.  Call it N
-  // The following N integers are the counts of each of the identifier-1
-  // values,
-  // one for each identifier-1.  Call them M.
-
-  // The first refer is the target
-  // The second refer is the pointer
-  // The third refer is identifier-2 for N1
-  // That's followed by M1 identifier-1 values
-  // That's followed by identifier2 for N2
-  // And so on
-
-  static const int INDEX_OF_POINTER = 1;
-
-  size_t index_cblc = 0 ;
-
-  // Pick up the target
-  const cblc_field_t *tgt = ref[index_cblc].field;
-
-  // Pick up the target encoding, which according to the ISO specification
-  // controls all the parameters.
-  cbl_encoding_t tgt_encoding = tgt->encoding;
-  charmap_t *charmap = __gg__get_charmap(tgt_encoding);
-  size_t stride = static_cast<size_t>(charmap->stride());
-
-  // Pick up the rest of the parameters
-  size_t tgt_o = ref[index_cblc].offset;
-  size_t tgt_s = ref[index_cblc].size;
-  index_cblc += 1;
-
-  char  *dest        = as_chars(tgt->data + tgt_o);
-  size_t dest_length = tgt_s / stride;
-
-  // Skip over the index of POINTER:
-  index_cblc += 1;
-
-  // Pick up the pointer, if any
-  size_t pointer = 0;
-  int overflow = 0;
-  if( ref[INDEX_OF_POINTER].field )
-    {
-    __int128 p = __gg__int128_from_qualified_field(
-                                              ref[INDEX_OF_POINTER].field,
-                                              ref[INDEX_OF_POINTER].offset,
-                                              ref[INDEX_OF_POINTER].size);
-    if( p < 1 || static_cast<unsigned __int128>(p) > dest_length )
-      {
-      overflow = 1;
-      }
-    else
-      {
-      pointer = static_cast<size_t>(p - 1);
-      }
-    }
-
-  // Make sure that the destination pointer is within the destination
-  if( !overflow && pointer < dest_length )
-    {
-    // We are go for looping through identifier-2 values:
-
-    size_t index_int = 0;
-
-    // Pick up the number of identifier-2 values
-    size_t N = integers[index_int++];
-
-    std::string delimiter;
-    for(size_t i=0; i<N; i++)
-      {
-      // Pick up the number of M identifier-1 values for this list of
-      // identifier-2 values:
-      size_t M = integers[index_int++];
-
-      // Pick up the identifier_2 DELIMITED BY value
-      char fig_id2[4];
-      size_t str_id2_size;
-      const char *str_id2 = string_operand(ref[index_cblc],
-                                            charmap,
-                                            stride,
-                                            fig_id2,
-                                            &str_id2_size);
-      index_cblc += 1;
-
-      // Preserve the delimiter in case it overlaps the target.
-      delimiter.assign(str_id2, str_id2_size);
-
-      for(size_t j=0; j<M; j++)
-        {
-        // Pick up the next id-1 source string for the current id-2 delimiter
-        char fig_id1[4];
-        size_t str_id1_size;
-        const char *str_id1 = string_operand(ref[index_cblc],
-                                              charmap,
-                                              stride,
-                                              fig_id1,
-                                              &str_id1_size);
-        index_cblc += 1;
-
-        size_t nfound;
-        if( delimiter.empty() )
-          {
-          // No given delimiter means DELIMITED BY SIZE
-          nfound = str_id1_size / stride;
-          }
-        else
-          {
-          // We have an id2, so we look for it inside id1
-          nfound = find_string_24(str_id1,
-                                  str_id1_size,
-                                  delimiter.data(),
-                                  delimiter.size(),
-                                  stride);
-          }
-
-        // We have found id2 inside id1 at location nfound.
-        size_t available = dest_length - pointer;
-        size_t count = std::min(nfound, available);
-        memmove(dest + pointer * stride,
-                str_id1,
-                count * stride);
-        pointer += count;
-        if( count != nfound )
-          {
-          overflow = 1;
-          }
-        if( overflow )
-          {
-          break;
-          }
-        }
-      if( overflow )
-        {
-        break;
-        }
-      }
-
-    // Update the pointer, if there is one
-    if( ref[INDEX_OF_POINTER].field )
-      {
-      __gg__int128_to_qualified_field(ref[INDEX_OF_POINTER].field,
-                                      ref[INDEX_OF_POINTER].offset,
-                                      ref[INDEX_OF_POINTER].size,
-                                      (__int128)(pointer+1),
-                                      0,
-                                      truncation_e);
-      }
-    }
-  else
-    {
-    // The initial pointer is not inside the destination
-    overflow = 1;
-    }
-
-  return overflow;
-  }
-
-extern "C"
-int
-__gg__string(const size_t integers[], const cblc_referlet_t *ref)
-  {
-  const charmap_t *charmap = __gg__get_charmap(ref[0].field->encoding);
-  return charmap->stride() == 1
-       ? __gg__string_1(integers, ref)
-       : __gg__string_24(integers, ref);
-  }
-
 static
 void
 display_both(cblc_field_t  *field,
@@ -9354,7 +8953,7 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   bool leading  = !!(field->attr & leading_e);
   bool separate = !!(field->attr & separate_e);
 
-  char *digits_e = digits+nbytes;
+  char *digits_r = digits+nbytes;
 
   int retval = 1;
   if( size == 0 )
@@ -9387,9 +8986,9 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   if( !leading && separate && signable )
     {
     // Last character must be +/-
-    digits_e -= 1;
-    if(    *digits_e != ascii_plus
-        && *digits_e != ascii_minus )
+    digits_r -= 1;
+    if(    *digits_r != ascii_plus
+        && *digits_r != ascii_minus )
       {
       retval = 0;
       goto done;
@@ -9433,18 +9032,18 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   if( !leading && !separate && signable )
     {
     // The final character is allowed to have a sign bit.
-    digits_e -= 1;
-    if( isdigit(*digits_e) )
+    digits_r -= 1;
+    if( isdigit(*digits_r) )
       {
       goto done;
       }
 
     if( charmap->is_like_ebcdic() )
       {
-      if(    *digits_e == ascii_rbrace
-          || (*digits_e >= ascii_J && *digits_e <= ascii_R) )
+      if(    *digits_r == ascii_rbrace
+          || (*digits_r >= ascii_J && *digits_r <= ascii_R) )
         {
-        *digits_e = ascii_zero;
+        *digits_r = ascii_zero;
         goto done;
         }
       // First character is out of range:
@@ -9453,9 +9052,9 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
       }
     else
       {
-      if( *digits_e >= ascii_p && *digits_e <= ascii_y )
+      if( *digits_r >= ascii_p && *digits_r <= ascii_y )
         {
-        *digits_e = ascii_zero;
+        *digits_r = ascii_zero;
         goto done;
         }
       // First character is out of range:
@@ -9468,7 +9067,7 @@ is_numeric_display_numeric(const cblc_field_t *field, size_t offset, size_t size
   if( retval )
     {
     // all remaining characters are supposed to be zero through nine
-    while( digits < digits_e )
+    while( digits < digits_r )
       {
       if(     *digits<ascii_0
           ||  *digits>ascii_9 )
@@ -9566,10 +9165,11 @@ is_alpha_a_number(const cblc_field_t *field,
   cbl_char_t mapped_0 = charmap->mapped_character(ascii_0);
   cbl_char_t mapped_9 = charmap->mapped_character(ascii_9);
   int retval = 1;
-  size_t i = offset;
+  const unsigned char *data = field->data + offset;
+  size_t i = 0;
   while(i < size)
     {
-    cbl_char_t ch = charmap->getch(field->data, &i);
+    cbl_char_t ch = charmap->getch(data, &i);
     if(    (ch < mapped_0)
         || (ch > mapped_9) )
       {
@@ -10174,7 +9774,7 @@ __gg__alphabet_use( cbl_encoding_t display_encoding,
 
 extern "C"
 void
-__gg__parser_set_conditional(cblc_field_t *var, int figconst_)
+__gg__parser_set_conditional(cblc_field_t *var, size_t offset, int figconst_)
   {
   charmap_t *charmap = __gg__get_charmap(var->encoding);
 
@@ -10201,7 +9801,7 @@ __gg__parser_set_conditional(cblc_field_t *var, int figconst_)
     default:
       break;
     }
-  charmap->memset( var->data, special, var->capacity);
+  charmap->memset( var->data+offset, special, var->capacity);
   }
 
 extern "C"
@@ -10210,7 +9810,7 @@ __gg__routine_to_call(const char *name,
                       int         program_id)
   {
   // The list of names is sorted, so at the very least this should be replaced
-  // with a binary search:
+  // with a binary search.
 
   std::unordered_map<int, char***>::const_iterator it =
          accessible_programs.find(program_id);
@@ -10221,20 +9821,22 @@ __gg__routine_to_call(const char *name,
     }
 
   char **names = *(it->second);
-
   int retval = -1;
+
+  // The entries are of the form "parent.child".  We are looking for an entry
+  // where the "name" matches "child".
 
   if( names )
     {
     int i=0;
-    while(*names)
+    while( *names )
       {
-      if( strstr(*names, name) )
+      const char *pdot = strrchr(*names, '.');
+      if( pdot )
         {
-        // The first part of the names match
-        if( (*names)[strlen(name)] == '.' )
+        if( strcmp(pdot+1, name) == 0 )
           {
-          // And the first character after the match is a '.'
+          // We have a match
           retval = i;
           break;
           }
@@ -10286,489 +9888,6 @@ __gg__assign_value_from_stack(cblc_field_t *dest, __int128 parameter)
     default:
       break;
     }
-  }
-
-struct unstring_finder_1
-  {
-  static size_t
-  find(const char *str_id1,
-       size_t      str_id1_size,
-       const char *str_id2,
-       size_t      str_id2_size,
-       size_t)
-    {
-    if( str_id2_size == 1 )
-      {
-      const void *found = memchr(str_id1,
-                                 static_cast<unsigned char>(str_id2[0]),
-                                 str_id1_size);
-      return found
-           ? static_cast<size_t>(static_cast<const char *>(found) - str_id1)
-           : str_id1_size;
-      }
-
-    const char *found = std::search(str_id1,
-                                    str_id1 + str_id1_size,
-                                    str_id2,
-                                    str_id2 + str_id2_size);
-    return static_cast<size_t>(found - str_id1);
-    }
-  };
-
-struct unstring_finder_24
-  {
-  static size_t
-  find(const char *str_id1,
-       size_t      str_id1_size,
-       const char *str_id2,
-       size_t      str_id2_size,
-       size_t      stride)
-    {
-    return find_string_24(str_id1,
-                          str_id1_size,
-                          str_id2,
-                          str_id2_size,
-                          stride);
-    }
-  };
-
-template <typename finder_t>
-static int
-unstring_fixed( const cblc_referlet_t *id2,
-                const cblc_referlet_t *id4,
-                const cblc_referlet_t *id5,
-                const cblc_referlet_t *id6,
-                const cblc_field_t *id1,        // The string being unstring
-                size_t              id1_o,
-                size_t              id1_s,
-                size_t ndelimiteds,       // The number of DELIMITED entries
-                const char *all_flags,    // ALL flags, one per ndelimiteds
-                size_t nreceivers,        // The number of DELIMITER receivers
-                cblc_field_t *id7,        // Character index, start and end
-                size_t        id7_o,
-                size_t        id7_s,
-                cblc_field_t *id8,        // Count of identifier-4 updates
-                size_t        id8_o,
-                size_t        id8_s,
-                size_t        stride_id1)
-  {
-  // The names of the parameters are based on the ISO 1989:2014 specification.
-
-  // There are complexities because of figurative constants, including the
-  // LOW-VALUE figurative constant, which precludes the use of string
-  // operations that would be confused by embedded NUL characters.  Dammit.
-
-  // For each delimiter, there is an identifier-4 receiver that must be
-  // resolved.  Each might have an identifier-5 delimiter, and each might have
-  // an identifier-6 count.
-
-  // Initialize the state variables
-  int overflow = 0;
-  int tally = 0;
-  size_t pointer = 1;
-  size_t nreceiver;
-  size_t left=0;
-  size_t right=0;
-
-  std::string str_id1;
-  std::vector<std::string> delimiters;
-
-  charmap_t *charmap_id1 = __gg__get_charmap(id1->encoding);
-
-  if( id8  )
-    {
-    tally = (int)__gg__int128_from_qualified_field(id8,
-                                                   id8_o,
-                                                   id8_s);
-    }
-
-  if( id7 )
-    {
-    __int128 p = __gg__int128_from_qualified_field(id7,
-                                                    id7_o,
-                                                    id7_s);
-    if(    p < 1
-        || static_cast<unsigned __int128>(p)
-                                      > std::numeric_limits<size_t>::max() )
-      {
-      overflow = 1;
-      goto done;
-      }
-    pointer = static_cast<size_t>(p);
-    }
-
-  // As per the spec, if the string is zero-length; we are done.
-  if( id1_s == 0 )
-    {
-    goto done;
-    }
-
-  // As per the spec, we have an overflow condition if pointer is out of
-  // range:
-  if( pointer > id1_s/stride_id1 )
-    {
-    overflow = 1;
-    goto done;
-    }
-  // pointer is one-based throughout; don't forget that
-
-  /* The earlier implementation converted everything to UTF32.  The
-     fixed-width entry points handle their encodings directly. */
-
-  // Preserve identifier-1 because a receiving item can overlap it.
-  str_id1.assign(as_chars(id1->data + id1_o), id1_s);
-  left = pointer-1;
-  right = str_id1.size() / stride_id1;
-  if( ndelimiteds == 0 )
-    {
-    // There are no DELIMITED BY identifier-2 values, so we just peel off
-    // characters from identifier-1 and put them into each identifier-4:
-    for( size_t receiver=0; receiver<nreceivers; receiver++ )
-      {
-      if( left >= right )
-        {
-        // We have run out of input characters.
-        break;
-        }
-      // We will peel off enough characters to fit the receiving id4:
-      size_t id_4_size = id4[receiver].size/stride_id1;
-      if( id4[receiver].field->attr & separate_e )
-        {
-        // The receiver is NumericDisplay with a separate sign, so, as per
-        // the spec, we reduce the size by one character.
-        if( id_4_size )
-          {
-          id_4_size -= 1;
-          }
-        }
-
-      // Make sure id_4_size doesn't take us past the end of the universe
-      if( left + id_4_size > right )
-        {
-        id_4_size = right - left;
-        }
-
-      // Put the specified string into place:
-      __gg__move_literala(id4[receiver].field,
-                          id4[receiver].offset,
-                          id4[receiver].size,
-                          truncation_e,
-                          str_id1.data() + left * stride_id1,
-                          id_4_size * stride_id1);
-      // Update the state variables:
-      left += id_4_size;
-      pointer += id_4_size;
-      tally += 1;
-      }
-    goto done;
-    }
-
-  // Arriving here means there is some number of ndelimiteds
-
-  // Preserve the delimiters because receiving items can overlap them.
-  delimiters.reserve(ndelimiteds);
-  for( size_t i=0; i<ndelimiteds; i++ )
-    {
-    char figurative[4];
-    size_t delimiter_size;
-    const char *delimiter = string_operand(id2[i],
-                                            charmap_id1,
-                                            stride_id1,
-                                            figurative,
-                                            &delimiter_size);
-    delimiters.emplace_back(delimiter, delimiter_size);
-    }
-
-  nreceiver = 0;
-  while( left < right )
-    {
-    // If we've used up all receivers, we bail at this point
-    if( nreceiver >= nreceivers )
-      {
-      break;
-      }
-
-    // Starting at 'left', see if we can find any of the delimiters.  For each
-    // 'left' position, we look through all of the delimiters,
-
-    size_t best_delimiter = ndelimiteds;
-    size_t best_leftmost = right; // This is the location of the start of ALL
-    size_t best_location = right; // This is the location of the last of ALL
-    for( size_t i=0; i<ndelimiteds; i++ )
-      {
-      const std::string &str_id2 = delimiters[i];
-      if( str_id2.empty() )
-        {
-        continue;
-        }
-      size_t nfound = left + finder_t::find(
-                                     str_id1.data() + left * stride_id1,
-                                     (right - left) * stride_id1,
-                                     str_id2.data(),
-                                     str_id2.size(),
-                                     stride_id1);
-      if( nfound != right )
-        {
-        // We found a delimiter
-        if( nfound > best_leftmost )
-          {
-          // This delimiter lives to the right of the best one we found so far.
-          // Ignore it, and proceed to the next delimiter.
-          continue;
-          }
-        // This delimiter is the leftmost we've seen so far:
-        best_delimiter = i;
-        best_leftmost  = nfound;
-        best_location  = nfound;
-
-        if( all_flags[i] == ascii_1 )
-          {
-          // This delimiter is flagged as ALL, so we need to see if we have
-          // a flock of them:
-          size_t delimiter_characters = str_id2.size() / stride_id1;
-          size_t next = nfound + delimiter_characters;
-          while(    delimiter_characters <= right - next
-                 && memcmp(str_id1.data() + next * stride_id1,
-                           str_id2.data(),
-                           str_id2.size()) == 0 )
-            {
-            // We found another consecutive one at next:
-            best_location = next;
-            next += delimiter_characters;
-            }
-          }
-        }
-      }
-
-    if( best_delimiter == ndelimiteds )
-      {
-      // We were unable to find a delimiter, so we eat up the remainder
-      // of the sender:
-      best_leftmost = right;
-      best_location = right;
-      }
-
-    // Apply what we have learned to the next receiver:
-
-    size_t examined = best_leftmost - left;
-
-    // Put the specified string into place:
-    __gg__move_literala(id4[nreceiver].field,
-                        id4[nreceiver].offset,
-                        id4[nreceiver].size,
-                        truncation_e,
-                        str_id1.data() + left * stride_id1,
-                        examined * stride_id1);
-    // Update the left edge
-    left = best_location + (best_delimiter != ndelimiteds
-                            ? delimiters[best_delimiter].size() / stride_id1
-                            : 0) ;
-    if( id5[nreceiver].field )
-      {
-      // The caller wants to know what the delimiter was:
-      if( best_delimiter != ndelimiteds )
-        {
-        __gg__move_literala(id5[nreceiver].field,
-                            id5[nreceiver].offset,
-                            id5[nreceiver].size,
-                            truncation_e,
-                            delimiters[best_delimiter].data(),
-                            delimiters[best_delimiter].size());
-        }
-      else
-        {
-        // We didn't find a delimiter
-        __gg__move_literala(id5[nreceiver].field,
-                            id5[nreceiver].offset,
-                            id5[nreceiver].size,
-                            truncation_e,
-                            "",
-                            0);
-        }
-      }
-
-    if( id6[nreceiver].field )
-      {
-      __gg__int128_to_qualified_field(id6[nreceiver].field,
-                                      id6[nreceiver].offset,
-                                      id6[nreceiver].size,
-                                      (__int128)examined,
-                                      0,
-                                      truncation_e);
-      }
-
-    // Update the state variables:
-    tally += 1;
-    nreceiver += 1;
-    if( best_delimiter != ndelimiteds )
-      {
-      pointer = left+1 ;
-      }
-    }
-
-done:
-
-  if( id8 )
-    {
-    __gg__int128_to_qualified_field(id8,
-                                    id8_o,
-                                    id8_s,
-                                    (__int128)tally,
-                                    0,
-                                    truncation_e);
-    }
-
-  if( id7 )
-    {
-    __gg__int128_to_qualified_field(id7,
-                                    id7_o,
-                                    id7_s,
-                                    (__int128)pointer,
-                                    0,
-                                    truncation_e);
-    }
-
-  if( left < right )
-    {
-    overflow = 1;
-    }
-
-  return overflow;
-  }
-
-extern "C"
-int
-__gg__unstring_1( const cblc_referlet_t *id2,
-                  const cblc_referlet_t *id4,
-                  const cblc_referlet_t *id5,
-                  const cblc_referlet_t *id6,
-                  const cblc_field_t *id1,
-                  size_t              id1_o,
-                  size_t              id1_s,
-                  size_t              ndelimiteds,
-                  const char         *all_flags,
-                  size_t              nreceivers,
-                  cblc_field_t       *id7,
-                  size_t              id7_o,
-                  size_t              id7_s,
-                  cblc_field_t       *id8,
-                  size_t              id8_o,
-                  size_t              id8_s)
-  {
-  return unstring_fixed<unstring_finder_1>(id2,
-                                           id4,
-                                           id5,
-                                           id6,
-                                           id1,
-                                           id1_o,
-                                           id1_s,
-                                           ndelimiteds,
-                                           all_flags,
-                                           nreceivers,
-                                           id7,
-                                           id7_o,
-                                           id7_s,
-                                           id8,
-                                           id8_o,
-                                           id8_s,
-                                           1);
-  }
-
-extern "C"
-int
-__gg__unstring_24( const cblc_referlet_t *id2,
-                   const cblc_referlet_t *id4,
-                   const cblc_referlet_t *id5,
-                   const cblc_referlet_t *id6,
-                   const cblc_field_t *id1,
-                   size_t              id1_o,
-                   size_t              id1_s,
-                   size_t              ndelimiteds,
-                   const char         *all_flags,
-                   size_t              nreceivers,
-                   cblc_field_t       *id7,
-                   size_t              id7_o,
-                   size_t              id7_s,
-                   cblc_field_t       *id8,
-                   size_t              id8_o,
-                   size_t              id8_s)
-  {
-  size_t stride = static_cast<size_t>(
-                         __gg__get_charmap(id1->encoding)->stride());
-  return unstring_fixed<unstring_finder_24>(id2,
-                                            id4,
-                                            id5,
-                                            id6,
-                                            id1,
-                                            id1_o,
-                                            id1_s,
-                                            ndelimiteds,
-                                            all_flags,
-                                            nreceivers,
-                                            id7,
-                                            id7_o,
-                                            id7_s,
-                                            id8,
-                                            id8_o,
-                                            id8_s,
-                                            stride);
-  }
-
-extern "C"
-int
-__gg__unstring( const cblc_referlet_t *id2,
-                const cblc_referlet_t *id4,
-                const cblc_referlet_t *id5,
-                const cblc_referlet_t *id6,
-                const cblc_field_t *id1,
-                size_t              id1_o,
-                size_t              id1_s,
-                size_t              ndelimiteds,
-                const char         *all_flags,
-                size_t              nreceivers,
-                cblc_field_t       *id7,
-                size_t              id7_o,
-                size_t              id7_s,
-                cblc_field_t       *id8,
-                size_t              id8_o,
-                size_t              id8_s)
-  {
-  const charmap_t *charmap = __gg__get_charmap(id1->encoding);
-  if( charmap->stride() == 1 )
-    {
-    return __gg__unstring_1(id2,
-                            id4,
-                            id5,
-                            id6,
-                            id1,
-                            id1_o,
-                            id1_s,
-                            ndelimiteds,
-                            all_flags,
-                            nreceivers,
-                            id7,
-                            id7_o,
-                            id7_s,
-                            id8,
-                            id8_o,
-                            id8_s);
-    }
-  return __gg__unstring_24(id2,
-                           id4,
-                           id5,
-                           id6,
-                           id1,
-                           id1_o,
-                           id1_s,
-                           ndelimiteds,
-                           all_flags,
-                           nreceivers,
-                           id7,
-                           id7_o,
-                           id7_s,
-                           id8,
-                           id8_o,
-                           id8_s);
   }
 
 static std::set<void *> to_be_canceled;
@@ -10906,6 +10025,22 @@ void open_syslog(int option, int facility)
   }
 }
 
+static int
+ec_priority( ec_disposition_t disposition ) {
+  switch( disposition ) {
+  case ec_category_none_e:
+    break;
+  case ec_category_fatal_e:
+    return LOG_ERR;
+  case ec_category_nonfatal_e:
+  case ec_category_implementor_e:
+    return LOG_WARNING;
+  default:
+    return LOG_INFO;
+  }
+return LOG_INFO;
+}
+
 /*
  * The default exception handler is called if:
  *   1.  The EC is enabled and was not handled by a Declarative, or
@@ -10915,13 +10050,11 @@ void open_syslog(int option, int facility)
 static void
 default_exception_handler( ec_type_t ec )
 {
-  static const int priority = LOG_INFO;
   static const int option   = LOG_PERROR;
   static const int facility = LOG_USER;
   open_syslog(option, facility);
 
   ec_disposition_t disposition = ec_category_fatal_e;
-
 
   if( ec != ec_none_e ) {
     auto pec = std::find_if( __gg__exception_table, __gg__exception_table_end,
@@ -10933,6 +10066,8 @@ default_exception_handler( ec_type_t ec )
     } else {
       warnx("logic error: unknown exception %x", ec );
     }
+    const int priority = ec_priority(disposition);
+
     /*
      * An enabled, unhandled fatal EC normally results in termination. But
      * EC-I-O is a special case becase a SELECT statement with FILE STATUS
@@ -10986,7 +10121,7 @@ default_exception_handler( ec_type_t ec )
     case uc_category_fatal_e:
       if( filename ) {
         syslog(priority, "fatal exception: %s:%d: %s %s: %s (%s)",
-               program_name,
+               ec_status.source_file,
                ec_status.lineno,
                ec_status.statement,
                filename, // show affected file before EC name
@@ -10994,7 +10129,7 @@ default_exception_handler( ec_type_t ec )
                pec->description);
       } else {
         syslog(priority, "fatal exception: %s:%d: %s: %s (%s)",
-               program_name,
+               ec_status.source_file,
                ec_status.lineno,
                ec_status.statement,
                pec->name,
@@ -11005,7 +10140,7 @@ default_exception_handler( ec_type_t ec )
     case ec_category_nonfatal_e:
     case uc_category_nonfatal_e:
       syslog(priority, "%s:%d: %s: %s (%s)",
-             program_name,
+             ec_status.source_file,
              ec_status.lineno,
              ec_status.statement,
              pec->name,
@@ -11267,6 +10402,25 @@ __gg__match_exception( cblc_field_t *index )
                              return match_declarative(enabled, raised, dcl);
                            } );
 
+    // Ordinary exception handlers prefer an exact EC over a category,
+    // and a category over EC-ALL. Keep the first match at equal specificity.
+    // Preserve first-match selection for Format 1 I/O declaratives.
+    if( p != declaratives.end() && !p->is_format_1() ) {
+      auto specificity = [ec]( const cbl_declarative_t& dcl ) {
+        return dcl.type == ec ? 2 : dcl.type == ec_all_e ? 0 : 1;
+      };
+      int best = specificity(*p);
+      auto candidate = p;
+      for( ++candidate; candidate != declaratives.end(); ++candidate ) {
+        if( candidate->is_format_1() ) continue;
+        int rank = specificity(*candidate);
+        if( rank > best && match_declarative(enabled, raised, *candidate) ) {
+          p = candidate;
+          best = rank;
+        }
+      }
+    }
+
     if( p == declaratives.end() ) {
       if( MATCH_DECLARATIVE ) {
         warnx("__gg__match_exception:%d: raised exception "
@@ -11302,14 +10456,79 @@ __gg__match_exception( cblc_field_t *index )
 static std::vector<void *>proc_signatures;
 static std::vector<size_t>return_addresses;
 static std::vector<size_t>bookmarks;
+static std::vector<std::string>module_name_stack;
+
+/* Saved once per invocation.  Normal entry and exit remain constant-time
+   apart from vector growth.  Debugger unwinding consumes only discarded
+   invocations and the local descriptors owned by them.  */
+struct perform_invocation_cleanup
+  {
+  size_t program_states;
+  size_t module_names;
+  size_t unique_id;
+  };
+static std::vector<perform_invocation_cleanup> perform_cleanups;
+
+
+static_assert(sizeof(uintptr_t) == sizeof(size_t));
+static_assert(offsetof(gg_debug_perform_stack_v1, signatures) == 16);
+static_assert(sizeof(gg_debug_perform_stack_v1) == 16 + 6 * sizeof(uintptr_t));
+
+static struct gg_debug_perform_stack_v1 perform_stack_view =
+  { 1, sizeof(gg_debug_perform_stack_v1), 0, sizeof(uintptr_t),
+    0, 0, 0, 0, 0, 0 };
+
+extern "C" {
+const struct gg_debug_perform_stack_v1 *const __gg__debug_perform_stack
+  = &perform_stack_view;
+}
+
+/* Publication has fixed cost independently of stack depth.  Keep the
+   in-progress marker visible before buffer mutation, and publish the
+   completed view with release ordering.  The guard also publishes a
+   coherent view after an allocation exception.  */
+class perform_stack_update
+  {
+  uint32_t generation;
+public:
+  perform_stack_update()
+    : generation(__atomic_load_n(&perform_stack_view.generation,
+				 __ATOMIC_RELAXED))
+    {
+    __atomic_store_n(&perform_stack_view.generation, generation + 1,
+		     __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+
+  ~perform_stack_update()
+    {
+    auto &view = perform_stack_view;
+    view.signatures = reinterpret_cast<uintptr_t>(proc_signatures.data());
+    view.signature_count = proc_signatures.size();
+    view.indexes = reinterpret_cast<uintptr_t>(return_addresses.data());
+    view.index_count = return_addresses.size();
+    view.bookmarks = reinterpret_cast<uintptr_t>(bookmarks.data());
+    view.bookmark_count = bookmarks.size();
+    __atomic_store_n(&view.generation, generation + 2, __ATOMIC_RELEASE);
+    }
+  };
 
 extern "C"
 void
 __gg__pseudo_return_push( void *proc_signature,
                             size_t index)
   {
+  perform_stack_update update;
   proc_signatures.push_back(proc_signature);
-  return_addresses.push_back(index);
+  try
+    {
+    return_addresses.push_back(index);
+    }
+  catch(...)
+    {
+    proc_signatures.pop_back();
+    throw;
+    }
   __gg__exit_address = proc_signature;
   }
 
@@ -11317,6 +10536,7 @@ extern "C"
 size_t
 __gg__pseudo_return_pop()
   {
+  perform_stack_update update;
   size_t retval = return_addresses.back();
 
   return_addresses.pop_back();
@@ -11339,7 +10559,30 @@ extern "C"
 void
 __gg__pseudo_return_bookmark()
   {
-  bookmarks.push_back(proc_signatures.size());
+  perform_stack_update update;
+  perform_cleanups.push_back({program_states.size(), module_name_stack.size(),
+                             __gg__unique_prog_id});
+  try
+    {
+    bookmarks.push_back(proc_signatures.size());
+    }
+  catch(...)
+    {
+    perform_cleanups.pop_back();
+    throw;
+    }
+  }
+
+/* Debug builds retain this one-based bookmark identity in the native frame.
+   It identifies an active invocation, including one with no PERFORM entries.
+   Identities can be reused after an invocation returns.  Existing callers of
+   the void bookmark entry point retain their ABI and behavior.  */
+extern "C"
+size_t
+__gg__debug_pseudo_return_bookmark()
+  {
+  __gg__pseudo_return_bookmark();
+  return bookmarks.size();
   }
 
 extern "C"
@@ -11350,9 +10593,11 @@ __gg__pseudo_return_flush()
     {
     __gg__abort("__gg__pseudo_return_flush(): bookmarks.size() is zero");
     }
+  perform_stack_update update;
   proc_signatures.resize(bookmarks.back());
   return_addresses.resize(bookmarks.back());
   bookmarks.pop_back();
+  perform_cleanups.pop_back();
 
   if( proc_signatures.size() )
     {
@@ -11867,6 +11112,7 @@ typedef struct LV_DATA
   size_t         unique_id;
   cblc_field_t  *field;
   unsigned char *data;
+  size_t         capacity;
   }LV_DATA;
 
 static std::vector<LV_DATA> lv_variables;
@@ -11879,6 +11125,7 @@ __gg__push_local_variable(cblc_field_t *field)
   lv_data.unique_id     = __gg__unique_prog_id;
   lv_data.field         = field;
   lv_data.data          = field->data;
+  lv_data.capacity      = field->capacity;
   lv_variables.push_back(lv_data);
   }
 
@@ -11890,8 +11137,89 @@ __gg__pop_local_variables()
           && lv_variables.back().unique_id == __gg__unique_prog_id)
     {
     lv_variables.back().field->data = lv_variables.back().data;
+    lv_variables.back().field->capacity = lv_variables.back().capacity;
     lv_variables.pop_back();
     }
+  }
+
+/* Remove activations bypassed by a debugger's forced return.  NATIVE
+   discards INVOCATION itself, otherwise DEPTH is the retained PERFORM depth
+   within it.  Return 1 for invalid/transient state and 2 for older compiler
+   instrumentation.  Validate the entire request before any mutation.
+   No allocation, inferior callback, or exception is needed after validation.  */
+extern "C"
+int
+__gg__debug_perform_unwind(size_t invocation, size_t depth, int native, ...)
+  {
+  if( invocation == 0 || invocation > bookmarks.size()
+      || perform_cleanups.size() != bookmarks.size()
+      || proc_signatures.size() != return_addresses.size()
+      || (perform_stack_view.generation & 1) )
+    {
+    return 1;
+    }
+  const size_t base = bookmarks[invocation - 1];
+  const size_t end = invocation == bookmarks.size()
+                   ? proc_signatures.size() : bookmarks[invocation];
+  if( base > end || end > proc_signatures.size() || depth > end - base
+      || (native && depth != 0) )
+    {
+    return 1;
+    }
+  const auto saved = perform_cleanups[invocation - 1];
+  const size_t kept = native ? invocation - 1 : invocation;
+  if( saved.unique_id == 0 || saved.program_states == 0
+      || saved.program_states > program_states.size()
+      || saved.module_names + (native ? 0 : 1) > module_name_stack.size()
+      || perform_cleanups.back().unique_id != __gg__unique_prog_id )
+    {
+    return 1;
+    }
+  va_list counters;
+  va_start(counters, native);
+  int status = 0;
+  for( size_t i = perform_cleanups.size(); i > kept; i -= 1 )
+    {
+    const auto &entry = perform_cleanups[i - 1];
+    if( !va_arg(counters, int *) )
+      {
+      status = 2;
+      }
+    if( entry.unique_id != saved.unique_id + i - invocation )
+      {
+      status = 1;
+      }
+    }
+  va_end(counters);
+  if( status )
+    {
+    return status;
+    }
+  perform_stack_update update;
+  va_start(counters, native);
+  for( size_t i = perform_cleanups.size(); i > kept; i -= 1 )
+    {
+    int *called_by_main = va_arg(counters, int *);
+    __gg__pop_local_variables();
+    __gg__unique_prog_id -= 1;
+    if( *called_by_main > 0 )
+      {
+      *called_by_main -= 1;
+      }
+    }
+  va_end(counters);
+  while( program_states.size() > saved.program_states )
+    {
+    __gg__pop_program_state();
+    }
+  module_name_stack.resize(saved.module_names + (native ? 0 : 1));
+  proc_signatures.resize(base + depth);
+  return_addresses.resize(base + depth);
+  bookmarks.resize(kept);
+  perform_cleanups.resize(kept);
+  __gg__exit_address = kept && proc_signatures.size() > bookmarks.back()
+                      ? proc_signatures.back() : nullptr;
+  return 0;
   }
 
 extern "C"
@@ -11964,121 +11292,330 @@ __gg__set_program_list( int program_id,
   }
 
 static std::unordered_map<std::string, void *> already_found;
-
-static
-void *
-find_in_dirs(const char *dirs, char *unmangled_name, char *mangled_name)
+static void *
+do_the_dl_thing(const char *directory,
+                const std::string &file,
+                const std::string &name)
   {
-
-  std::unordered_map<std::string, void *>::const_iterator it =
-                    already_found.find(unmangled_name);
-
-  if( it != already_found.end() )
-    {
-    return it->second;
-    }
-  it = already_found.find(mangled_name);
-  if( it != already_found.end() )
-    {
-    return it->second;
-    }
-
   void *retval = NULL;
-  if( dirs )
+  std::string path;
+  if( directory )
     {
-    char directory[1024];
-    char file[1024];
-    const char *p = dirs;
-    while( !retval && *p )
-      {
-      size_t index = 0;
-      while( index < sizeof(directory)-1 && *p && *p != ':' )
-        {
-        directory[index++] = *p++;
-        }
-      directory[index++] = '\0';
-      if( *p == ':' )
-        {
-        p += 1;
-        }
-      // directory is the next one for us to check:
-      DIR *dir = opendir(directory);
-      if( dir )
-        {
-        while( !retval )
-          {
-          const dirent *entry = readdir(dir);
-          if( !entry )
-            {
-            break;
-            }
-          size_t len = strlen(entry->d_name);
-          if(    len > 3
-              && entry->d_name[len-3] == '.'
-              && entry->d_name[len-2] == 's'
-              && entry->d_name[len-1] == 'o'
-              )
-            {
-            strcpy(file, directory);
-            strcat(file, "/");
-            strcat(file, entry->d_name);
-            void *handle = dlopen(file, RTLD_LAZY|RTLD_NODELETE );
-            if( handle )
-              {
-              retval = dlsym(handle, unmangled_name);
-              if( retval )
-                {
-                already_found[unmangled_name] = retval;
-                break;
-                }
-              retval = dlsym(handle, mangled_name);
-              if( retval )
-                {
-                already_found[mangled_name] = retval;
-                break;
-                }
-              dlclose(handle);
-              }
-            }
-          }
-        closedir(dir);
-        }
-      }
+    path = directory;
+    path += '/';
+    }
+  path += file;
+  void * handle = dlopen(path.c_str(), RTLD_NOW|RTLD_NODELETE );
+  if( handle )
+    {
+    retval = dlsym(handle, name.c_str());
+    dlclose(handle);
     }
   return retval;
   }
 
-extern "C"
+static
 void *
-__gg__function_handle_from_cobpath( char *unmangled_name, char *mangled_name)
+find_in_dirs( const std::vector<std::string> &directories,
+              const std::string &fileUPPER,
+              const std::string &fileMiddle,
+              const std::string &filelower,
+              const std::string &unmangled_name,
+              const std::string &mangled_name)
   {
-  void *retval;
+  // We know fileUPPER and unmangled_name are not empty.
+  // The others might be empty.
+  assert( !fileUPPER.empty() );
+  assert( !unmangled_name.empty() );
 
-  // We search for a function.  We check first for the unmangled name, and then
-  // the mangled name.  We do this first for the executable, then for .so
-  // files in COBPATH, and then for files in LD_LIBRARY_PATH
+  void *retval = NULL;
+  for( auto it= directories.begin(); it!=directories.end(); it++)
+    {
+    std::string directory = *it;
 
-  static void *handle_executable = NULL;
-  if( !handle_executable )
-    {
-    handle_executable = dlopen(NULL, RTLD_NOW);
-    }
-  retval = dlsym(handle_executable, unmangled_name);
-  if( !retval )
-    {
-    retval = dlsym(handle_executable, mangled_name);
-    }
-  if( !retval )
-    {
-    const char *COBPATH = getenv("GCOBOL_LIBRARY_PATH");
-    retval = find_in_dirs(COBPATH, unmangled_name, mangled_name);
-    }
-  if( !retval )
-    {
-    const char *LD_LIBRARY_PATH = getenv("LD_LIBRARY_PATH");
-    retval = find_in_dirs(LD_LIBRARY_PATH, unmangled_name, mangled_name);
+    retval = do_the_dl_thing(directory.c_str(),
+                             fileUPPER,
+                             unmangled_name);
+    if( retval )
+      {
+      goto bugout;
+      }
+    if( !mangled_name.empty() )
+      {
+      retval = do_the_dl_thing(directory.c_str(),
+                               fileUPPER,
+                               mangled_name);
+      if( retval )
+        {
+        goto bugout;
+        }
+      }
+
+    if( !fileMiddle.empty() )
+      {
+      retval = do_the_dl_thing(directory.c_str(),
+                               fileMiddle,
+                               unmangled_name);
+      if( retval )
+        {
+        goto bugout;
+        }
+      if( !mangled_name.empty() )
+        {
+        retval = do_the_dl_thing(directory.c_str(),
+                                 fileMiddle,
+                                 mangled_name);
+        if( retval )
+          {
+          goto bugout;
+          }
+        }
+      }
+    if( !filelower.empty() )
+      {
+      retval = do_the_dl_thing(directory.c_str(),
+                               filelower,
+                               unmangled_name);
+      if( retval )
+        {
+        goto bugout;
+        }
+      if( !mangled_name.empty() )
+        {
+        retval = do_the_dl_thing(directory.c_str(),
+                                 filelower,
+                                 mangled_name);
+        if( retval )
+          {
+          goto bugout;
+          }
+        }
+      }
     }
 
+  retval = do_the_dl_thing(nullptr,
+                           fileUPPER,
+                           unmangled_name);
+  if( retval )
+    {
+    goto bugout;
+    }
+
+  if( !mangled_name.empty() )
+    {
+    retval = do_the_dl_thing(nullptr,
+                             fileUPPER,
+                             mangled_name);
+    if( retval )
+      {
+      goto bugout;
+      }
+    }
+
+  if( !fileMiddle.empty() )
+    {
+    retval = do_the_dl_thing(nullptr,
+                             fileMiddle,
+                             unmangled_name);
+    if( retval )
+      {
+      goto bugout;
+      }
+    if( !mangled_name.empty() )
+      {
+      retval = do_the_dl_thing(nullptr,
+                               fileMiddle,
+                               mangled_name);
+      if( retval )
+        {
+        goto bugout;
+        }
+      }
+    }
+  if( !filelower.empty() )
+    {
+    retval = do_the_dl_thing(nullptr,
+                             filelower,
+                             unmangled_name);
+    if( retval )
+      {
+      goto bugout;
+      }
+    if( !mangled_name.empty() )
+      {
+      retval = do_the_dl_thing(nullptr,
+                               filelower,
+                               mangled_name);
+      if( retval )
+        {
+        goto bugout;
+        }
+      }
+    }
+  bugout:
+  return retval;
+  }
+
+static void *
+function_handle_from_cobpath( const char *unmangled_name_,
+                              const char *mangled_name_,
+                              int         call_convention)
+  {
+  void *retval = NULL;
+
+  /* We attempt to look up a function FooBar.
+     We first look for FooBar in the function.
+     We then look for foobar in the function.
+     We then scan the directories in COBPATH.  In each directory, we look for
+     the function name in
+        FOOBAR.so
+        FooBar.so
+        foobar.so
+     We then allow dlopen to use its defaults to find
+        FooBar
+        foobar
+     We then return NULL, indicating failure. */
+
+  std::string unmangled_name = unmangled_name_;
+  std::string mangled_name   = mangled_name_;
+
+  if( call_convention == 'N' )
+    {
+    // This is Native COBOL
+    // Use the mangled, lowercase name.
+    unmangled_name = mangled_name;
+    mangled_name.clear();
+    }
+  else
+    {
+    // This is Verbatim, C-style.
+    mangled_name.clear();
+    }
+
+  std::string fileUPPER;
+  std::string fileMiddle;
+  std::string filelower;
+
+  static std::unordered_map<std::string, void *> already_searched;
+  std::unordered_map<std::string, void *>::const_iterator it =
+                          already_searched.find(unmangled_name);
+  if( it != already_searched.end() )
+    {
+    // We've already searched for this one, so return the result from the
+    // original attempt.
+    retval = it->second;
+    }
+  else
+    {
+    // Look for unmangled in the executable
+    static void *handle_executable = NULL;
+    if( !handle_executable )
+      {
+      handle_executable = dlopen(NULL, RTLD_NOW);
+      }
+
+    retval = dlsym(handle_executable, unmangled_name.c_str());
+    if( retval )
+      {
+      goto bugout;
+      }
+
+    // Look for mangled_name in the executable, provided it is not the same as
+    // unmangled name:
+    if( mangled_name == unmangled_name )
+      {
+      mangled_name.clear();
+      }
+    else
+      {
+      retval = dlsym(handle_executable, mangled_name.c_str());
+      if( retval )
+        {
+        goto bugout;
+        }
+      }
+
+    // We are going to be looking for a .so file with our entry point in it.
+    // Build up the three filename roots:
+    fileUPPER.clear();
+    for(size_t i=0; i<unmangled_name.size(); i++)
+      {
+      char ch = unmangled_name[i];
+      fileUPPER += (ch >= 'a' && ch <= 'z') ? ch - 'a' + 'A' : ch;
+      }
+    fileUPPER += ".so";
+
+    fileMiddle = unmangled_name;
+    fileMiddle += ".so";
+
+    filelower.clear();
+    for(size_t i=0; i<unmangled_name.size(); i++)
+      {
+      char ch = unmangled_name[i];
+      filelower += (ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch;
+      }
+    filelower += ".so";
+
+    // Do some extra work here to avoid extra work later.
+    if( fileMiddle == fileUPPER )
+      {
+      fileMiddle.clear();
+      }
+    if( filelower == fileMiddle )
+      {
+      filelower.clear();
+      }
+
+    // We need to search through the COBPATH directories:
+    static bool initialized = false;
+    static std::vector<std::string> directories;
+    static std::vector<std::string> dummy;
+    if( !initialized )
+      {
+      initialized = true;
+      const char *COBPATH = getenv("COBPATH");
+      const char *p = COBPATH;
+      while( p && *p )
+        {
+        std::string directory;
+        while( *p && *p != ':' )
+          {
+          directory += *p++;
+          }
+        if( *p == ':' )
+          {
+          p += 1;
+          }
+        if( directory.empty() )
+          {
+          break;
+          }
+        directories.push_back(directory);
+        }
+      }
+
+    if( !directories.empty() )
+      {
+      retval = find_in_dirs(directories,
+                            fileUPPER,
+                            fileMiddle,
+                            filelower,
+                            unmangled_name,
+                            mangled_name);
+      if( retval )
+        {
+        goto bugout;
+        }
+      }
+    retval = find_in_dirs(dummy,
+                          fileUPPER,
+                          fileMiddle,
+                          filelower,
+                          unmangled_name,
+                          mangled_name);
+    bugout:
+    already_searched[unmangled_name] = retval;
+    }
   return retval;
   }
 
@@ -12145,9 +11682,29 @@ __gg__just_mangle_name( const cblc_field_t  *field,
   }
 
 extern "C"
+void
+__gg__call_warning_message(const cblc_field_t *name,
+                           const char *filename,
+                           int line_number)
+  {
+  char *mangled_name = nullptr;
+  __gg__just_mangle_name(name, &mangled_name);
+
+  fprintf(stderr,
+          "WARNING: %s:%d \"CALL %s\" not found"
+          " with no \"CALL ON EXCEPTION\" phrase.\n"
+          "(You might need -rdynamic or --export-dynamic for symbols"
+          " in the executable.)\n",
+          filename,
+          line_number,
+          mangled_name);
+  }
+
+extern "C"
 void *
 __gg__function_handle_from_literal(int         program_id,
-                                   const char *literal)
+                                   const char *literal,
+                                   int         call_convention )
   {
   void *retval = NULL;
   static char ach_unmangled[1024];
@@ -12179,7 +11736,9 @@ __gg__function_handle_from_literal(int         program_id,
     }
   else
     {
-    retval = __gg__function_handle_from_cobpath(ach_unmangled, ach_mangled);
+    retval = function_handle_from_cobpath(ach_unmangled,
+                                          ach_mangled,
+                                          call_convention);
     }
 
   return retval;
@@ -12190,7 +11749,8 @@ void *
 __gg__function_handle_from_name(int                 program_id,
                                 const cblc_field_t *field,
                                 size_t              offset,
-                                size_t              length )
+                                size_t              length,
+                                int                 call_convention )
   {
   void *retval = NULL;
   static char ach_name[1024];
@@ -12239,10 +11799,34 @@ __gg__function_handle_from_name(int                 program_id,
     }
   else
     {
-    retval = __gg__function_handle_from_cobpath(ach_unmangled, ach_mangled);
+    retval = function_handle_from_cobpath(ach_unmangled,
+                                          ach_mangled,
+                                          call_convention);
     }
 
   return retval;
+  }
+
+extern "C"
+void
+__gg__propagate_linkage_offsets(void * const fields[],
+                               unsigned char * const *base_address,
+                               size_t count)
+  {
+  for( size_t i = 0; i < count; ++i )
+    {
+    cblc_field_t *field = static_cast<cblc_field_t *>(fields[i]);
+    unsigned char *base = *base_address;
+    if( base )
+      {
+      field->data = base + field->offset;
+      }
+    else
+      {
+      // Do not read offset, or perform pointer arithmetic, for a null base.
+      field->data = nullptr;
+      }
+    }
   }
 
 extern "C"
@@ -12668,7 +12252,7 @@ __gg__allocate( cblc_field_t       *first,
     }
   }
 
-static std::vector<std::string>module_name_stack;
+
 
 extern "C"
 void
@@ -12686,6 +12270,13 @@ __gg__module_name_pop()
     __gg__abort("__gg__module_name_pop(): module_name_stack is empty");
     }
   module_name_stack.pop_back();
+  }
+
+extern "C"
+const std::vector<std::string> &
+__gg__get_module_names()
+  {
+  return module_name_stack;
   }
 
 extern "C"
@@ -13138,24 +12729,15 @@ void
 __gg__refer_from_string(cblc_field_t *field,
                          size_t field_offset,
                          size_t field_size,
-                   const char *string)
+                   const char *string,
+                         size_t string_length)
   {
-  // 'string' has to be in the 'field' encoding.  Use this when the input
-  // might, or might not, be nul-terminated, and you don't want a
-  // nul-terminator in the data of the target field.  For intermediates, the
-  // string must be nul-terminated
-  const charmap_t *charmap = __gg__get_charmap(field->encoding);
-  if( field->attr & intermediate_e )
-    {
-    field_size = SSIZE_MAX;
-    }
-  size_t nbytes = charmap->strlen(string, field_size);
-  if( field->attr & intermediate_e )
-    {
-    __gg__adjust_dest_size(field, nbytes);
-    field_size  = nbytes;
-    }
-  __gg__field_from_string(field, field_offset, field_size, string, nbytes);
+  // 'string' has to be in the 'field' encoding.
+  __gg__field_from_string(field,
+                          field_offset,
+                          field_size,
+                          string,
+                          string_length);
   }
 
 extern "C"
@@ -14541,6 +14123,51 @@ __gg__set_exception_call(const cblc_field_t *field,
                                           &nbytes);
   }
 
+/* A null warning_filename suppresses the warning, not exception bookkeeping.
+   This wrapper is only for literal CALL statements; other resolver users
+   retain the original resolver interface without CALL exception bookkeeping. */
+extern "C"
+void *
+__gg__resolve_literal_call(int program_id,
+                          const char *literal,
+                          int call_convention,
+                          const cblc_field_t *field,
+                          const char *warning_filename,
+                          int warning_line)
+  {
+  void *target = __gg__function_handle_from_literal(program_id,
+                                                   literal,
+                                                   call_convention);
+
+  if( target == nullptr )
+    {
+    __gg__set_exception_call(field, 0);
+    __gg__set_exception_code(ec_program_not_found_e, 1);
+
+    if( warning_filename != nullptr )
+      {
+      __gg__call_warning_message(field, warning_filename, warning_line);
+      }
+    }
+
+  return target;
+  }
+
+/* Keep the six-argument entry point available for existing generated code. */
+extern "C"
+void *
+__gg__resolve_literal_call_descriptor(
+  const cblc_literal_call_descriptor *descriptor)
+  {
+  return __gg__resolve_literal_call(
+           descriptor->program_id,
+           descriptor->literal,
+           descriptor->call_convention,
+           static_cast<const cblc_field_t *>(descriptor->field),
+           descriptor->warning_filename,
+           descriptor->warning_line);
+  }
+
 extern "C"
 int
 __gg__prohibited(const cblc_field_t *field, __int128 value)
@@ -14696,4 +14323,50 @@ __gg__move_stash_release(const unsigned char *stash)
     }
 
   move_stashes.depth -= 1;
+  }
+
+extern "C"
+int
+__gg__compare_numdisp_alpha(      cblc_field_t  *left,
+                                  size_t         left_offset,
+                                  cblc_field_t  *right,
+                                  size_t         right_offset,
+                                  size_t         right_length,
+                                  int            flags)
+  {
+  // 'left' is numdisp.  We MOVE it to an alphanumeric of the correct size.
+  const charmap_t *charmap_left = __gg__get_charmap(left->encoding);
+  size_t left_size = left->capacity;
+  if( left->attr & separate_e )
+    {
+    left_size -= charmap_left->stride();
+    }
+
+  cblc_field_t numdisp = {};
+  unsigned char numdisp_data[256];
+
+  numdisp.type = FldAlphanumeric;
+  numdisp.encoding = left->encoding;
+  numdisp.data = numdisp_data,
+  numdisp.capacity = left_size;
+  __gg__move( &numdisp,
+              0, // Offset
+              numdisp.capacity,
+              left,
+              left_offset,
+              left->capacity,
+              0,
+              truncation_e );
+
+  int retval;
+  retval = __gg__compare(&numdisp,
+                          0,
+                          numdisp.capacity,
+                          flags & 2 ? REFER_T_MOVE_ALL : 0,
+                          right,
+                          right_offset,
+                          right_length,
+                          flags & 1 ? REFER_T_MOVE_ALL : 0,
+                          0 );
+  return retval;
   }

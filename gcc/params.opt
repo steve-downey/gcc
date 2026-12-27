@@ -261,6 +261,10 @@ Threshold ipa-cp opportunity evaluation that is still considered beneficial to c
 Common Joined UInteger Var(param_ipa_cp_loop_hint_bonus) Init(64) Param Optimization
 Compile-time bonus IPA-CP assigns to candidates which make loop bounds or strides known.
 
+-param=ipa-cp-profile-runtime-scaling=
+Common Joined UInteger Var(param_ipa_cp_profile_runtime_scaling) Init(19) Param Optimization
+With profile feedback, by how many bits to shift the run-time before it is used as the basis for IPA-CP evaluations.
+
 -param=ipa-cp-max-recursive-depth=
 Common Joined UInteger Var(param_ipa_cp_max_recursive_depth) Init(8) Param Optimization
 Maximum depth of recursive cloning for self-recursive function.
@@ -298,7 +302,7 @@ Common Joined UInteger Var(param_ipa_cp_value_list_size) Init(8) Param Optimizat
 Maximum size of a list of values associated with each parameter for interprocedural constant propagation.
 
 -param=ipa-jump-function-lookups=
-Common Joined UInteger Var(param_ipa_jump_function_lookups) Init(8) Param Optimization
+Common Joined UInteger Var(param_ipa_jump_function_lookups) Init(64) Param Optimization
 Maximum number of statements visited during jump function offset discovery.
 
 -param=ipa-max-aa-steps=
@@ -318,7 +322,7 @@ Common Joined UInteger Var(param_ipa_max_loop_predicates) Init(16) Param Optimiz
 Maximum number of different predicates used to track properties of loops in IPA analysis.
 
 -param=ipa-max-switch-predicate-bounds=
-Common Joined UInteger Var(param_ipa_max_switch_predicate_bounds) Init(5) Param Optimization
+Common Joined UInteger Var(param_ipa_max_switch_predicate_bounds) Init(8) Param Optimization
 Maximal number of boundary endpoints of case ranges of switch statement used during IPA function summary generation.
 
 -param=ipa-sra-deref-prob-threshold=
@@ -616,7 +620,7 @@ The maximum amount of memory to be allocated by GCSE, in kilobytes.
 
 -param=max-goto-duplication-insns=
 Common Joined UInteger Var(param_max_goto_duplication_insns) Init(8) Param Optimization
-The maximum number of insns to duplicate when unfactoring computed gotos.
+The maximum number of insns to duplicate when unfactoring computed gotos or switch dispatches.
 
 -param=max-grow-copy-bb-insns=
 Common Joined UInteger Var(param_max_grow_copy_bb_insns) Init(8) Param Optimization
@@ -980,7 +984,7 @@ Use internal function id in profile lookup.
 
 -param=ranger-debug=
 Common Joined Var(param_ranger_debug) Enum(ranger_debug) Init(RANGER_DEBUG_NONE) Param Optimization
---param=ranger-debug=[none|trace|gori|cache|tracegori|all] Specifies the output mode for debugging ranger.
+--param=ranger-debug=[none|trace|gori|cache|relation|all] Specifies the output mode for debugging ranger.
 
 Enum
 Name(ranger_debug) Type(enum ranger_debug) UnknownError(unknown ranger debug mode %qs)
@@ -995,10 +999,10 @@ EnumValue
 Enum(ranger_debug) String(cache) Value(RANGER_DEBUG_TRACE_CACHE)
 
 EnumValue
-Enum(ranger_debug) String(gori) Value(RANGER_DEBUG_GORI)
+Enum(ranger_debug) String(gori) Value(RANGER_DEBUG_TRACE_GORI)
 
 EnumValue
-Enum(ranger_debug) String(tracegori) Value(RANGER_DEBUG_TRACE_GORI)
+Enum(ranger_debug) String(relation) Value(RANGER_DEBUG_TRACE_RELATION)
 
 EnumValue
 Enum(ranger_debug) String(all) Value(RANGER_DEBUG_ALL)
@@ -1092,6 +1096,14 @@ A factor for tuning the upper bound that swing modulo scheduler uses for schedul
 -param=sms-min-sc=
 Common Joined UInteger Var(param_sms_min_sc) Init(2) IntegerRange(1, 2) Param Optimization
 The minimum value of stage count that swing modulo scheduler generates.
+
+-param=sprintf-fold-ltoa=
+Common Joined UInteger Var(param_sprintf_fold_ltoa) Init(1) IntegerRange(0, 1) Param Optimization
+Allow replacing a call to sprintf with %d or %u directives whose argument is not known at compile time by a call to __gcc_ltoa or __gcc_ultoa in libgcc.
+
+-param=sprintf-fold-max-pieces=
+Common Joined UInteger Var(param_sprintf_fold_max_pieces) Init(5) Param Optimization
+The maximum number of pieces (directives, plain parts and the terminating nul) in the format string of a call to sprintf that is replaced by simpler statements.
 
 -param=sra-max-scalarization-size-Osize=
 Common Joined UInteger Var(param_sra_max_scalarization_size_size) Param Optimization
@@ -1294,6 +1306,18 @@ Bound on number of runtime checks inserted by the vectorizer's loop versioning f
 -param=vect-partial-vector-usage=
 Common Joined UInteger Var(param_vect_partial_vector_usage) Init(2) IntegerRange(0, 2) Param Optimization NoOffload
 Controls how loop vectorizer uses partial vectors.  0 means never, 1 means only for loops whose need to iterate can be removed, 2 means for all loops.  The default value is 2.
+
+-param=vect-bb-prefer-partial-vectors=
+Common Joined UInteger Var(param_vect_bb_prefer_partial_vectors) Init(0) IntegerRange(0, 1) Param Optimization NoOffload
+Whether the basic block vectorizer prefers using partial vectors to splitting groups of isomorphic statements.  0 means no, 1 means yes.  The default value is 0.
+
+-param=vect-hssr-usage=
+Common Joined UInteger Var(param_vect_hssr_usage) Init(2) IntegerRange(0, 3) Param Optimization NoOffload
+Controls how loop vectorizer uses hardware safe speculative loads.  0 means never, 1 means only when profitable, 2 means whenever profitable possibly as a versioned option, 3 means whenever possible.  The default value is 2.
+
+-param=vect-hssr-fixup-branch=
+Common Joined UInteger Var(param_vect_hssr_fixup_branch) Init(1) IntegerRange(0, 1) Param Optimization NoOffload
+Controls if HSSR vectorization should emit a HSSR fault detection and branch to HSSR fixup logic, or should include HSSR fixup logic in the loop body unconditionally.  A value of 1 means to emit the detection and branch, and 0 means include the fixup logic unconditionally.
 
 -param=vect-inner-loop-cost-factor=
 Common Joined UInteger Var(param_vect_inner_loop_cost_factor) Init(50) IntegerRange(1, 10000) Param Optimization NoOffload

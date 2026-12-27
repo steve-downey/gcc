@@ -97,7 +97,7 @@ proc verify_exit_status { executable wres } {
 #  @@ -113,8 +113,6 @@ proc host_execute {args} {
 #       set timetol 0
 #       set arguments ""
-#   
+#
 #  -    expect_before buffer_full { perror "Buffer full" }
 #  -
 #       if { [llength $args] == 0} {
@@ -166,8 +166,8 @@ proc fixed_host_execute {args} {
     verbose "args: $args" 2
 
     # We checked that the executable exists above, and can be executed, but
-    # that does not cover other reasons that the launch could fail (e.g.
-    # missing or malformed params); catch such cases here and report them.
+    # that does not cover other reasons that the launch could fail (e.g.
+    # missing or malformed params); catch such cases here and report them.
     set err [catch "spawn -noecho $args" pid]
     set sub_proc_id $spawn_id
     if { $pid <= 0 || $err != 0 || $sub_proc_id < 0 } {
@@ -183,14 +183,14 @@ proc fixed_host_execute {args} {
     }
 
     # If we get a buffer-full error, that seems to be unrecoverable so try to
-    # exit in a reasonable manner to avoid wedged processes.
+    # exit in a reasonable manner to avoid wedged processes.
     expect_after full_buffer {
         verbose -log "fixed_host_execute: $args FULL BUFFER"
         # FIXME: this all assumes that closing the connection will cause the
         # sub-process to terminate (but that is not going to be the case if,
         # for example, there is something started with -nohup somewhere).
         # We should explicitly kill it here.
-        # Set the process to be a nowait exit.
+        # Set the process to be a nowait exit.
         wait -nowait -i $sub_proc_id
         catch close
         perror "${executable} got full_buffer"
@@ -204,10 +204,10 @@ proc fixed_host_execute {args} {
     if { [istarget *-*-darwin*] } {
         set endline "\r(\r)*\n"
     }
-    
+
     # Note that the logic here assumes that we cannot (validly) get single
     # carriage return or line feed characters in the stream.  If those occur,
-    # it will stop any further matching.  We arange for the matching to be
+    # it will stop any further matching.  We arange for the matching to be
     # at the start of the buffer - so that if there is any spurious output
     # to be discarded, it must be done explicitly - not by matching part-way
     # through the buffer.
@@ -245,7 +245,7 @@ proc fixed_host_execute {args} {
 	    exp_continue
 	}
 	-re "^$prefix$endline" {
-            # This matches and discards any other lines (including blank ones).
+            # This matches and discards any other lines (including blank ones).
             if { [string length $expect_out(buffer)] <= 2 } {
                 set output "blank line"
             } else {
@@ -278,12 +278,12 @@ proc fixed_host_execute {args} {
     # complete; only attempt this on a valid spawn.
     if { $sub_proc_id > 0 } {
         verbose "waiting for $sub_proc_id" 1
-        # Be explicit about what we are waiting for.
+        # Be explicit about what we are waiting for.
         catch "wait -i $sub_proc_id" wres
         verbose "wres: $wres" 2
         verify_exit_status $executable $wres
     }
- 
+
     if $run_under_valgrind {
 	upvar 2 name name
 	# Use xfail to report leaks, as libgccjit isn't yet clean of
@@ -394,6 +394,14 @@ proc dg-jit-set-exe-params { args } {
 # For test-debuginfo.c. Starts gdb, does cmds and checks the output against match
 proc jit-check-debug-info { obj_file cmds match } {
     verbose "Checking debug info for $obj_file with match: $match"
+
+    if { [istarget *-*-darwin*] } {
+        # Most Darwin versions have no GDB installed, and the ones that do
+        # have a version that is too old for these tests.
+	set what [string trim [string map [list "\n" ""] [join $cmds "; "]]]
+	unsupported "[testname-for-summary]: debug info ($what): needs GDB:"
+	return
+    }
 
     if { [catch {exec gdb -v} fid] } {
         verbose "No gdb seems to be in path. Can't check debug info. Reporting 'unsupported'."
@@ -683,7 +691,7 @@ proc jit-dg-test { prog do_what extra_tool_flags } {
     if $preserve_executables {
 	set output_file ""
     }
-    
+
     return [list $comp_output $output_file]
 }
 
@@ -769,7 +777,7 @@ proc jit-run-executable { args } {
 	pass "${executable-name} execution test"
 	verbose "Exec succeeded." 3
 	set texttmp ${dg-output-text}
-	if { ![regexp $texttmp ${output}] } {
+	if { ![regexp -- $texttmp ${output}] } {
 	    fail "${executable-name} output pattern test, is ${output}, should match $texttmp"
 	    verbose "Failed test for output pattern $texttmp" 3
 	} else {
@@ -876,7 +884,7 @@ proc jit-verify-assembler-output { args } {
     close $f
 
     # Verify that the assembly matches the regex.
-    if { ![regexp ${dg-output-text} $content] } {
+    if { ![regexp -- ${dg-output-text} $content] } {
 	fail "${asm_filename} output pattern test, is ${content}, should match ${dg-output-text}"
 	verbose "Failed test for output pattern ${dg-output-text}" 3
     } else {
@@ -922,7 +930,7 @@ proc jit-verify-assembler-output-not { args } {
     close $f
 
     # Verify that the assembly matches the regex.
-    if { [regexp ${dg-output-text} $content] } {
+    if { [regexp -- ${dg-output-text} $content] } {
 	fail "${asm_filename} output pattern test, is ${content}, should not match ${dg-output-text}"
 	verbose "Failed test for output pattern ${dg-output-text}" 3
     } else {

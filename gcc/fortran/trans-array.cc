@@ -87,6 +87,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "attribs.h" /* For lookup_attribute.  */
 #include "trans.h"
 #include "fold-const.h"
+#include "stor-layout.h" /* For min_align_of_type.  */
 #include "constructor.h"
 #include "trans-types.h"
 #include "trans-array.h"
@@ -483,8 +484,7 @@ is_pointer_array (tree expr)
 
   /* The field declaration is marked as a pointer array.  */
   if (TREE_CODE (expr) == COMPONENT_REF
-      && GFC_DECL_PTR_ARRAY_P (TREE_OPERAND (expr, 1))
-      && !GFC_CLASS_TYPE_P (TREE_TYPE (TREE_OPERAND (expr, 1))))
+      && GFC_DECL_PTR_ARRAY_P (TREE_OPERAND (expr, 1)))
     return true;
 
   return false;
@@ -496,11 +496,34 @@ is_pointer_array (tree expr)
    either a descriptor or the local decl of a descriptorless dummy array,
    which keeps the descriptor it was built from as the saved one.  */
 
-static tree
-span_addressed_array (tree expr)
+static bool
+is_span_addressed_array (tree expr)
 {
   if (is_pointer_array (expr))
-    return expr;
+    {
+      /* For classes, index arrays using the size from the virtual pointer if
+	 the array is contiguous.  Otherwise use the span.  */
+      if (TREE_CODE (expr) == COMPONENT_REF
+	  && GFC_CLASS_TYPE_P (TREE_TYPE (TREE_OPERAND (expr, 0)))
+	  && TYPE_LANG_SPECIFIC (TREE_TYPE (expr)))
+	{
+	  switch (GFC_TYPE_ARRAY_AKIND (TREE_TYPE (expr)))
+	    {
+	    case GFC_ARRAY_ASSUMED_SHAPE_CONT:
+	    case GFC_ARRAY_ASSUMED_RANK_CONT:
+	    case GFC_ARRAY_ASSUMED_RANK_ALLOCATABLE:
+	    case GFC_ARRAY_ASSUMED_RANK_POINTER_CONT:
+	    case GFC_ARRAY_ALLOCATABLE:
+	    case GFC_ARRAY_POINTER_CONT:
+	      return false;
+
+	    default:
+	      break;
+	    }
+	}
+
+      return true;
+    }
 
   if (VAR_P (expr)
       && GFC_DECL_PTR_ARRAY_P (expr)
@@ -508,9 +531,85 @@ span_addressed_array (tree expr)
       && GFC_ARRAY_TYPE_P (TREE_TYPE (expr))
       && DECL_LANG_SPECIFIC (expr)
       && GFC_DECL_SAVED_DESCRIPTOR (expr))
-    return expr;
+    return true;
 
-  return NULL_TREE;
+  return false;
+}
+
+
+/* Return true if the spacing of the elements of a directly passed actual
+   argument can be folded into the strides of the dummy's descriptor, so
+   that the elements are addressed by a constant element length instead of
+   by the span.  */
+
+bool
+gfc_span_folds_into_stride (gfc_symbol *sym)
+{
+  if (!gfc_dummy_requires_direct_arg (sym))
+    return false;
+
+  /* A character element length is not necessarily constant and a complex or
+     derived type can be larger than its alignment.  */
+  if (sym->ts.type != BT_INTEGER
+      && sym->ts.type != BT_REAL
+      && sym->ts.type != BT_LOGICAL)
+    return false;
+
+  /* An assumed rank dummy has no strides to fold the spacing into.  */
+  if (!sym->as || sym->as->type != AS_ASSUMED_SHAPE || sym->as->rank < 1)
+    return false;
+
+  tree etype = gfc_typenode_for_spec (&sym->ts);
+  tree size = etype ? TYPE_SIZE_UNIT (etype) : NULL_TREE;
+
+  return (size
+	  && tree_fits_uhwi_p (size)
+	  && tree_to_uhwi (size) == min_align_of_type (etype));
+}
+
+
+/* Check if a dummy argument must be addressed using the span of its
+   descriptor.  Where the spacing of the elements is folded into the strides
+   instead, the dummy is addressed like any other array and its descriptor is
+   built with the element length as span, so it is not span addressed.  */
+
+bool
+gfc_is_span_addressed_dummy (gfc_symbol *sym)
+{
+  return gfc_dummy_requires_direct_arg (sym)
+	 && !gfc_span_folds_into_stride (sym);
+}
+
+
+/* Set se->expr to a test that the span of the descriptor of ARG is the
+   element length, ie. that its elements are not subobjects of larger
+   ones.  */
+
+void
+gfc_conv_span_is_elem_len (gfc_se *se, gfc_expr *arg)
+{
+  gfc_se argse;
+  gfc_ss *ss;
+
+  if (arg->ts.type == BT_CLASS)
+    gfc_add_class_array_ref (arg);
+
+  ss = gfc_walk_expr (arg);
+  gcc_assert (ss != gfc_ss_terminator);
+
+  gfc_init_se (&argse, NULL);
+  argse.data_not_needed = 1;
+  gfc_conv_expr_descriptor (&argse, arg);
+  gfc_add_block_to_block (&se->pre, &argse.pre);
+  gfc_add_block_to_block (&se->post, &argse.post);
+  gfc_free_ss_chain (ss);
+
+  tree desc = gfc_evaluate_now (argse.expr, &se->pre);
+  tree span = gfc_conv_descriptor_span_get (desc);
+  tree elem_len = fold_convert (TREE_TYPE (span),
+				gfc_conv_descriptor_elem_len_get (desc));
+  se->expr = fold_build2_loc (input_location, EQ_EXPR, boolean_type_node,
+			      span, elem_len);
 }
 
 
@@ -569,6 +668,29 @@ class_array_element_size (tree decl, bool unlimited)
 }
 
 
+/* Given a data reference EXPR, return the main underlying declaration
+   (variable, parameter, etc) if there is one, otherwise return NULL_TREE.
+   Having the declaration gives access to the additional metadata stored in
+   its lang-specific node.  */
+
+static tree
+get_main_decl (tree expr)
+{
+  tree decl = expr;
+  while (decl && !DECL_P (decl))
+    {
+      if (TREE_CODE (decl) == ADDR_EXPR
+	  || INDIRECT_REF_P (decl)
+	  || CONVERT_EXPR_P (decl))
+	decl = TREE_OPERAND (decl, 0);
+      else
+	decl = NULL_TREE;
+    }
+
+  return decl;
+}
+
+
 /* Return the span of an array.  */
 
 tree
@@ -578,10 +700,12 @@ gfc_get_array_span (tree desc, gfc_expr *expr)
   gfc_symbol *sym = (expr && expr->expr_type == EXPR_VARIABLE) ?
 		    expr->symtree->n.sym : NULL;
 
-  if (tree span = GFC_DECL_GET_SPAN (desc))
+  tree decl = get_main_decl (desc);
+
+  if (tree span = GFC_DECL_GET_SPAN (decl ? decl : desc))
     /* A span addressed dummy loaded its span on entry.  */
     tmp = span;
-  else if (span_addressed_array (desc)
+  else if (is_span_addressed_array (desc)
 	   || (get_CFI_desc (NULL, expr, &desc, NULL)
 	       && (POINTER_TYPE_P (TREE_TYPE (desc))
 		   ? GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (TREE_TYPE (desc)))
@@ -3891,6 +4015,8 @@ build_class_array_ref (gfc_se *se, tree base, tree index)
     }
 
   se->class_vptr = gfc_evaluate_now (gfc_class_vptr_get (decl), &se->pre);
+  se->class_len = gfc_evaluate_now (gfc_class_len_or_zero_get (decl),
+				    &se->pre);
 
   size = gfc_class_vtab_size_get (decl);
   /* For unlimited polymorphic entities then _len component needs to be
@@ -3986,9 +4112,10 @@ gfc_conv_scalarized_array_ref (gfc_se * se, gfc_array_ref * ar,
   /* A pointer array component can be detected from its field decl. Fix
      the descriptor, mark the resulting variable decl and pass it to
      gfc_build_array_ref.  */
-  if (span_addressed_array (info->descriptor)
-      || (expr && expr->ts.deferred && info->descriptor
-	  && GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (info->descriptor))))
+  if (is_span_addressed_array (info->descriptor)
+      || (expr && ((expr->ts.deferred && info->descriptor
+		    && GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (info->descriptor)))
+		   || (expr && gfc_expr_attr (expr).pdt_string))))
     {
       if (TREE_CODE (info->descriptor) == COMPONENT_REF)
 	decl = info->descriptor;
@@ -4073,6 +4200,10 @@ build_array_ref (tree desc, tree offset, tree decl, tree vptr)
 	}
     }
 
+  if (decl == NULL_TREE
+      && is_span_addressed_array (desc))
+    decl = desc;
+
   tmp = gfc_conv_array_data (desc);
   tmp = build_fold_indirect_ref_loc (input_location, tmp);
   tmp = gfc_build_array_ref (tmp, offset, decl,
@@ -4151,8 +4282,36 @@ gfc_conv_array_ref (gfc_se * se, gfc_array_ref * ar, gfc_expr *expr,
       && ar->as->type != AS_DEFERRED)
     decl = sym->backend_decl;
 
+  /* The descriptor passed for a rank-1 explicit-shape or assumed-size
+     CLASS dummy has the rank and bounds of the actual, so index from the
+     dummy's own lower bound with the stride of the descriptor.  */
+  tree seq_stride = NULL_TREE;
+  if (IS_CLASS_ARRAY (sym)
+      && sym->attr.dummy
+      && ar->as == CLASS_DATA (sym)->as
+      && ar->dimen == 1
+      && (ar->as->type == AS_EXPLICIT || ar->as->type == AS_ASSUMED_SIZE)
+      && GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (se->expr))
+      && sym->backend_decl
+      && GFC_ARRAY_TYPE_P (TREE_TYPE (sym->backend_decl)))
+    {
+      seq_stride = gfc_conv_descriptor_stride_get (se->expr,
+						   gfc_rank_cst[0]);
+      decl = sym->backend_decl;
+    }
+
   cst_offset = offset = gfc_index_zero_node;
-  add_to_offset (&cst_offset, &offset, gfc_conv_array_offset (decl));
+  if (seq_stride)
+    {
+      tree lbound = gfc_conv_array_lbound (decl, 0);
+      tree t = fold_build1_loc (input_location, NEGATE_EXPR,
+				gfc_array_index_type, lbound);
+      t = fold_build2_loc (input_location, MULT_EXPR, gfc_array_index_type,
+			   t, seq_stride);
+      add_to_offset (&cst_offset, &offset, t);
+    }
+  else
+    add_to_offset (&cst_offset, &offset, gfc_conv_array_offset (decl));
 
   /* Calculate the offsets from all the dimensions.  Make sure to associate
      the final offset so that we form a chain of loop invariant summands.  */
@@ -4220,7 +4379,7 @@ gfc_conv_array_ref (gfc_se * se, gfc_array_ref * ar, gfc_expr *expr,
 	}
 
       /* Multiply the index by the stride.  */
-      stride = gfc_conv_array_stride (decl, n);
+      stride = seq_stride ? seq_stride : gfc_conv_array_stride (decl, n);
       tmp = fold_build2_loc (input_location, MULT_EXPR, gfc_array_index_type,
 			     indexse.expr, stride);
 
@@ -4239,7 +4398,7 @@ gfc_conv_array_ref (gfc_se * se, gfc_array_ref * ar, gfc_expr *expr,
   if (get_CFI_desc (sym, expr, &decl, ar))
     decl = build_fold_indirect_ref_loc (input_location, decl);
   if (!expr->ts.deferred && !sym->attr.codimension
-      && span_addressed_array (se->expr))
+      && is_span_addressed_array (se->expr))
     {
       if (INDIRECT_REF_P (se->expr))
 	decl = TREE_OPERAND (se->expr, 0);
@@ -4248,16 +4407,14 @@ gfc_conv_array_ref (gfc_se * se, gfc_array_ref * ar, gfc_expr *expr,
     }
   else if (expr->ts.deferred
 	   || (sym->ts.type == BT_CHARACTER
-	       && sym->attr.select_type_temporary))
+	       && sym->attr.select_type_temporary)
+	   || (expr->ts.type == BT_CHARACTER
+	       && GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (se->expr))
+	       && gfc_expr_attr (expr).pdt_string))
     {
-      if (GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (se->expr)))
-	{
-	  decl = se->expr;
-	  if (INDIRECT_REF_P (decl))
-	    decl = TREE_OPERAND (decl, 0);
-	}
-      else
-	decl = sym->backend_decl;
+      decl = se->expr;
+      if (INDIRECT_REF_P (decl))
+	decl = TREE_OPERAND (decl, 0);
     }
   else if (sym->ts.type == BT_CLASS)
     {
@@ -4267,7 +4424,10 @@ gfc_conv_array_ref (gfc_se * se, gfc_array_ref * ar, gfc_expr *expr,
 	  gfc_init_se (&tmpse, NULL);
 	  gfc_conv_expr (&tmpse, class_expr);
 	  if (!se->class_vptr)
-	    se->class_vptr = gfc_class_vptr_get (tmpse.expr);
+	    {
+	      se->class_vptr = gfc_class_vptr_get (tmpse.expr);
+	      se->class_len = gfc_class_len_or_zero_get (tmpse.expr);
+	    }
 	  gfc_free_expr (class_expr);
 	  decl = tmpse.expr;
 	}
@@ -6452,47 +6612,47 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
   if (!dimension)
     gcc_assert (coarray);
 
+  gfc_array_ref *ar;
   if (ref->u.ar.type == AR_FULL && expr3 != NULL)
     {
-      gfc_ref *old_ref = ref;
       /* F08:C633: Array shape from expr3.  */
-      ref = expr3->ref;
-
-      /* Find the last reference in the chain.  */
-      if (!retrieve_last_ref (&ref, &prev_ref))
+      ar = gfc_find_array_ref (expr3, true);
+      if (!ar)
 	{
 	  if (expr3->expr_type == EXPR_FUNCTION
 	      && gfc_expr_attr (expr3).dimension)
-	    ref = old_ref;
+	    ar = &ref->u.ar;
 	  else
 	    return false;
 	}
       alloc_w_e3_arr_spec = true;
     }
+  else
+    ar = &ref->u.ar;
 
   /* Figure out the size of the array.  */
-  switch (ref->u.ar.type)
+  switch (ar->type)
     {
     case AR_ELEMENT:
       if (!coarray)
 	{
 	  lower = NULL;
-	  upper = ref->u.ar.start;
+	  upper = ar->start;
 	  break;
 	}
       /* Fall through.  */
 
     case AR_SECTION:
-      lower = ref->u.ar.start;
-      upper = ref->u.ar.end;
+      lower = ar->start;
+      upper = ar->end;
       break;
 
     case AR_FULL:
-      gcc_assert (ref->u.ar.as->type == AS_EXPLICIT
+      gcc_assert (ar->as->type == AS_EXPLICIT
 		  || alloc_w_e3_arr_spec);
 
-      lower = ref->u.ar.as->lower;
-      upper = ref->u.ar.as->upper;
+      lower = ar->as->lower;
+      upper = ar->as->upper;
       break;
 
     default:
@@ -6515,8 +6675,8 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
      later will mislead the generation of the array dimensions for allocatable/
      pointer components in derived types.  */
   size = gfc_array_init_size (se->expr, alloc_w_e3_arr_spec ? expr->rank
-							   : ref->u.ar.as->rank,
-			      coarray ? ref->u.ar.as->corank : 0,
+							   : ar->as->rank,
+			      coarray ? ar->as->corank : 0,
 			      &offset, lower, upper,
 			      &se->pre, &set_descriptor_block, &overflow,
 			      expr3_elem_size, expr3, e3_arr_desc,
@@ -6545,7 +6705,7 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
 
 	  gfc_start_block (&set_status_block);
 	  gfc_add_modify (&set_status_block, status,
-			  build_int_cst (status_type, LIBERROR_ALLOCATION));
+			  build_int_cst (status_type, LIBERROR_NO_MEMORY));
 	  error = gfc_finish_block (&set_status_block);
 	}
     }
@@ -6633,7 +6793,8 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
     gfc_allocate_allocatable (&elseblock, pointer, size, token,
 			      status, errmsg, errlen, label_finish, expr,
 			      coref != NULL ? coref->u.ar.as->corank : 0,
-			      omp_cond, omp_alt_alloc, succ_add_expr);
+			      omp_cond, omp_alt_alloc, succ_add_expr,
+			      var_overflow);
   else if (non_ulimate_coarray_ptr_comp && token)
     /* The token is set only for GFC_FCOARRAY_LIB mode.  */
     gfc_allocate_using_caf_lib (&elseblock, pointer, size, token, status,
@@ -6643,7 +6804,9 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
     gfc_allocate_using_malloc (&elseblock, pointer, size, status,
 			       omp_cond, omp_alt_alloc, succ_add_expr);
 
-  if (dimension)
+  /* When STATUS is present, we give precedence to "already allocated variable"
+     error over overflow error in gfc_allocate_allocatable.  */
+  if (dimension && !(allocatable && status))
     {
       cond = gfc_unlikely (fold_build2_loc (input_location, NE_EXPR,
 			   logical_type_node, var_overflow, integer_zero_node),
@@ -7523,6 +7686,42 @@ gfc_trans_dummy_array_bias (gfc_symbol * sym, tree tmpdesc,
   if (VAR_P (GFC_TYPE_ARRAY_OFFSET (type)))
     gfc_add_modify (&init, GFC_TYPE_ARRAY_OFFSET (type), offset);
 
+  /* Fold the element spacing of the actual argument into the strides and the
+     offset, so that the elements are addressed by the constant element length
+     rather than by a span loaded from the descriptor.  */
+  if (DECL_LANG_SPECIFIC (tmpdesc) && GFC_DECL_SPAN_NORMALIZED (tmpdesc))
+    {
+      tree element = fold_convert (gfc_array_index_type,
+				   TYPE_SIZE_UNIT (gfc_get_element_type (type)));
+      tree span = gfc_evaluate_now (gfc_conv_descriptor_span_get (dumdesc),
+				    &init);
+      tree unit = fold_build2_loc (input_location, EQ_EXPR, logical_type_node,
+				   span, element);
+      tree factor = fold_build2_loc (input_location, TRUNC_DIV_EXPR,
+				     gfc_array_index_type, span, element);
+      factor = gfc_evaluate_now (factor, &init);
+
+      auto scale = [&] (tree var)
+	{
+	  tree scaled = fold_build2_loc (input_location, MULT_EXPR,
+					 gfc_array_index_type, var, factor);
+	  scaled = fold_build3_loc (input_location, COND_EXPR,
+				    gfc_array_index_type, unit, var, scaled);
+	  gfc_add_modify (&init, var, scaled);
+	};
+
+      /* A span addressed dummy is never repacked, so its strides and its
+	 offset are all variables loaded from the descriptor.  */
+      for (n = 0; n < as->rank; n++)
+	{
+	  gcc_assert (VAR_P (GFC_TYPE_ARRAY_STRIDE (type, n)));
+	  scale (GFC_TYPE_ARRAY_STRIDE (type, n));
+	}
+
+      gcc_assert (VAR_P (GFC_TYPE_ARRAY_OFFSET (type)));
+      scale (GFC_TYPE_ARRAY_OFFSET (type));
+    }
+
   /* Load the span once here, like the bounds above, so that element
      addressing does not reload it from the descriptor.  The descriptor
      itself is not available in an outlined region, such as an OpenMP
@@ -7624,11 +7823,7 @@ gfc_get_dataptr_offset (stmtblock_t *block, tree parm, tree desc, tree offset,
 
   /* An array whose elements are spaced by the span needs pointer arithmetic
      to reference an element.  */
-  tmp = build_array_ref (desc, offset, span_addressed_array (desc), NULL);
-
-  /* A spanned character element is referenced by a pointer.  */
-  if (POINTER_TYPE_P (TREE_TYPE (tmp)) && span_addressed_array (desc))
-    tmp = build_fold_indirect_ref_loc (input_location, tmp);
+  tmp = build_array_ref (desc, offset, NULL, NULL);
 
   /* Offset the data pointer for pointer assignments from arrays with
      subreferences; e.g. my_integer => my_type(:)%integer_component.  */
@@ -8089,7 +8284,9 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
       substr = info->ref && info->ref->next
 	       && info->ref->next->type == REF_SUBSTRING;
 
+      /* A vector subscript always needs a temporary.  */
       subref_array_target = (is_subref_array (expr)
+			     && !gfc_has_vector_subscript (expr)
 			     && (se->direct_byref
 				 || se->force_no_tmp
 				 || expr->ts.type == BT_CHARACTER));
@@ -8339,9 +8536,15 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
 
       lse.string_length = rse.string_length;
 
+      /* A parenthesized constructor is copied like the constructor.  */
+      gfc_expr *src = expr;
+      if (src->expr_type == EXPR_OP
+	  && src->value.op.op == INTRINSIC_PARENTHESES
+	  && src->value.op.op1->expr_type == EXPR_ARRAY)
+	src = src->value.op.op1;
       deep_copy = !se->data_not_needed
-		  && (expr->expr_type == EXPR_VARIABLE
-		      || expr->expr_type == EXPR_ARRAY);
+		  && (src->expr_type == EXPR_VARIABLE
+		      || src->expr_type == EXPR_ARRAY);
       tmp = gfc_trans_scalar_assign (&lse, &rse, expr->ts,
 				     deep_copy, false);
       gfc_add_expr_to_block (&block, tmp);
@@ -8350,6 +8553,36 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
       gfc_trans_scalarizing_loops (&loop, &block);
 
       desc = loop.temp_ss->info->data.array.descriptor;
+
+      /* The _copy of a CLASS element is deep, so finalize the temporary
+	 through the vtable to free the components of the copies.  */
+      tree ctmp = expr->ts.type == BT_CLASS && expr->expr_type == EXPR_OP
+		  ? gfc_get_class_from_expr (desc) : NULL_TREE;
+      if (ctmp)
+	{
+	  tree final_fn, has_final, elsize;
+
+	  final_fn = gfc_evaluate_now (gfc_class_vtab_final_get (ctmp),
+				       &se->post);
+	  has_final = fold_build2_loc (input_location, NE_EXPR,
+				       logical_type_node, final_fn,
+				       fold_convert (TREE_TYPE (final_fn),
+						     null_pointer_node));
+	  elsize = gfc_resize_class_size_with_len (&se->post, ctmp,
+						   gfc_class_vtab_size_get (ctmp));
+	  /* The finalization wrapper takes the rank from the descriptor.  */
+	  gfc_conv_descriptor_rank_set (&se->post, desc, loop.dimen);
+	  tmp = build_call_expr_loc (input_location,
+				     build_fold_indirect_ref_loc (input_location,
+								  final_fn),
+				     3, gfc_build_addr_expr (NULL_TREE, desc),
+				     fold_convert (gfc_charlen_type_node,
+						   elsize),
+				     boolean_false_node);
+	  tmp = build3_v (COND_EXPR, has_final, tmp,
+			  build_empty_stmt (input_location));
+	  gfc_add_expr_to_block (&se->post, tmp);
+	}
     }
   else if (expr->expr_type == EXPR_FUNCTION && !transposed_dims (ss))
     {
@@ -8406,7 +8639,8 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
       /* Set the string_length for a character array.  */
       if (expr->ts.type == BT_CHARACTER)
 	{
-	  if (deferred_array_component && !substr)
+	  if ((deferred_array_component && !substr)
+	      || expr->expr_type == EXPR_FUNCTION)
 	    se->string_length = ss_info->string_length;
 	  else
 	    se->string_length =  gfc_get_expr_charlen (expr);
@@ -8418,6 +8652,7 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
 	    tmp = se->string_length;
 
 	  if (expr->ts.deferred && expr->ts.u.cl->backend_decl
+	      && expr->expr_type != EXPR_FUNCTION
 	      && VAR_P (expr->ts.u.cl->backend_decl))
 	    gfc_add_modify (&se->pre, expr->ts.u.cl->backend_decl, tmp);
 	  else
@@ -8453,7 +8688,13 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
 	     subobject for a subreference of the array.  */
 	  if (expr->ts.type == BT_CHARACTER
 	      || (subref_array_target && !se->direct_byref))
-	    parmtype = gfc_typenode_for_spec (&expr->ts);
+	    {
+	      gfc_typespec *ts = &expr->ts;
+	      if (ts->type == BT_CLASS
+		  && ts->u.derived->attr.is_class)
+		ts = &ts->u.derived->components->ts;
+	      parmtype = gfc_typenode_for_spec (ts);
+	    }
 	  else
 	    parmtype = gfc_get_element_type (TREE_TYPE (desc));
 
@@ -9169,16 +9410,15 @@ gfc_conv_array_parameter (gfc_se *se, gfc_expr *expr, bool g77,
 	      gfc_conv_descriptor_dtype_set (&block, arr, dtype_val);
 	      gfc_conv_descriptor_rank_set (&block, arr, 1);
 	      gfc_conv_descriptor_span_set (&block, arr,
-					    gfc_conv_descriptor_span_get (arr));
+					    gfc_conv_descriptor_span_get (
+					      se->expr));
 	      gfc_conv_descriptor_offset_set (&block, arr, gfc_index_zero_node);
 	      se->expr = arr;
 	    }
 	  if (expr->rank == -1)
 	    gfc_resize_assumed_rank_dim_field (se, &block, tmp);
-	  else if (CLASS_DATA (fsym)->as->rank == -1)
-	    gfc_class_array_data_assign (&block, tmp, se->expr, false);
 	  else
-	    gfc_class_array_data_assign (&block, tmp, se->expr, true);
+	    gfc_class_array_data_assign (&block, tmp, se->expr);
 
 	  /* Handle optional.  */
 	  if (fsym && fsym->attr.optional && sym && sym->attr.optional)
@@ -9258,7 +9498,7 @@ gfc_conv_array_parameter (gfc_se *se, gfc_expr *expr, bool g77,
 	{
 	  gfc_conv_subref_array_arg (se, expr, g77,
 				     fsym ? fsym->attr.intent : INTENT_INOUT,
-				     false, fsym, proc_name, sym, true);
+				     fsym, proc_name, sym, true);
 	  return;
 	}
 
@@ -9852,7 +10092,7 @@ gfc_caf_is_dealloc_only (int caf_mode)
 enum {DEALLOCATE_ALLOC_COMP = 1, NULLIFY_ALLOC_COMP,
       COPY_ALLOC_COMP, COPY_ONLY_ALLOC_COMP, REASSIGN_CAF_COMP,
       ALLOCATE_PDT_COMP, DEALLOCATE_PDT_COMP, CHECK_PDT_DUMMY,
-      BCAST_ALLOC_COMP};
+      CHECK_PDT_INTENT_OUT_DUMMY, BCAST_ALLOC_COMP};
 
 static gfc_actual_arglist *pdt_param_list;
 static bool generating_copy_helper;
@@ -10027,6 +10267,7 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
   int caf_dereg_mode;
   symbol_attribute *attr;
   bool deallocate_called;
+  bool intent_out = purpose == CHECK_PDT_INTENT_OUT_DUMMY;
 
   gfc_init_block (&fnblock);
 
@@ -10163,6 +10404,7 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
       bool inside_wrapper = generating_copy_helper;
 
       bool is_pdt_type = IS_PDT (c);
+      tree strlen = NULL_TREE;
 
       cdecl = c->backend_decl;
       ctype = TREE_TYPE (cdecl);
@@ -10586,7 +10828,7 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	      else
 		gfc_add_modify (&fnblock, comp,
 				build_int_cst (TREE_TYPE (comp), 0));
-	      if (gfc_deferred_strlen (c, &comp))
+	      if (!c->attr.pdt_string && gfc_deferred_strlen (c, &comp))
 		{
 		  comp = fold_build3_loc (input_location, COMPONENT_REF,
 					  TREE_TYPE (comp),
@@ -10954,6 +11196,19 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	  comp = fold_build3_loc (input_location, COMPONENT_REF, ctype,
 				  decl, cdecl, NULL_TREE);
 
+	  /* A default-initialized pointer to a PDT, or to a CLASS of a PDT, is set
+	     here, because the structure has no static initializer that could do it.
+	     The pointer has no further components to allocate.  */
+	  if (c->initializer
+	      && (c->attr.pointer
+		  || (c->ts.type == BT_CLASS && CLASS_DATA (c)->attr.class_pointer))
+	      && (IS_PDT (c) || IS_CLASS_PDT (c)))
+	    {
+	      tmp = gfc_trans_subcomponent_assign (comp, c, c->initializer, true);
+	      gfc_add_expr_to_block (&fnblock, tmp);
+	      continue;
+	    }
+
 	  /* Set the PDT KIND and LEN fields.  */
 	  if (c->attr.pdt_kind || c->attr.pdt_len)
 	    {
@@ -10993,7 +11248,6 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	    {
 	      gfc_se tse;
 	      gfc_init_se (&tse, NULL);
-	      tree strlen = NULL_TREE;
 	      gfc_expr *e = gfc_copy_expr (c->ts.u.cl->length);
 	      /* Convert the parameterized string length to its value. The
 		 string length is stored in a hidden field in the same way as
@@ -11032,7 +11286,9 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	  if (c->ts.type == BT_CLASS)
 	    comp = gfc_class_data_get (comp);
 
-	  if (c->attr.pdt_array)
+	  if (c->attr.pdt_array
+	      || (c->attr.pdt_string
+		  && GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (comp))))
 	    {
 	      gfc_se tse;
 	      int i;
@@ -11073,10 +11329,14 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 						  gfc_rank_cst[i],
 						  size);
 		  size = gfc_evaluate_now (size, &fnblock);
+		  tmp = fold_build2_loc (input_location,
+					 MULT_EXPR,
+					 gfc_array_index_type,
+					 lower, size);
 		  offset = fold_build2_loc (input_location,
 					    MINUS_EXPR,
 					    gfc_array_index_type,
-					    offset, size);
+					    offset, tmp);
 		  offset = gfc_evaluate_now (offset, &fnblock);
 		  tmp = fold_build2_loc (input_location, MINUS_EXPR,
 					 gfc_array_index_type,
@@ -11095,16 +11355,26 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 		    tmp = build_fold_indirect_ref_loc (input_location, tmp);
 		  tmp = gfc_vptr_size_get (tmp);
 		}
+	      else if (strlen != NULL_TREE)
+		tmp = strlen;
 	      else
 		tmp = TYPE_SIZE_UNIT (gfc_get_element_type (ctype));
-	      tmp = fold_convert (gfc_array_index_type, tmp);
+	      tree elem_size
+		= gfc_evaluate_now (fold_convert (gfc_array_index_type, tmp),
+				    &fnblock);
 	      size = fold_build2_loc (input_location, MULT_EXPR,
-				      gfc_array_index_type, size, tmp);
+				      gfc_array_index_type, size, elem_size);
 	      size = gfc_evaluate_now (size, &fnblock);
 	      tmp = gfc_call_malloc (&fnblock, NULL, size);
 	      gfc_conv_descriptor_data_set (&fnblock, comp, tmp);
 	      gfc_conv_descriptor_dtype_set (&fnblock, comp,
 					     gfc_get_dtype (ctype));
+	      gfc_conv_descriptor_span_set (&fnblock, comp, elem_size);
+	      if (strlen != NULL_TREE)
+		{
+		  tmp = gfc_conv_descriptor_elem_len_get (comp);
+		  gfc_add_modify (&fnblock, tmp, fold_convert (TREE_TYPE (tmp), strlen));
+		}
 
 	      if (c->initializer && c->initializer->rank)
 		{
@@ -11126,17 +11396,35 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 
 	  /* Recurse in to PDT components.  */
 	  if ((IS_PDT (c) || IS_CLASS_PDT (c))
-	      && !(c->attr.pointer || c->attr.allocatable))
+	       && !(c->attr.pointer || c->attr.allocatable))
 	    {
-	      gfc_actual_arglist *tail = c->param_list;
+	      gfc_actual_arglist *tail = c->param_list, *parms;
+	      bool ext;
+
+	      ext = gfc_get_derived_super_type (der_type) == c->ts.u.derived;
 
 	      for (; tail; tail = tail->next)
-		if (tail->expr)
-		  gfc_insert_parameter_exprs (tail->expr, pdt_param_list);
+		if (tail->spec_type != SPEC_EXPLICIT && tail->expr)
+		  break;
+
+	      if (tail && ext)
+		/* 'der_type' extends the type of this component but has no
+		   type parameters of its own and so some of the components
+		   might be assumed.  The pdt_param_list will have what is
+		   needed.  */
+		parms = pdt_param_list;
+	      else
+		/* Otherwise, use the component's type parameters.  */
+		{
+		  tail = parms = c->param_list;
+		  for (; tail; tail = tail->next)
+		    if (tail->expr)
+		      gfc_insert_parameter_exprs (tail->expr, pdt_param_list);
+		}
 
 	      tmp = gfc_allocate_pdt_comp (c->ts.u.derived, comp,
 					   c->as ? c->as->rank : 0,
-					   c->param_list);
+					   parms);
 	      gfc_add_expr_to_block (&fnblock, tmp);
 	    }
 
@@ -11167,7 +11455,7 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	  if (c->attr.pdt_array || c->attr.pdt_string)
 	    {
 	      tmp = comp;
-	      if (c->attr.pdt_array)
+	      if (GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (comp)))
 		tmp = gfc_conv_descriptor_data_get (comp);
 	      null_cond = fold_build2_loc (input_location, NE_EXPR,
 					   logical_type_node, tmp,
@@ -11203,7 +11491,7 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 			      build_empty_stmt (input_location));
 	      gfc_add_expr_to_block (&fnblock, tmp);
 
-	      if (c->attr.pdt_array)
+	      if (GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (comp)))
 		gfc_conv_descriptor_data_set (&fnblock, comp, null_pointer_node);
 	      else
 		{
@@ -11215,6 +11503,7 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	  break;
 
 	case CHECK_PDT_DUMMY:
+	case CHECK_PDT_INTENT_OUT_DUMMY:
 
 	  comp = fold_build3_loc (input_location, COMPONENT_REF, ctype,
 				  decl, cdecl, NULL_TREE);
@@ -11231,18 +11520,58 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	    {
 	      tmp = gfc_check_pdt_dummy (c->ts.u.derived, comp,
 					 c->as ? c->as->rank : 0,
-					 pdt_param_list);
+					 pdt_param_list, intent_out);
 	      gfc_add_expr_to_block (&fnblock, tmp);
 	    }
 
 	  if (!c->attr.pdt_len)
-	    continue;
+	    {
+	      gfc_se tse;
+	      if (!intent_out
+		  || c->attr.codimension
+		  || c->attr.pointer
+		  || IS_PDT (c) || IS_CLASS_PDT (c)
+		  || c->attr.pdt_comp || c->attr.pdt_kind
+		  || !c->initializer
+		  || !gfc_is_constant_expr (c->initializer)) // Just in case!
+		continue;
+
+	      /* F2023 19.6.5(24) "Invocation of a procedure that has a
+		 nonpointer, nonallocatable INTENT (OUT) dummy argument causes
+		 all nonpointer default-initialized subcomponents of the dummy
+		 argument to become defined."  */
+	      if (c->initializer->expr_type == EXPR_CONSTANT)
+		{
+		  gfc_init_se (&tse, NULL);
+		  gfc_conv_expr (&tse, c->initializer);
+		  gfc_add_modify (&fnblock, comp, tse.expr);
+		}
+	      else if (c->initializer->expr_type == EXPR_STRUCTURE)
+		{
+		  tmp = gfc_trans_structure_assign (comp, c->initializer,
+						    true, false);
+		  gfc_add_expr_to_block (&fnblock, tmp);
+		}
+	      else if (c->initializer->expr_type == EXPR_ARRAY)
+		{
+		  tree type = TREE_TYPE (TREE_TYPE (comp));
+		  tree len = GFC_TYPE_ARRAY_SIZE (TREE_TYPE (comp));
+		  len = fold_build2_loc (input_location, MULT_EXPR,
+					 TREE_TYPE (len), len,
+					 TYPE_SIZE_UNIT (type));
+
+		  tmp = gfc_build_constant_array_constructor (c->initializer, type);
+		  tmp = gfc_build_memcpy_call (gfc_conv_array_data (comp), tmp, len);
+		  gfc_add_expr_to_block (&fnblock, tmp);
+		}
+	      else
+		continue;
+	    }
 	  else
 	    {
 	      gfc_se tse;
 	      gfc_expr *c_expr = NULL;
 	      gfc_actual_arglist *param = pdt_param_list;
-
 	      gfc_init_se (&tse, NULL);
 	      for (; param; param = param->next)
 		if (!strcmp (c->name, param->name)
@@ -11446,13 +11775,15 @@ gfc_deallocate_pdt_comp (gfc_symbol * der_type, tree decl, int rank)
 
 tree
 gfc_check_pdt_dummy (gfc_symbol * der_type, tree decl, int rank,
-		     gfc_actual_arglist *param_list)
+		     gfc_actual_arglist *param_list, bool intent_out)
 {
   tree res;
   gfc_actual_arglist *old_param_list = pdt_param_list;
   pdt_param_list = param_list;
   res = structure_alloc_comps (der_type, decl, NULL_TREE, rank,
-			       CHECK_PDT_DUMMY, 0, NULL);
+			       intent_out ? CHECK_PDT_INTENT_OUT_DUMMY :
+					    CHECK_PDT_DUMMY,
+			       0, NULL);
   pdt_param_list = old_param_list;
   return res;
 }
@@ -11955,6 +12286,9 @@ gfc_alloc_allocatable_for_assignment (gfc_loopinfo *loop,
       else
 	tmp = TYPE_SIZE_UNIT (gfc_typenode_for_spec (&CLASS_DATA (expr2)->ts));
     }
+  else if (expr2->ts.type == BT_CLASS)
+    /* A variable that is not polymorphic has the declared type of expr2.  */
+    tmp = TYPE_SIZE_UNIT (gfc_typenode_for_spec (&CLASS_DATA (expr2)->ts));
   else
     tmp = TYPE_SIZE_UNIT (gfc_typenode_for_spec (&expr2->ts));
   elemsize2 = fold_convert (gfc_array_index_type, tmp);

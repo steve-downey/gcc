@@ -32,6 +32,12 @@
 
 #include "coretypes.h"
 #include "tree.h"
+#include "function.h"
+#include "options.h"
+#include "stor-layout.h"
+#include "ggc.h"
+#include "gtype-desc.h"
+#include "../../libgcobol/literal-call-descriptor.h"
 #include "tree-iterator.h"
 #include "stringpool.h"
 #include "diagnostic-core.h"
@@ -59,6 +65,13 @@
 #include "compare.h"
 
 extern int yylineno;
+
+/* These timestrings, established just once in parser_enter_file, are used
+   to establish the WHEN-COMPILED special register, and to establish the return
+   value from FUNCTION WHEN-COMPILED.  */
+
+static char when_compiled_register[17];
+static char when_compiled_function[22];
 
 #define TSI_BACK (tsi_last(current_function->statement_list_stack.back()))
 
@@ -155,7 +168,7 @@ static bool next_program_is_main = false;   // transient switch for the module
 static char *main_entry_point = NULL;
 
 static bool static_call = true;
-bool use_static_call( bool yn ) { return static_call = yn; }
+bool set_use_static_call( bool yn ) { return static_call = yn; }
 static bool use_static_call() { return static_call; }
 
 // This global variable can be set upstream, like from a compiler
@@ -220,7 +233,7 @@ static void
 create_cblc_string_variable(const char *var_name, const char *var_contents)
   {
   // This is a way of having the compiler communicate with GDB.  I create a
-  // global const char[] string with a known name so that GDB can look for that
+  // const char[] string with a known name so that GDB can look for that
   // variable and pick up its contents.
 
   // This probably should be in the .debug_info section, but for the moment I
@@ -236,7 +249,7 @@ create_cblc_string_variable(const char *var_name, const char *var_contents)
   tree entry_point = gg_declare_variable(array_of_characters,
                                          var_name,
                                          constr,
-                                         vs_global);
+                                         vs_file_static);
   gg_define_from_declaration(entry_point);
   }
 
@@ -771,7 +784,7 @@ parser_call_target_convention( tree func )
 size_t
 parser_call_target_update( size_t caller,
                            const char plain_name[],
-                           const char mangled_name[] )
+                           const char mangled_name_[] )
   {
   auto key = program_reference_t(caller, plain_name);
   auto p = call_targets.find(key);
@@ -784,7 +797,31 @@ parser_call_target_update( size_t caller,
                        NULL); // And, hence, no types
 
     // Fetch the FUNCTION_DECL for that FUNCTION_TYPE
-    tree function_decl = gg_build_fn_decl(mangled_name, fndecl_type);
+
+    // We have to convert the dotted name into the form created in
+    // parser_enter_program().
+    std::string funcname = mangled_name_;
+
+    char *pdot = strchr(const_cast<char *>(mangled_name_), '.');
+    if(pdot)
+      {
+      size_t parent_index = atol(pdot+1);
+      funcname = funcname.substr(0, pdot-mangled_name_);
+
+      while(parent_index)
+        {
+        const cbl_label_t *program_label = cbl_label_of(symbol_at(parent_index));
+        char *mangled_name = cobol_name_mangler(program_label->name);
+        std::string temp = mangled_name;
+        free(mangled_name);
+        temp += ".";
+        temp += funcname;
+        funcname = temp;
+        parent_index = symbol_at(parent_index)->program;
+        }
+      }
+
+    tree function_decl = gg_build_fn_decl(funcname.c_str(), fndecl_type);
     tree function_address = gg_get_address_of(function_decl);
 
     TREE_OPERAND(call_expr, 1) = function_address;
@@ -805,6 +842,8 @@ function_pointer_from_name(const cbl_refer_t &name,
                          0,
                          NULL);
   tree function_pointer_type = build_pointer_type(function_type);
+
+  cbl_call_convention_t call_convention = current_call_convention();
 
   if( name.field->type == FldPointer )
     {
@@ -857,6 +896,7 @@ function_pointer_from_name(const cbl_refer_t &name,
                    INT,
                    current_function->our_symbol_table_index),
                  gg_string_literal(name.field->data.original()),
+                 build_int_cst_type(INT, call_convention),
                  NULL_TREE));
     }
   else
@@ -872,6 +912,7 @@ function_pointer_from_name(const cbl_refer_t &name,
                  gg_get_address_of(name.field->var_decl_node),
                  refer_offset(name),
                  refer_size_source(name),
+                 build_int_cst_type(INT, call_convention),
                  NULL_TREE));
     }
 
@@ -1201,6 +1242,12 @@ parser_statement_begin( const cbl_name_t statement_name,
     }
 
   gcc_assert( gg_trans_unit.function_stack.size() );
+
+  // Implicit performs (for example SORT procedures) retain their initiating
+  // statement location as well as explicit PERFORM statements.
+  current_function->debug_statement_line = cobol_location().first_line;
+  current_function->debug_statement_column = cobol_location().first_column;
+  current_function->debug_statement_file = current_filename.back();
 
   // If a PERFORM is armed, that's the line that the PERFORM is on.  The
   // cobol_location().first_line here is the major statement following the
@@ -2040,6 +2087,205 @@ paragraph_label(struct cbl_proc_t *procedure)
   gg_append_statement(procedure->no_alter_label);
   }
 
+/* A paragraph's section disambiguates names reused by another section.
+   The compiler's unnamed section has no user-facing qualifier.  */
+static const char *
+debug_perform_section(const cbl_label_t *label)
+  {
+  if( label->type == LblParagraph && label->parent )
+    {
+    const cbl_label_t *section = cbl_label_of(symbol_at(label->parent));
+    if( section->name[0] != '_' )
+      {
+      return section->name;
+      }
+    }
+  return "";
+  }
+
+/* Retain an immutable, function-local list of PERFORM sites.  The key is
+   the pair already stored by the runtime, end_signature and dispatch_index.
+   Version 2 retains continuation entry addresses.  Optimized code uses
+   nonlocal landing points to reload live state for a debugger-forced return.  */
+static void
+save_debug_perform_site(cbl_label_t *start, cbl_proc_t *end, size_t index,
+      tree continuation)
+  {
+  if( debug_info_level == DINFO_LEVEL_NONE )
+    {
+    return;
+    }
+
+  bool generated = start->name[0] == '_';
+  int line = generated ? cobol_location().first_line
+           : current_function->debug_statement_line;
+  int column = generated ? cobol_location().first_column
+       : current_function->debug_statement_column;
+  const char *file = generated ? current_filename.back().c_str()
+             : current_function->debug_statement_file.c_str();
+  tree head = current_function->debug_perform_sites;
+  tree record_type = TREE_TYPE(TREE_TYPE(head));
+  static size_t serial = 0;
+  char name[80];
+  snprintf(name, sizeof(name), "_gdb_perform_site_" HOST_SIZE_T_PRINT_DEC,
+     (fmt_size_t)++serial);
+  tree site = gg_define_variable(record_type, name, vs_static);
+  TREE_READONLY(site) = 1;
+  TREE_USED(site) = 1;
+  DECL_PRESERVE_P(site) = 1;
+  gg_structure_type_constructor(site,
+    build_int_cst_type(UINT, 2),
+    end->exit.addr,
+    build_int_cst_type(SIZE_T, index),
+    gg_get_address_of(continuation),
+    gg_cast(CONST_CHAR_P, gg_string_literal(current_function->our_unmangled_name)),
+    gg_cast(CONST_CHAR_P, gg_string_literal(file)),
+    gg_cast(CONST_CHAR_P, gg_string_literal(start->name)),
+    gg_cast(CONST_CHAR_P, gg_string_literal(end->label->name)),
+    gg_cast(CONST_CHAR_P, gg_string_literal(debug_perform_section(start))),
+    gg_cast(CONST_CHAR_P, gg_string_literal(debug_perform_section(end->label))),
+    build_int_cst_type(UINT, line),
+    build_int_cst_type(UINT, column),
+    build_int_cst_type(UINT, generated),
+    DECL_INITIAL(head),
+    NULL_TREE);
+  DECL_INITIAL(head) = gg_get_address_of(site);
+  current_function->debug_perform_records.push_back({site, start, end->label});
+  }
+
+/* Forward-referenced paragraphs acquire their section at definition time.
+   Resolve qualifiers after every paragraph in this program has been parsed.  */
+static void
+finish_debug_perform_sites()
+  {
+  for( const auto &record : current_function->debug_perform_records )
+    {
+    tree start_field = gg_find_field_in_struct(record.site, "start_section");
+    tree end_field = gg_find_field_in_struct(record.site, "through_section");
+    tree initializer = DECL_INITIAL(record.site);
+    for( unsigned int i = 0; i < CONSTRUCTOR_NELTS(initializer); i += 1 )
+      {
+      constructor_elt *element = CONSTRUCTOR_ELT(initializer, i);
+      if( element->index == start_field )
+  {
+  element->value = gg_cast(CONST_CHAR_P,
+    gg_string_literal(debug_perform_section(record.start)));
+  }
+      else if( element->index == end_field )
+  {
+  element->value = gg_cast(CONST_CHAR_P,
+    gg_string_literal(debug_perform_section(record.end)));
+  }
+      }
+    }
+  }
+
+/* Each native invocation has this list in its lexical scope.  All records
+   and the head are initialized by the compiler, with no runtime stores.  */
+static void
+create_debug_perform_sites()
+  {
+  if( debug_info_level == DINFO_LEVEL_NONE )
+    {
+    return;
+    }
+  tree record_type = make_node(RECORD_TYPE);
+  tree type_decl = build_decl(UNKNOWN_LOCATION, TYPE_DECL,
+            get_identifier("__gg__debug_perform_site_v2"),
+            record_type);
+  TYPE_NAME(record_type) = type_decl;
+  TYPE_STUB_DECL(record_type) = type_decl;
+  DECL_ARTIFICIAL(type_decl) = 1;
+  tree pointer_type = build_pointer_type(record_type);
+  tree types[] = {UINT, VOID_P, SIZE_T, VOID_P, CONST_CHAR_P, CONST_CHAR_P,
+      CONST_CHAR_P, CONST_CHAR_P, CONST_CHAR_P, CONST_CHAR_P,
+      UINT, UINT, UINT, pointer_type};
+  const char *names[] = {"version", "end_signature", "dispatch_index",
+       "continuation", "program", "file", "start", "through",
+       "start_section", "through_section", "line", "column",
+       "generated", "next"};
+  tree *link = &TYPE_FIELDS(record_type);
+  for( size_t i = 0; i < ARRAY_SIZE(types); i += 1 )
+    {
+    tree field = build_decl(UNKNOWN_LOCATION, FIELD_DECL,
+          get_identifier(names[i]), types[i]);
+    DECL_CONTEXT(field) = record_type;
+    *link = field;
+    link = &DECL_CHAIN(field);
+    }
+  layout_type(record_type);
+  tree head = gg_define_variable(pointer_type, "_gdb_perform_sites", vs_static,
+         gg_cast(pointer_type, null_pointer_node));
+  TREE_READONLY(head) = 1;
+  TREE_USED(head) = 1;
+  DECL_PRESERVE_P(head) = 1;
+  current_function->debug_perform_sites = head;
+  }
+
+/* File catalogue ABI v1.  Typed constant records preserve program ownership
+   of local, GLOBAL and EXTERNAL connectors without runtime publication code.
+   Flags 1, 2 and 4 denote GLOBAL, EXTERNAL and SD respectively.  */
+static void
+create_debug_file_catalogue()
+  {
+  if( debug_info_level == DINFO_LEVEL_NONE )
+    {
+    return;
+    }
+  tree record_type = make_node(RECORD_TYPE);
+  tree type_decl = build_decl(UNKNOWN_LOCATION, TYPE_DECL,
+                             get_identifier("__gg__debug_file_v1"), record_type);
+  TYPE_NAME(record_type) = type_decl;
+  TYPE_STUB_DECL(record_type) = type_decl;
+  DECL_ARTIFICIAL(type_decl) = 1;
+  tree pointer_type = build_pointer_type(record_type);
+  tree types[] = {UINT, UINT, CONST_CHAR_P, cblc_file_p_type_node, pointer_type};
+  const char *names[] = {"version", "flags", "name", "connector", "next"};
+  tree *link = &TYPE_FIELDS(record_type);
+  for( size_t i = 0; i < ARRAY_SIZE(types); i += 1 )
+    {
+    tree field = build_decl(UNKNOWN_LOCATION, FIELD_DECL,
+                           get_identifier(names[i]), types[i]);
+    DECL_CONTEXT(field) = record_type;
+    *link = field;
+    link = &DECL_CHAIN(field);
+    }
+  layout_type(record_type);
+  tree head = gg_define_variable(pointer_type, "_gdb_file_connectors", vs_static,
+                                gg_cast(pointer_type, null_pointer_node));
+  TREE_READONLY(head) = 1;
+  TREE_USED(head) = 1;
+  DECL_PRESERVE_P(head) = 1;
+  current_function->debug_file_catalogue = head;
+  }
+
+static void
+save_debug_file_connector(const cbl_file_t *file, tree connector)
+  {
+  if( debug_info_level == DINFO_LEVEL_NONE )
+    {
+    return;
+    }
+  tree head = current_function->debug_file_catalogue;
+  tree record_type = TREE_TYPE(TREE_TYPE(head));
+  static size_t serial = 0;
+  char name[80];
+  snprintf(name, sizeof(name), "_gdb_file_connector_" HOST_SIZE_T_PRINT_DEC,
+           (fmt_size_t)++serial);
+  tree record = gg_define_variable(record_type, name, vs_static);
+  TREE_READONLY(record) = 1;
+  TREE_USED(record) = 1;
+  DECL_PRESERVE_P(record) = 1;
+  unsigned int flags = (file->attr & global_e ? 1 : 0)
+                       | (file->attr & external_e ? 2 : 0)
+                       | (file->entry_type == sd_e ? 4 : 0);
+  gg_structure_type_constructor(record,
+    build_int_cst_type(UINT, 1), build_int_cst_type(UINT, flags),
+    gg_cast(CONST_CHAR_P, gg_string_literal(file->name)),
+    gg_get_address_of(connector), DECL_INITIAL(head), NULL_TREE);
+  DECL_INITIAL(head) = gg_get_address_of(record);
+  }
+
 static void
 pseudo_return_push(cbl_proc_t *procedure, size_t index)
   {
@@ -2637,11 +2883,23 @@ internal_perform_through( cbl_label_t *proc_1,
                                           void_type_node);
   DECL_CONTEXT(return_address_decl) = current_function->function_decl;
   TREE_USED(return_address_decl) = 1;
+  if( debug_info_level != DINFO_LEVEL_NONE && optimize )
+    {
+    /* A debugger can transfer control here from any active paragraph.
+       Nonlocal-label semantics make the compiler spill/reload live state
+       across abnormal control transfers and retain a real landing point.
+       GDB restores this invocation's native registers before entering it.  */
+    DECL_NONLOCAL(return_address_decl) = 1;
+    DECL_STRUCT_FUNCTION(current_function->function_decl)->has_nonlocal_label = 1;
+    }
   free(psz);
 
   tree return_label_expr = build1(LABEL_EXPR,
                                   void_type_node,
                                   return_address_decl);
+
+  save_debug_perform_site(proc_1, proc2, dispatch_index,
+         return_address_decl);
 
   // Put the dispatch_index for this PERFORM onto the stack
   pseudo_return_push(proc2, dispatch_index);
@@ -2816,6 +3074,36 @@ parser_enter_file(const char *filename)
     SHOW_PARSE_END
     }
 
+  static bool first_time = true;
+  if( first_time )
+    {
+    first_time = false;
+    // Capture the compilation instant and its local representations once.
+    uint64_t now = get_time_nanoseconds();
+    struct timespec comp_tp;
+    comp_tp.tv_sec  = now / 1000000000;
+    comp_tp.tv_nsec = now % 1000000000;
+
+    struct tm local_time = {};
+    if( !localtime_r(&comp_tp.tv_sec, &local_time)
+        || strftime(when_compiled_register,
+                    sizeof(when_compiled_register),
+                    "%m/%d/%y%H.%M.%S",
+                    &local_time) != sizeof(when_compiled_register) - 1
+        || strftime(when_compiled_function,
+                    sizeof(when_compiled_function),
+                    "%Y%m%d%H%M%S00%z",
+                    &local_time) != sizeof(when_compiled_function) - 1 )
+      {
+      fatal_error(UNKNOWN_LOCATION, "cannot format compilation date and time");
+      }
+
+    // Replace the fractional-second placeholders with truncated hundredths.
+    const long hundredths = comp_tp.tv_nsec / 10000000L;
+    when_compiled_function[14] = '0' + hundredths / 10;
+    when_compiled_function[15] = '0' + hundredths % 10;
+    }
+
   current_filename.push_back(filename);
 
   std::unordered_map<std::string, std::string>::const_iterator it
@@ -2979,11 +3267,27 @@ enter_program_common(const char *funcname, const char *funcname_)
                      funcname_,
                      NULL_TREE);
 
+  create_debug_perform_sites();
+  create_debug_file_catalogue();
+
   current_function->first_time_through =
                                   gg_define_variable(INT,
                                                       "_first_time_through",
                                                       vs_static,
                                                       integer_one_node);
+
+  current_function->saved_currency_state =
+    gg_define_variable(VOID_P, "_currency_state", vs_static,
+                       gg_cast(VOID_P, null_pointer_node));
+
+  // This once-written marker is read by the debugger, not the program.
+  // Keep its store and storage even when compiling optimized code.
+  current_function->saved_currency_view =
+    gg_define_variable(build_qualified_type(VOID_P, TYPE_QUAL_VOLATILE),
+                       "_currency_view", vs_static,
+                       gg_cast(VOID_P, null_pointer_node));
+  TREE_THIS_VOLATILE(current_function->saved_currency_view) = 1;
+  TREE_SIDE_EFFECTS(current_function->saved_currency_view) = 1;
 
   gg_create_goto_pair(&current_function->skip_init_goto,
                       &current_function->skip_init_label);
@@ -3023,6 +3327,17 @@ enter_program_common(const char *funcname, const char *funcname_)
                                                           ach,
                                                           vs_static,
                                                           integer_zero_node);
+  if( debug_info_level != DINFO_LEVEL_NONE )
+    {
+    /* A constant debug pointer adds no instructions to program entry.  The
+       debugger supplies it to runtime cleanup only when forcing a return.  */
+    tree marker = gg_define_variable(build_pointer_type(INT),
+                                     "_gdb_perform_return_counter", vs_static,
+                                     gg_get_address_of(current_function->called_by_main_counter));
+    TREE_READONLY(marker) = 1;
+    TREE_USED(marker) = 1;
+    DECL_PRESERVE_P(marker) = 1;
+    }
   counter += 1;
 
   // Initialize the TRACE logic, which has to be done before the first TRACE1
@@ -3049,36 +3364,40 @@ parser_enter_program( const char *funcname_,
   // though the end result will be mangled again, because the mangler doesn't
   // change a mangled name.
 
+  // This is the starting name for this function
   char *mangled_name = cobol_name_mangler(funcname_);
-
-  size_t iprog  = current_program_index();
-  assert(iprog);
-
-  size_t parent_index = symbol_at(iprog)->program;
-  char *funcname;
-  if( parent_index )
-    {
-    // This is a nested function.  Tack on the parent_index to the end of it.
-    funcname = xasprintf( "%s." HOST_SIZE_T_PRINT_DEC,
-                          mangled_name,
-                          (fmt_size_t)parent_index);
-    }
-  else
-    {
-    // This is a top-level function; just use the straight mangled name
-    funcname = xstrdup(mangled_name);
-    }
+  std::string funcname = mangled_name;
   free(mangled_name);
+
+  // If we are a contained program, we are going to build up our name from
+  // our parent's names.  The name will be grandparent.parent.us
+  size_t parent_index = symbol_at(current_program_index())->program;
+  size_t original_parent_index = parent_index;
+  while(parent_index)
+    {
+    const cbl_label_t *program_label = cbl_label_of(symbol_at(parent_index));
+    mangled_name = cobol_name_mangler(program_label->name);
+    std::string temp = mangled_name;
+    free(mangled_name);
+    temp += ".";
+    temp += funcname;
+    funcname = temp;
+    parent_index = symbol_at(parent_index)->program;
+    }
+  // funcname is now the name that will have to be matched in
+  // parser_call_target_update.
+
+  funcname = xstrdup(funcname.c_str());
 
   SHOW_PARSE
     {
     SHOW_PARSE_HEADER
     SHOW_PARSE_TEXT(" ")
-    SHOW_PARSE_TEXT(funcname)
+    SHOW_PARSE_TEXT(funcname.c_str())
     SHOW_PARSE_END
     }
 
-  if( !is_function && !parent_index )
+  if( !is_function && !original_parent_index )
     {
     // This is a top_level program-id, and not a function
     if( next_program_is_main )
@@ -3090,7 +3409,7 @@ parser_enter_program( const char *funcname_,
         // Because no explicit main_entry_point was specified, this program-id,
         // the first in the file, becomes the target of the main() function
         // that will be created at parser_leave_file time.
-        main_entry_point = xstrdup(funcname);
+        main_entry_point = xstrdup(funcname.c_str());
 
         char *psz = cobol_name_mangler(main_entry_point);
         strncpy(ach_cobol_entry_point, psz, sizeof(ach_cobol_entry_point)-1);
@@ -3111,28 +3430,26 @@ parser_enter_program( const char *funcname_,
     }
 
 #ifdef ENABLE_HIJACKING
-  if( strcmp(funcname, "dubner_h") == 0)
+  if( strcmp(funcname.c_str(), "dubner_h") == 0)
     {
     fprintf(stderr, "This is a DUBNER hijacking\n");
-    hijack_for_development(funcname);
+    hijack_for_development(funcname.c_str());
     return;
     }
 
 #endif
 
-  enter_program_common(funcname, funcname_);
+  enter_program_common(funcname.c_str(), funcname_);
   current_function->is_function = is_function;
 
   TRACE1
     {
     TRACE1_HEADER
     TRACE1_TEXT("entered program \"")
-    TRACE1_TEXT(funcname)
+    TRACE1_TEXT(funcname.c_str())
     TRACE1_TEXT("\"")
     TRACE1_END
     }
-
-  free(funcname);
   }
 
 static class label_verify_t {
@@ -3494,6 +3811,8 @@ parser_end_program(const char *prog_name )
     // executed, and this generated code will never be executed
     parser_exit( cbl_refer_t() );
 
+    finish_debug_perform_sites();
+
     // Tell the GCC compiler to do the GIMPLIFY thing.
     gg_finalize_function();
     }
@@ -3762,7 +4081,6 @@ dirty_to_binary(const char  *instring,
   return value;
   }
 
-
 static void
 psa_FldLiteralN(struct cbl_field_t *field )
   {
@@ -3799,8 +4117,10 @@ psa_FldLiteralN(struct cbl_field_t *field )
 
   static size_t our_index = 0;
 
-  sprintf(id_string, "." HOST_SIZE_T_PRINT_DEC, (fmt_size_t)++our_index);
-  strcpy(base_name, field->name);
+  sprintf(id_string, HOST_SIZE_T_PRINT_DEC, (fmt_size_t)++our_index);
+  strcpy(base_name, "_");
+  strcat(base_name, field->name);
+  strcat(base_name, "_data_");
   strcat(base_name, id_string);
 
   tree var_type;
@@ -6315,60 +6635,134 @@ parser_arith_error_end(cbl_label_t *arithmetic_label)
   gg_append_statement( arithmetic_label->structs.arith_error->over.label );
   }
 
+// Preserve the existing traversal, including repeated entries from REDEFINES.
 static void
-propogate_linkage_offsets(cbl_field_t *field, tree base)
+collect_linkage_offsets(cbl_field_t *field,
+                        tree base,
+                        std::vector<cbl_field_t *> &fields)
   {
   if( field->level == LEVEL01 || field->level == LEVEL77 )
     {
     field->data_decl_node = base;
-    symbol_elem_t *e = symbol_at(field_index(field));
-    // We already updated the data pointer of the first element:
-    e += 1;
+    symbol_elem_t *e = symbol_at(field_index(field)) + 1;
     while( e < symbols_end() )
       {
-      symbol_elem_t& element = *e++;
+      symbol_elem_t &element = *e++;
       if( element.type == SymField )
         {
         cbl_field_t *this_one = cbl_field_of(&element);
         if( this_one->level == LEVEL01 || this_one->level == LEVEL77 )
           {
-          // We have encountered another level 01/77.  If this LEVEL 01 had a
-          // parent, then we have to assume that this is a redefines of another
-          // level 01/77.
           if( this_one->parent )
             {
-            // And, gloriously and frighteningly, it can be handled by
-            // recursion:
-            propogate_linkage_offsets(this_one, base);
+            collect_linkage_offsets(this_one, base, fields);
             }
           else
             {
-            // Having encountered the next 01 or 77, we are done
             break;
             }
           }
         if( this_one->level == 00 )
           {
-          // Ignore LEVEL00 "INDEXED BY" variables
           continue;
           }
-        tree offset = gg_define_variable(SIZE_T);
-        IF( base, eq_op, gg_cast(UCHAR_P, null_pointer_node) )
-          {
-          gg_assign(offset, size_t_zero_node);
-          }
-        ELSE
-          {
-          gg_assign(offset, member(this_one, "offset"));
-          }
-        ENDIF
         this_one->data_decl_node = base;
-        member( this_one,
-                "data",
-                gg_add(base, offset));
+        fields.push_back(this_one);
         }
       }
     }
+  }
+
+static void
+propagate_linkage_offsets(cbl_field_t *field, tree base)
+  {
+  std::vector<cbl_field_t *> fields;
+  collect_linkage_offsets(field, base, fields);
+  if( fields.empty() )
+    {
+    return;
+    }
+
+  // Both current callers supply an addressable pointer: a local variable
+  // for USING, or a descriptor's data member for SET ADDRESS OF.
+  // Retain the old emission for other expressions or nonstatic descriptors.
+  bool batchable = TREE_TYPE(base) == UCHAR_P
+                   && !TREE_THIS_VOLATILE(base)
+                   && (TREE_CODE(base) == VAR_DECL
+                       || TREE_CODE(base) == PARM_DECL
+                       || TREE_CODE(base) == COMPONENT_REF);
+  for( size_t i = 0; i < fields.size(); ++i )
+    {
+    tree decl = fields[i]->var_decl_node;
+    if( !decl
+        || TREE_CODE(decl) != VAR_DECL
+        || !TREE_STATIC(decl)
+        || DECL_EXTERNAL(decl)
+        || DECL_WEAK(decl)
+        || DECL_THREAD_LOCAL_P(decl)
+        || DECL_HAS_VALUE_EXPR_P(decl)
+        || TREE_THIS_VOLATILE(decl) )
+      {
+      batchable = false;
+      break;
+      }
+    }
+
+  if( !batchable )
+    {
+    for( size_t i = 0; i < fields.size(); ++i )
+      {
+      cbl_field_t *this_one = fields[i];
+      tree offset = gg_define_variable(SIZE_T);
+      IF( base, eq_op, gg_cast(UCHAR_P, null_pointer_node) )
+        {
+        gg_assign(offset, size_t_zero_node);
+        }
+      ELSE
+        {
+        gg_assign(offset, member(this_one, "offset"));
+        }
+      ENDIF
+      member(this_one, "data", gg_add(base, offset));
+      }
+    return;
+    }
+
+  static size_t table_number = 0;
+  char name[96];
+  snprintf(name, sizeof(name),
+           "..linkage_offsets_" HOST_SIZE_T_PRINT_DEC,
+           (fmt_size_t)table_number++);
+
+  tree array_type = build_array_type_nelts(VOID_P, fields.size());
+  vec<constructor_elt, va_gc> *elts = NULL;
+  for( size_t i = 0; i < fields.size(); ++i )
+    {
+    CONSTRUCTOR_APPEND_ELT(
+      elts,
+      build_int_cst_type(SIZE_T, i),
+      gg_cast(VOID_P, gg_get_address_of(fields[i]->var_decl_node)));
+    }
+  tree initializer = build_constructor(array_type, elts);
+  gcc_assert(TREE_CONSTANT(initializer));
+  TREE_STATIC(initializer) = 1;
+
+  tree table = gg_declare_variable(array_type, name, NULL_TREE,
+                                  vs_file_static);
+  DECL_INITIAL(table) = initializer;
+  TREE_READONLY(table) = 1;
+  DECL_ARTIFICIAL(table) = 1;
+  DECL_IGNORED_P(table) = 1;
+  gg_define_from_declaration(table);
+
+  // Pass the location of the base, not a snapshot of its value.  This
+  // preserves repeated reads if a preceding descriptor store changes it.
+  gg_call(VOID,
+          "__gg__propagate_linkage_offsets",
+          gg_pointer_to_array(table),
+          gg_get_address_of(base),
+          build_int_cst_type(SIZE_T, fields.size()),
+          NULL_TREE);
   }
 
 static bool initialized_data = false;
@@ -6429,6 +6823,18 @@ initialize_the_data()
             NULL_TREE);
     }
 
+  // Retain this program's completed table across calls.  This assignment is
+  // in the one-time initialization block; activation is emitted at entry.
+  gg_assign(current_function->saved_currency_state,
+            gg_call_expr(VOID_P, "__gg__get_currency_state", NULL_TREE));
+  // Give the debugger this program's view without exposing runtime C++
+  // layout or changing the active runtime state during frame inspection.
+  tree active_currency_view = gg_declare_variable(
+    VOID_P, "__gg__debug_currency_signs", NULL_TREE, vs_extern);
+  gg_assign(current_function->saved_currency_view,
+            gg_cast(TREE_TYPE(current_function->saved_currency_view),
+                    active_currency_view));
+
   // It's time to tell the library about DECIMAL-POINT IS COMMA:
   if( symbol_decimal_point() == ',' )
     {
@@ -6452,6 +6858,56 @@ initialize_the_data()
           init_local   ? gg_get_address_of(init_local->var_decl_node)
                        : null_pointer_node,
           NULL_TREE);
+  }
+
+/* Shared descriptors describe the active invocation.  Debug builds also
+   keep each invocation's binding in its own frame, updating it after
+   SET ADDRESS OF as well as entry.  No stores are emitted without debug info. */
+static void
+save_debug_field_binding(cbl_field_t *field)
+  {
+  if( debug_info_level == DINFO_LEVEL_NONE )
+    {
+    return;
+    }
+  auto &binding = current_function->debug_field_bindings[field->our_index];
+  if( binding.data == NULL_TREE )
+    {
+    tree binding_type = build_qualified_type(SIZE_T, TYPE_QUAL_VOLATILE);
+    for( const char *member_name : {"data", "capacity"} )
+      {
+      char name[128];
+      snprintf(name, sizeof(name), "_gdb_%s_" HOST_SIZE_T_PRINT_DEC,
+               member_name, (fmt_size_t)field->our_index);
+      tree decl = gg_define_variable(binding_type, name, vs_stack);
+      TREE_THIS_VOLATILE(decl) = 1;
+      TREE_SIDE_EFFECTS(decl) = 1;
+      if( strcmp(member_name, "data") == 0 )
+        {
+        binding.data = decl;
+        }
+      else
+        {
+        binding.capacity = decl;
+        }
+      }
+    }
+  gg_assign(binding.data,
+            gg_cast(TREE_TYPE(binding.data), member(field->var_decl_node, "data")));
+  gg_assign(binding.capacity,
+            gg_cast(TREE_TYPE(binding.capacity), member(field->var_decl_node, "capacity")));
+  }
+
+static void
+save_debug_linkage_bindings(cbl_field_t *field)
+  {
+  save_debug_field_binding(field);
+  std::vector<cbl_field_t *> fields;
+  collect_linkage_offsets(field, member(field->var_decl_node, "data"), fields);
+  for( cbl_field_t *child : fields )
+    {
+    save_debug_field_binding(child);
+    }
   }
 
 static
@@ -6567,19 +7023,24 @@ establish_using(size_t nusing,
           }
         }
 
-      // We need to be able to restore prior arguments when doing recursive
-      // calls:
-      IF( member(args[i].refer.field->var_decl_node, "data"),
-          ne_op,
-          gg_cast(UCHAR_P, null_pointer_node) )
+      // Restore group children as well as the USING root after recursion.
+      std::vector<cbl_field_t *> linkage_fields;
+      collect_linkage_offsets(new_var, member(new_var->var_decl_node, "data"), linkage_fields);
+      linkage_fields.push_back(new_var);
+      for( cbl_field_t *field : linkage_fields )
         {
-        gg_call(VOID,
-                "__gg__push_local_variable",
-                gg_get_address_of(args[i].refer.field->var_decl_node),
-                NULL_TREE);
+        IF( member(field->var_decl_node, "data"),
+            ne_op,
+            gg_cast(UCHAR_P, null_pointer_node) )
+          {
+          gg_call(VOID,
+                  "__gg__push_local_variable",
+                  gg_get_address_of(field->var_decl_node),
+                  NULL_TREE);
+          }
+        ELSE
+          ENDIF
         }
-      ELSE
-        ENDIF
 
       if( crv == by_reference_e )
         {
@@ -6633,12 +7094,19 @@ establish_using(size_t nusing,
 
           // That value is probably sixteen.  Subtract the length of our target
           // value from that.
-          tree offset =
+          IF( reference,
+              ne_op,
+              gg_cast(UCHAR_P, null_pointer_node) )
+            {
+            tree offset =
             gg_subtract(gg_array_value(var_decl_call_parameter_lengths, rt_i),
                        member(args[i].refer.field->var_decl_node, "capacity"));
-          // And add that value to 'reference'
-          gg_assign(reference,
-                    gg_add(reference, offset));
+            // And add that value to 'reference'
+            gg_assign(reference,
+                      gg_add(reference, offset));
+            }
+          ELSE
+            ENDIF
           // This code was added when I encountered a function call using
           // func( N - 1 ), where the function expected a single-byte value.
           // In little-endian, no problem, because the calculated value of 3
@@ -6655,7 +7123,7 @@ establish_using(size_t nusing,
 
         // We need to apply reference + offset to the LINKAGE variable
         // and all of its children
-        propogate_linkage_offsets( args[i].field(), reference );
+        propagate_linkage_offsets( args[i].field(), reference );
         }
 
       if( crv == by_value_e )
@@ -6706,7 +7174,7 @@ establish_using(size_t nusing,
         tree array_type = build_array_type_nelts(UCHAR, new_var->data.capacity());
         tree data_decl_node = gg_define_variable( array_type,
                                                   NULL,
-                                                  vs_static);
+                                                  vs_stack);
         gg_assign( member(new_var->var_decl_node, "data"),
                           gg_pointer_to_array(data_decl_node) );
 
@@ -6762,6 +7230,7 @@ establish_using(size_t nusing,
           next_index += 1;
           }
         }
+      save_debug_linkage_bindings(new_var);
       }
     }
   }
@@ -6931,7 +7400,16 @@ parser_division(cbl_division_t division,
         ENDIF
       }
 
+    // Programs without a DATA DIVISION still need their default currency
+    // state initialized before the common entry label.
+    initialize_the_data();
     gg_append_statement(current_function->skip_init_label);
+    // Every invocation, including reentry, selects this program's immutable
+    // currency state before CANCEL handling or executable COBOL statements.
+    gg_call(VOID,
+            "__gg__activate_currency_state",
+            current_function->saved_currency_state,
+            NULL_TREE);
     // This is where we check to see if somebody tried to cancel us
     IF( gg_call_expr( INT,
                       "__gg__is_canceled",
@@ -7000,9 +7478,21 @@ parser_division(cbl_division_t division,
     // length.  We establish those lengths based on the types of the target
     // for each USING.
 
-    gg_call(VOID,
-            "__gg__pseudo_return_bookmark",
-          NULL_TREE);
+    if( debug_info_level != DINFO_LEVEL_NONE )
+      {
+      // One-based active bookmark identity, retained separately in every frame.
+      tree marker_type = build_qualified_type(SIZE_T, TYPE_QUAL_VOLATILE);
+      tree marker = gg_define_variable(marker_type, "_gdb_perform_invocation",
+          vs_stack);
+      TREE_THIS_VOLATILE(marker) = 1;
+      TREE_SIDE_EFFECTS(marker) = 1;
+      gg_assign(marker, gg_cast(marker_type,
+  gg_call_expr(SIZE_T, "__gg__debug_pseudo_return_bookmark", NULL_TREE)));
+      }
+    else
+      {
+      gg_call(VOID, "__gg__pseudo_return_bookmark", NULL_TREE);
+      }
 
     // The MODULE-NAME function requires a stack of program names. We push the
     // name on here.  The first character is a 'T' or an 'N', where 'N' means
@@ -7565,7 +8055,7 @@ parser_label_goto(struct cbl_label_t *label)
 
 void
 parser_setop( struct cbl_field_t *tgt,
-              struct cbl_field_t *candidate,
+              struct cbl_refer_t &candidate,
               enum setop_t op,
               struct cbl_field_t *domain)
   {
@@ -7574,7 +8064,7 @@ parser_setop( struct cbl_field_t *tgt,
     {
     SHOW_PARSE_HEADER
     SHOW_PARSE_FIELD(" ", tgt)
-    SHOW_PARSE_FIELD(" = ", candidate)
+    SHOW_PARSE_FIELD(" = ", candidate.field)
     if( op == is_op )
       {
       SHOW_PARSE_TEXT(" is_op ")
@@ -7584,13 +8074,13 @@ parser_setop( struct cbl_field_t *tgt,
     }
 
   CHECK_FIELD(tgt);
-  CHECK_FIELD(candidate);
+  CHECK_FIELD(candidate.field);
   CHECK_FIELD(domain);
 
   TRACE1
     {
     TRACE1_HEADER
-    TRACE1_FIELD("parser_setop: ", candidate, "")
+    TRACE1_REFER("parser_setop: ", candidate, "")
     TRACE1_TEXT(" ")
     TRACE1_TEXT(setop_str(op))
     TRACE1_FIELD(" ", domain, "")
@@ -7602,25 +8092,28 @@ parser_setop( struct cbl_field_t *tgt,
   switch(op)
     {
     case is_op:
-      switch(candidate->type)
+      switch(candidate.field->type)
         {
         case FldGroup:
         case FldAlphanumeric:
-          gg_assign(tgt->var_decl_node, gg_build_relational_expression(
-                      gg_call_expr(INT,
-                                   "__gg__setop_compare",
-                                   gg_get_address_of(candidate->var_decl_node),
-                                   member(domain, "initial"),
-                                   NULL_TREE),
-                      ne_op,
-                      integer_zero_node));
+          gg_assign(tgt->var_decl_node,
+                    gg_build_relational_expression(gg_call_expr(
+                             INT,
+                             "__gg__setop_compare",
+                             gg_get_address_of(candidate.field->var_decl_node),
+                             refer_offset(candidate),
+                             refer_size_source(candidate),
+                             member(domain, "initial"),
+                             NULL_TREE),
+                                                    ne_op,
+                                                    integer_zero_node));
           break;
         default:
           dbgmsg("%10s in %s:%d", __func__, __FILE__, __LINE__ );
           cbl_internal_error("candidate %s has unimplemented %<CVT_type%> %d(%s)",
-                             candidate->name,
-                             candidate->type,
-                             cbl_field_type_str(candidate->type));
+                             candidate.field->name,
+                             candidate.field->type,
+                             cbl_field_type_str(candidate.field->type));
           gcc_unreachable();
           break;
         }
@@ -8944,6 +9437,9 @@ parser_set_conditional88( const cbl_refer_t& refer, bool which_way )
 
   cbl_figconst_t figconst = cbl_figconst_of(src->first.name());
 
+  cbl_refer_t parent_refer = refer;
+  parent_refer.field = parent;
+
   if( !figconst )
     {
     // We are dealing with an ordinary string.
@@ -8953,14 +9449,15 @@ parser_set_conditional88( const cbl_refer_t& refer, bool which_way )
                   __gg__iconverter(parent->codeset.default_encodings.source->type,
                                    parent->codeset.encoding,
                                    src->first.name(),
-                                   strlen(src->first.name())+1,
+                                   strlen(src->first.name()),
                                    &converted_bytes);
     gg_call(VOID,
             "__gg__refer_from_string",
             gg_get_address_of(parent->var_decl_node),
-            size_t_zero_node,
+            refer_offset(parent_refer),
             build_int_cst_type(SIZE_T, parent->data.capacity()),
             build_string_literal(converted_bytes, converted),
+            build_int_cst_type(SIZE_T, converted_bytes),
             NULL_TREE);
     }
   else
@@ -8969,6 +9466,7 @@ parser_set_conditional88( const cbl_refer_t& refer, bool which_way )
     gg_call(VOID,
             "__gg__parser_set_conditional",
             gg_get_address_of(parent->var_decl_node),
+            refer_offset(parent_refer),
             build_int_cst_type(INT, figconst),
             NULL_TREE);
     }
@@ -9213,6 +9711,7 @@ parser_file_add(struct cbl_file_t *file)
           build_int_cst_type(INT, (int)file->codeset.alphabet),
           NULL_TREE);
   file->var_decl_node = new_var_decl;
+  save_debug_file_connector(file, new_var_decl);
   }
 
 void
@@ -9484,6 +9983,7 @@ parser_file_write( cbl_file_t *file,
                    bool sequentially
                  )
   {
+  RETURN_IF_PARSE_ONLY;
   if( !file )
     {
     cbl_internal_error("%s: called with NULL *file", __func__);
@@ -10347,12 +10847,26 @@ inspect_replacing(int backward,
   tree params = build_array_of_referlets(pcbl_index, pcbl_refers.data());
 
   // Do the actual call:
-  gg_call(VOID,
-          "__gg__inspect_format_2",
-          backward ? integer_one_node : integer_zero_node,
-          integers,
-          params,
-          NULL_TREE);
+  charmap_t *charmap = __gg__get_charmap(identifier_1.field->codeset.encoding);
+  if( charmap->stride() == 1 && !charmap->is_like_utf8() )
+    {
+    // The variables are ASCII or EBCDIC
+    gg_call(VOID,
+            "__gg__inspect_format_2_sbc",
+            backward ? integer_one_node : integer_zero_node,
+            integers,
+            params,
+            NULL_TREE);
+    }
+  else
+    {
+    gg_call(VOID,
+            "__gg__inspect_format_2",
+            backward ? integer_one_node : integer_zero_node,
+            integers,
+            params,
+            NULL_TREE);
+    }
   }
 
 void
@@ -10395,8 +10909,19 @@ parser_inspect_conv(cbl_refer_t input,
     SHOW_PARSE_END
     }
 
+  const char *format_4;
+  charmap_t *charmap = __gg__get_charmap(input.field->codeset.encoding);
+  if( charmap->stride() == 1 && !charmap->is_like_utf8() )
+    {
+    format_4 = "__gg__inspect_format_4_sbc";
+    }
+  else
+    {
+    format_4 = "__gg__inspect_format_4";
+    }
+
   gg_call(CHAR_P,
-          "__gg__inspect_format_4",
+          format_4,
           backward ? integer_one_node : integer_zero_node,
           input.field ? gg_get_address_of(input.field->var_decl_node)
                       : null_pointer_node,
@@ -10514,7 +11039,7 @@ parser_intrinsic_numval_c( cbl_field_t *f,
     TRACE1_HEADER
     TRACE1_END
     }
-  if( locale || anycase )
+  if( locale )
     {
     gcc_unreachable();
     }
@@ -10529,6 +11054,7 @@ parser_intrinsic_numval_c( cbl_field_t *f,
             currency.field ? gg_get_address_of(currency.field->var_decl_node) : null_pointer_node,
             refer_offset(currency),
             refer_size_source(currency),
+            anycase ? integer_one_node : integer_zero_node,
             NULL_TREE
             );
     }
@@ -10543,6 +11069,7 @@ parser_intrinsic_numval_c( cbl_field_t *f,
             currency.field ? gg_get_address_of(currency.field->var_decl_node) : null_pointer_node,
             refer_offset(currency),
             refer_size_source(currency),
+            anycase ? integer_one_node : integer_zero_node,
             NULL_TREE
             );
     }
@@ -10704,18 +11231,12 @@ parser_intrinsic_call_0(cbl_field_t *tgt,
     }
   else if( strcmp(function_name, "__gg__when_compiled") == 0 )
     {
-    // Pass __gg__when_compiled() the time from right now.
-    struct timespec tp;
-    uint64_t now = get_time_nanoseconds();
-    tp.tv_sec  = now / 1000000000;
-    tp.tv_nsec = now % 1000000000;
-
+    // Pass __gg__when_compiled() the string from parser_enter_file
     store_location_stuff(function_name);
     gg_call(VOID,
             function_name,
             gg_get_address_of(tgt->var_decl_node),
-            build_int_cst(SIZE_T, tp.tv_sec),
-            build_int_cst(LONG,   tp.tv_nsec),
+            gg_string_literal(when_compiled_function),
             NULL_TREE);
     }
   else
@@ -11264,19 +11785,9 @@ parser_lsearch_start(   cbl_label_t *name,
   // Establish the initial value of our counter:
   lsearch->counter = gg_define_variable(LONG);
 
-  tree value;
-  if(varying)
-    {
-    value = get_binary_value(varying, SIZE_T);
-    }
-  else if( index )
-    {
-    value = get_binary_value(index, SIZE_T);
-    }
-  else
-    {
-    gcc_unreachable();
-    }
+  // Bounds follow the search index, not an independent VARYING item.
+  gcc_assert(index);
+  tree value = get_binary_value(index, SIZE_T);
   gg_assign(lsearch->counter, gg_cast(LONG, value));
 
   // And we need these around, so we can increment them:
@@ -12759,8 +13270,6 @@ parser_call_exception_end( cbl_label_t *name )
   gg_append_statement( name->structs.call_exception->bottom.go_to );
   }
 
-
-
 static
 void
 create_and_call(size_t narg,
@@ -12973,10 +13482,10 @@ create_and_call(size_t narg,
 
     // Stash that address as the called program's signature:
     tree address_as_char_p = gg_cast(CHAR_P, address_of_function);
-    tree assigment = gg_assign( var_decl_call_parameter_signature,
+    tree assignment = gg_assign( var_decl_call_parameter_signature,
                                 address_as_char_p);
-    // The source of the assigment is the second element of a MODIFY_EXPR
-    parser_call_target( funcname, assigment );
+    // The source of the assignment is the second element of a MODIFY_EXPR
+    parser_call_target( funcname, assignment );
 
     // Create the call_expr from that address
     call_expr = build_call_array_loc( gg_token_location(),
@@ -13004,8 +13513,9 @@ create_and_call(size_t narg,
 
     // Actually call the function, assigning the returned value to that
     // variable:
+    returned_value = gg_define_variable(interfunction_type);
     push_program_state();
-    returned_value = call_expr;
+    gg_assign(returned_value, call_expr);
     pop_program_state();
 
     // Now we decided what to do with the returned value, based on its type.
@@ -13115,6 +13625,133 @@ create_and_call(size_t narg,
     }
   }
 
+/* Cache one target-layout type and keep it reachable across GCC collections.
+   Dynamic root registration avoids requiring a new gengtype input file. */
+static tree literal_call_descriptor_type_node;
+
+static const struct ggc_root_tab literal_call_descriptor_roots[] =
+  {
+    { &literal_call_descriptor_type_node, 1, sizeof(tree),
+      &gt_ggc_mx_tree_node, &gt_pch_nx_tree_node },
+    LAST_GGC_ROOT_TAB
+  };
+
+static tree
+literal_call_descriptor_type()
+  {
+  if( literal_call_descriptor_type_node != NULL_TREE )
+    {
+    return literal_call_descriptor_type_node;
+    }
+
+  ggc_register_root_tab(literal_call_descriptor_roots);
+  tree record = make_node(RECORD_TYPE);
+  literal_call_descriptor_type_node = record;
+  TYPE_NAME(record) = get_identifier("cblc_literal_call_descriptor");
+
+  tree const_char_pointer
+    = build_pointer_type(build_qualified_type(char_type_node, TYPE_QUAL_CONST));
+  tree const_void_pointer
+    = build_pointer_type(build_qualified_type(void_type_node, TYPE_QUAL_CONST));
+
+#define GCOBOL_CALL_FIELD_NAME(name, c_type, tree_type) #name,
+  const char *names[] =
+    {
+    GCOBOL_LITERAL_CALL_DESCRIPTOR_FIELDS(GCOBOL_CALL_FIELD_NAME)
+    };
+#undef GCOBOL_CALL_FIELD_NAME
+#define GCOBOL_CALL_FIELD_TYPE(name, c_type, tree_type) tree_type,
+  tree types[] =
+    {
+    GCOBOL_LITERAL_CALL_DESCRIPTOR_FIELDS(GCOBOL_CALL_FIELD_TYPE)
+    };
+#undef GCOBOL_CALL_FIELD_TYPE
+
+  tree *next = &TYPE_FIELDS(record);
+  for( size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++ )
+    {
+    tree member_decl = build_decl(UNKNOWN_LOCATION,
+                                  FIELD_DECL,
+                                  get_identifier(names[i]),
+                                  types[i]);
+    DECL_FIELD_CONTEXT(member_decl) = record;
+    *next = member_decl;
+    next = &DECL_CHAIN(member_decl);
+    }
+  *next = NULL_TREE;
+  layout_type(record);
+  return record;
+  }
+
+/* Emit a static initializer, not executable per-call assignments. */
+static tree
+literal_call_descriptor(const cbl_refer_t &name, bool issue_warning)
+  {
+  tree record = literal_call_descriptor_type();
+  tree literal = gg_string_literal(name.field->data.original());
+  tree field = gg_get_address_of(name.field->var_decl_node);
+  tree warning_filename = null_pointer_node;
+  tree program_id
+    = build_int_cst(INT, current_function->our_symbol_table_index);
+  tree call_convention = build_int_cst_type(INT, current_call_convention());
+  tree warning_line = integer_zero_node;
+
+  if( issue_warning )
+    {
+    warning_filename = gg_string_literal(current_filename.back().c_str());
+    warning_line = build_int_cst_type(INT, CURRENT_LINE_NUMBER);
+    }
+
+#define GCOBOL_CALL_FIELD_VALUE(name, c_type, tree_type) name,
+  tree values[] =
+    {
+    GCOBOL_LITERAL_CALL_DESCRIPTOR_FIELDS(GCOBOL_CALL_FIELD_VALUE)
+    };
+#undef GCOBOL_CALL_FIELD_VALUE
+
+  vec<constructor_elt, va_gc> *elts = NULL;
+  tree member_decl = TYPE_FIELDS(record);
+  for( size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++ )
+    {
+    tree value = gg_cast(TREE_TYPE(member_decl), values[i]);
+    CONSTRUCTOR_APPEND_ELT(elts, member_decl, value);
+    member_decl = DECL_CHAIN(member_decl);
+    }
+  gcc_assert(member_decl == NULL_TREE);
+
+  tree initializer = build_constructor(record, elts);
+  gcc_assert(TREE_CONSTANT(initializer));
+  TREE_STATIC(initializer) = 1;
+
+  // vs_static supplies a unique name and roots the declaration in its function.
+  tree descriptor = gg_define_variable(record, vs_static);
+  TREE_READONLY(descriptor) = 1;
+  DECL_ARTIFICIAL(descriptor) = 1;
+  DECL_IGNORED_P(descriptor) = 1;
+  DECL_INITIAL(descriptor) = initializer;
+  return gg_get_address_of(descriptor);
+  }
+
+static tree
+function_pointer_for_literal_call(const cbl_refer_t &name,
+                                  tree function_return_type,
+                                  bool issue_warning)
+  {
+  tree function_type = build_varargs_function_type_array(
+                         function_return_type,
+                         0,
+                         NULL);
+  tree function_pointer_type = build_pointer_type(function_type);
+  tree descriptor = literal_call_descriptor(name, issue_warning);
+
+  return gg_cast(
+           function_pointer_type,
+           gg_call_expr(VOID_P,
+                        "__gg__resolve_literal_call_descriptor",
+                        descriptor,
+                        NULL_TREE));
+  }
+
 void
 parser_call(   cbl_refer_t name,
                cbl_refer_t returned,  // This is set by RETURNING clause
@@ -13124,9 +13761,6 @@ parser_call(   cbl_refer_t name,
                cbl_label_t *not_except,
                bool /*is_function*/)
   {
-  // A note on the processing of function return types:
-
-
   Analyze();
   SHOW_PARSE
     {
@@ -13236,9 +13870,23 @@ parser_call(   cbl_refer_t name,
     }
   else
     {
-    tree function_pointer = function_pointer_from_name( name,
-                                                      interfunction_type);
-    // We might not have a good handle, so we have to check:
+    const bool literal_call = name.field->type == FldLiteralA;
+    const bool issue_warning
+      = !except && !cdf_enabled_exceptions().match(ec_program_not_found_e);
+
+    tree function_pointer;
+    if( literal_call )
+      {
+      function_pointer = function_pointer_for_literal_call(name,
+                                                           interfunction_type,
+                                                           issue_warning);
+      }
+    else
+      {
+      function_pointer = function_pointer_from_name(name, interfunction_type);
+      }
+    function_pointer = save_expr(function_pointer);
+
     IF( function_pointer,
         ne_op,
         gg_cast(TREE_TYPE(function_pointer), null_pointer_node) )
@@ -13253,47 +13901,35 @@ parser_call(   cbl_refer_t name,
       }
     ELSE
       {
-      // We have a bad function pointer, which is the exception condition:
-      // Set the exception message to "name"
-      gg_call(VOID,
-              "__gg__set_exception_call",
-              gg_get_address_of(name.field->var_decl_node),
-              refer_offset(name),
-              NULL_TREE);
-      parser_exception_raise(ec_program_not_found_e);
+      /* The literal resolver has already recorded lookup failure.
+         Variable-name calls retain their existing bookkeeping. */
+      if( !literal_call )
+        {
+        gg_call(VOID,
+                "__gg__set_exception_call",
+                gg_get_address_of(name.field->var_decl_node),
+                refer_offset(name),
+                NULL_TREE);
+        parser_exception_raise(ec_program_not_found_e);
+        }
+
       if( except )
         {
-        // We have an ON EXCEPT clause:
-        gg_append_statement( except->structs.call_exception->into.go_to );
-        // Because there is an ON EXCEPTION clause, suppress DECLARATIVE
-        // processing
+        // Set the exception data, but clear the code, because
+        // ON EXCEPTION prevents exception process.
         gg_assign(var_decl_exception_code, integer_zero_node);
+        gg_append_statement(except->structs.call_exception->into.go_to);
         }
-      else
+      else if( !literal_call && issue_warning )
         {
-        // When EC-PROGRAM-NOT-FOUND is not enabled, we issue a warning.
-        const cbl_enabled_exceptions_t&
-                                enabled_exceptions( cdf_enabled_exceptions() );
-        if( !enabled_exceptions.match(ec_program_not_found_e) )
-          {
-          tree mangled_name = gg_define_variable(CHAR_P);
-
-          gg_call(VOID,
-                  "__gg__just_mangle_name",
-                  (name.field->var_decl_node
-                                  ? gg_get_address_of(name.field->var_decl_node)
-                                  : null_pointer_node),
-                  gg_get_address_of(  mangled_name),
-                  NULL_TREE);
-
-          gg_printf("WARNING: %s:%d \"CALL %s\" not found"
-                    " with no \"CALL ON EXCEPTION\" phrase.\n"
-                    "(You might need -rdynamic or --export-dynamic for symbols in the executable.)\n",
-                    gg_string_literal(current_filename.back().c_str()),
-                    build_int_cst_type(INT, CURRENT_LINE_NUMBER),
-                    mangled_name,
-                    NULL_TREE);
-          }
+        gg_call(VOID,
+                "__gg__call_warning_message",
+                (name.field->var_decl_node
+                  ? gg_get_address_of(name.field->var_decl_node)
+                  : null_pointer_node),
+                gg_string_literal(current_filename.back().c_str()),
+                build_int_cst_type(INT, CURRENT_LINE_NUMBER),
+                NULL_TREE);
         }
       }
     ENDIF
@@ -13575,12 +14211,27 @@ parser_set_pointers( size_t ntgt, cbl_refer_t *tgts, cbl_refer_t source )
         && (source.field->type == FldAlphanumeric
             || source.field->type == FldLiteralA))
       {
-      // This is something like SET varp TO ENTRY "ref".
-      tree function_pointer = function_pointer_from_name(source,
-                                                   COBOL_FUNCTION_RETURN_64);
-      gg_memcpy(qualified_data_location(tgts[i]),
-                gg_get_address_of(function_pointer),
-                sizeof_pointer);
+      if( strcmp(source.field->name, "ZEROES") == 0 )
+        {
+        // This is an extra-special corner case.  No, it's worse than a corner
+        // case.  It's a pointy case.  The caller is essentially setting the
+        // pointer to the figurative constant ZEROES.  But ZERO is both an
+        // alphanumeric and a numeric, depending on context.  Fine.  It's
+        // weird.  Let's just set the destination to zeroes, and be done with
+        // it.
+        gg_memset(qualified_data_location(tgts[i]),
+                  integer_zero_node,
+                  sizeof_pointer);
+        }
+      else
+        {
+        // This is something like SET varp TO ENTRY "ref".
+        tree function_pointer = function_pointer_from_name(source,
+                                                     COBOL_FUNCTION_RETURN_64);
+        gg_memcpy(qualified_data_location(tgts[i]),
+                  gg_get_address_of(function_pointer),
+                  sizeof_pointer);
+        }
       }
     else
       {
@@ -13611,8 +14262,12 @@ parser_set_pointers( size_t ntgt, cbl_refer_t *tgts, cbl_refer_t source )
         // When SET ADDRESS OF TARGET TO ..., the library call sets
         // tgts[i].field->data.  We need to propagate the data+offset
         // through the level01 variable's children:
-        propogate_linkage_offsets(tgts[i].field,
+        propagate_linkage_offsets(tgts[i].field,
                                   member(tgts[i].field->var_decl_node, "data"));
+        if( tgts[i].field->attr & linkage_e )
+          {
+          save_debug_linkage_bindings(tgts[i].field);
+          }
         }
       }
     }
@@ -13867,13 +14522,32 @@ parser_program_hierarchy( const cbl_prog_hier_t& hier )
                   "%s." HOST_SIZE_T_PRINT_DEC,
                   (*callee)->name,
                   (fmt_size_t)(*callee)->parent_node->our_index);
+          std::string funcname = ach;
+          char *pdot = strchr(ach, '.');
+          if(pdot)
+            {
+            size_t parent_index = atol(pdot+1);
+            funcname = funcname.substr(0, pdot-ach);
+
+            while(parent_index)
+              {
+              const cbl_label_t *program_label = cbl_label_of(symbol_at(parent_index));
+              char *mangled_name = cobol_name_mangler(program_label->name);
+              std::string temp = mangled_name;
+              free(mangled_name);
+              temp += ".";
+              temp += funcname;
+              funcname = temp;
+              parent_index = symbol_at(parent_index)->program;
+              }
+            }
 
           CONSTRUCTOR_APPEND_ELT( CONSTRUCTOR_ELTS(constr_names),
                                   build_int_cst_type(SIZE_T, i),
-                                  build_string_literal(ach));
+                                  build_string_literal(funcname.c_str()));
 
           // Build the constructor element for that function:
-          tree function_decl = build_fn_decl (ach, function_type);
+          tree function_decl = build_fn_decl (funcname.c_str(), function_type);
           tree addr_expr = build1(ADDR_EXPR, pointer_type, function_decl);
 
           CONSTRUCTOR_APPEND_ELT( CONSTRUCTOR_ELTS(constr),
@@ -14405,7 +15079,14 @@ actually_create_the_static_field( cbl_field_t *new_var,
     }
   tree offset = build_int_cst_type(SIZE_T, new_var->offset);
   tree name = gg_string_literal(new_var->name);
-  tree picture = gg_string_literal(new_var->data.picture);
+
+  char *expanded = expand_picture(new_var->data.picture);
+  if( new_var->type == FldNumericEdited )
+    {
+    expanded = expand_expanded(expanded);
+    }
+  tree picture = gg_string_literal(expanded);
+  free(expanded);
   tree initial;
   if( length_of_initial_string == 0 || !new_var->data.has_initial_value() )
     {
@@ -14665,16 +15346,28 @@ psa_FldLiteralA(struct cbl_field_t *field )
 
   tree converted = convert_data_initial(field);
 
-  static const char name_base[] = "_literal_a_";
-
   static int nvar = 0;
-  nvar += 1;
+  char *name;
+  if( field->level == 78 )
+    {
+    name = xasprintf("%s.%d.%d",
+                     field->name,
+                     static_cast<int>(field->our_index),
+                     static_cast<int>(current_function->program_id_number));
+    }
+  else
+    {
+    name = xasprintf("%s_%d",
+                     "_literal_a_",
+                     nvar++);
+    }
 
-  char ach[32];
-  sprintf(ach, "%s%d", name_base, nvar);
-  field->var_decl_node  = gg_define_variable( cblc_field_type_node,
-                                              ach,
-                                              vs_file_static);
+  gg_variable_scope_t vs = field->level == 78 ? vs_static : vs_file_static ;
+  field->var_decl_node = gg_define_variable(cblc_field_type_node,
+                                            name,
+                                            vs);
+  free(name);
+
   TREE_READONLY(field->var_decl_node) = 1;
   TREE_USED(field->var_decl_node) = 1;
   TREE_STATIC(field->var_decl_node) = 1;
@@ -14723,9 +15416,19 @@ parser_local_add(struct cbl_field_t *new_var )
     gg_assign( member(new_var->var_decl_node, "data"),
                       gg_pointer_to_array(data_decl_node) );
     }
+  else if( const cbl_field_t *parent = parent_of(new_var) )
+    {
+    // A recursive invocation has a new root allocation.  Rebase children
+    // even when their shared descriptors still point into the caller's data.
+    gg_assign(member(new_var->var_decl_node, "data"),
+              gg_add(member(parent->var_decl_node, "data"),
+                     gg_subtract(member(new_var->var_decl_node, "offset"),
+                                 member(parent->var_decl_node, "offset"))));
+    }
   cbl_refer_t wrapper;
   wrapper.field = new_var;
   initialize_variable_internal(wrapper);
+  save_debug_field_binding(new_var);
   }
 
 void
@@ -14751,6 +15454,20 @@ void
 parser_symbol_add(struct cbl_field_t *new_var )
   {
   Analyze();
+
+  if( new_var->type == FldFloat )
+    {
+    /* Floating-point storage uses the target's native byte order. */
+    if( cobol_target_big_endian() )
+      {
+      new_var->attr |= big_endian_e;
+      }
+    else
+      {
+      new_var->attr &= ~big_endian_e;
+      }
+    }
+
   SHOW_PARSE
     {
     char ach[1024];
@@ -14977,7 +15694,24 @@ parser_symbol_add(struct cbl_field_t *new_var )
                           "%<var_decl_node%>", __func__, new_var->name);
       }
 
-    switch( new_var->type ) // Trap_here for ordinary variables.
+    bool trap_here = !(new_var->attr & global_e) && !(new_var->attr & external_e) ;
+    if( trap_here )
+      {
+      /* This is a purely expedient construction for debugging.  We have a
+         couple of dozen boilerplate variables that get created for every
+         source-code module and program-id.  By skipping over global_e and
+         external_e variables, we get to the first user-defined variable, which
+         is often the one of interest when tracking down parsing in data
+         definitions. So it can be convenient to set a trap here.  */
+      trap_here = false;
+      }
+
+    if( strcmp(new_var->name, "WHEN-COMPILED") == 0 )
+      {
+      new_var->data.initial = when_compiled_register;
+      }
+
+    switch( new_var->type )
       {
       static int counter=1;
       char ach[2*sizeof(cbl_name_t)];
@@ -15175,7 +15909,7 @@ parser_symbol_add(struct cbl_field_t *new_var )
 
     if( level_88_string )
       {
-      new_var->data.original(level_88_string);
+      new_var->data.original_without_capacity(level_88_string);
       new_initial = level_88_string;
       length_of_initial_string = level_88_string_size;
       }
@@ -15323,7 +16057,11 @@ parser_symbol_add(struct cbl_field_t *new_var )
 
     // At this point, new_initial might have been set by
     // get_class_condition_string.  If not, we set it another way:
-    if( !level_88_string && !class_string)
+    if( new_var->type == FldLiteralN )
+      {
+      new_initial = new_var->data.original();
+      }
+    else if( !level_88_string && !class_string )
       {
       new_initial = const_cast<char *>(new_var->data.initial);
       length_of_initial_string = new_var->data.capacity();

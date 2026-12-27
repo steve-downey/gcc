@@ -34,7 +34,8 @@
     {".CBL", "@cobol", 0, 0, 0},
     {"@cobol",
         "cobol1 %i %(cc1_options) "
-        "%{B*} %{D*} %{E} %{I*} %{M} %{fmax-errors*} %{fsyntax-only*} "
+        "%{cobol-main=*} "
+        "%{I*} %{B*} %{D*} %{E} %{M} %{fmax-errors*} %{fsyntax-only*} "
         "%{idirafter}"
         "%{fcobol-exceptions*} "
         "%{copyext} "
@@ -67,18 +68,22 @@
 	"%{Wcobol-volatile} %{Wno-cobol-volatile} "
 	"%{Wcomp-6} %{Wno-comp-6} "
 	"%{Wcomp-x} %{Wno-comp-x} "
+	"%{Wcontent-expr} %{Wno-content-expr} "
 	"%{Wcopybook-found} %{Wno-copybook-found} "
 	"%{Wdisplay-screen} %{Wno-display-screen} "
 	"%{Wdynamic-call} %{Wno-dynamic-call} "
 	"%{Wec-unknown} %{Wno-ec-unknown} "
 	"%{Wentry-convention} %{Wno-entry-convention} "
+	"%{Werrno} %{Wno-errno} "
+	"%{Whex-numeric} %{Wno-hex-numeric} "
 	"%{Wibm-cdf} %{Wno-ibm-cdf} "
-	"%{Wcontent-expr} %{Wno-content-expr} "
 	"%{Wiconv-error} %{Wno-iconv-error} "
 	"%{Winclude-file-found} %{Wno-include-file-found} "
 	"%{Winclude-file-not-found} %{Wno-include-file-not-found} "
+	"%{Wvalue-clause} %{Wno-value-clause} "
 	"%{Winspect-trailing} %{Wno-inspect-trailing} "
 	"%{Wlength-of} %{Wno-length-of} "
+	"%{Wrefmod} %{Wno-refmod} "
 	"%{Wlevel-1-occurs} %{Wno-level-1-occurs} "
 	"%{Wlevel-78} %{Wno-level-78} "
 	"%{Wlevel-78-defined} %{Wno-level-78-defined} "
@@ -109,4 +114,3 @@
         "%{nomain} "
         "%{!fsyntax-only:%(invoke_as)} "
         , 0, 0, 0},
-      

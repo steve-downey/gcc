@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -1551,8 +1551,9 @@ package body Checks is
       end if;
 
       --  If an assignment target is present, then we need to generate the
-      --  actual subtype if the target is a parameter or aliased object with
-      --  an unconstrained nominal subtype.
+      --  actual subtype if the target is a parameter, or a view conversion
+      --  of a constrained object, or an aliased object with unconstrained
+      --  nominal subtype.
 
       --  Ada 2005 (AI-363): For Ada 2005, we limit the building of the actual
       --  subtype to the parameter and dereference cases, since other aliased
@@ -1561,6 +1562,10 @@ package body Checks is
 
       if Present (Lhs)
         and then (Present (Param_Entity (Lhs))
+                   or else (not Is_Constrained (T_Typ)
+                             and then Is_View_Conversion (Lhs)
+                             and then
+                               Is_Constrained (Etype (Expression (Lhs))))
                    or else (Ada_Version < Ada_2005
                              and then not Is_Constrained (T_Typ)
                              and then Is_Aliased_View (Lhs)
@@ -4141,7 +4146,7 @@ package body Checks is
            and then Etype (N) = Entity (N)
          then
             Rewrite (N,
-              New_Occurrence_Of (First_Formal (Current_Subprogram), Loc));
+              New_Occurrence_Of (First_Formal (Enclosing_Init_Proc), Loc));
          end if;
 
          return OK;
@@ -4182,7 +4187,7 @@ package body Checks is
          --  Replace references to the current instance of the type with the
          --  corresponding _init formal of the initialization procedure.
 
-         if Within_Init_Proc then
+         if Inside_Init_Proc then
             Search_And_Replace_Current_Instance (Dval);
          end if;
 

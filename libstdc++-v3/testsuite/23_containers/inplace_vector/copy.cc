@@ -72,14 +72,12 @@ static_assert(!std::is_nothrow_copy_constructible_v<std::inplace_vector<N<false,
 static_assert(std::is_nothrow_copy_constructible_v<std::inplace_vector<D, 2>>);
 static_assert(!std::is_nothrow_copy_constructible_v<std::inplace_vector<U, 2>>);
 
-#if !_GLIBCXX_DEBUG
 static_assert(std::is_trivially_copy_constructible_v<std::inplace_vector<int, 2>>);
 static_assert(!std::is_trivially_copy_constructible_v<std::inplace_vector<X, 2>>);
 static_assert(!std::is_trivially_copy_constructible_v<std::inplace_vector<N<true, true>, 2>>);
 // is_trivially_copy_constructible_v checks destructor
 static_assert(!std::is_trivially_copy_constructible_v<std::inplace_vector<D, 2>>);
 static_assert(std::is_trivially_copy_constructible_v<std::inplace_vector<U, 2>>);
-#endif
 
 static_assert(std::is_copy_assignable_v<std::inplace_vector<int, 2>>);
 static_assert(std::is_copy_assignable_v<std::inplace_vector<X, 2>>);
@@ -98,7 +96,6 @@ static_assert(!std::is_nothrow_copy_assignable_v<std::inplace_vector<N<false, fa
 static_assert(std::is_nothrow_copy_assignable_v<std::inplace_vector<D, 2>>);
 static_assert(!std::is_nothrow_copy_assignable_v<std::inplace_vector<U, 2>>);
 
-#if !_GLIBCXX_DEBUG
 // conditional noexcept here is libstdc++ extension,
 static_assert(std::is_trivially_copy_assignable_v<std::inplace_vector<int, 2>>);
 static_assert(!std::is_trivially_copy_assignable_v<std::inplace_vector<X, 2>>);
@@ -106,7 +103,6 @@ static_assert(!std::is_trivially_copy_assignable_v<std::inplace_vector<N<true, t
 // destructor is not trivial
 static_assert(!std::is_trivially_copy_assignable_v<std::inplace_vector<D, 2>>);
 static_assert(std::is_trivially_copy_assignable_v<std::inplace_vector<U, 2>>);
-#endif
 
 static_assert(std::is_nothrow_copy_constructible_v<std::inplace_vector<int, 0>>);
 static_assert(std::is_nothrow_copy_constructible_v<std::inplace_vector<X, 0>>);
@@ -160,13 +156,6 @@ test_ctor()
   auto c5 = materialize<5, int>({1, 2, 3, 4, 5});
   VERIFY( eq(c5, {1, 2, 3, 4, 5}) );
 
-#ifdef __cpp_lib_constexpr_inplace_vector
-#error remove the consteval check
-#endif
-  if consteval {
-    return;
-  }
-
   auto x0 = materialize<3, X>({});
   VERIFY( x0.empty() );
 
@@ -206,13 +195,6 @@ test_assign()
   c = materialize<5, int>({});
   VERIFY( c.empty() );
 
-#ifdef __cpp_lib_constexpr_inplace_vector
-#error remove the consteval check
-#endif
-  if consteval {
-    return;
-  }
-
   std::inplace_vector<X, 5> x;
   x = materialize<5, X>({});
   VERIFY( x.empty() );
@@ -237,6 +219,10 @@ constexpr auto e2 = materialize<0, Z>({});
 constexpr auto t1 = materialize<3, int>({});
 constexpr auto t2 = materialize<3, int>({1, 2});
 constexpr auto t3 = materialize<3, int>({11, 22, 33});
+
+constexpr auto u1 = materialize<3, X>({});
+constexpr auto u2 = materialize<3, X>({1, 2});
+constexpr auto u3 = materialize<3, X>({11, 22, 33});
 
 int main()
 {

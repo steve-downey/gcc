@@ -52,7 +52,6 @@ AM_MAKEFLAGS = \
 	"CC_FOR_BUILD=$(CC_FOR_BUILD)" \
 	"CC_FOR_TARGET=$(CC_FOR_TARGET)" \
 	"GM2_FOR_TARGET=$(GM2_FOR_TARGET)" \
-        "GM2_FOR_TARGET_ESC=$(GM2_FOR_TARGET_ESC)" \
 	"CFLAGS=$(CFLAGS)" \
 	"CXXFLAGS=$(CXXFLAGS)" \
 	"CFLAGS_FOR_BUILD=$(CFLAGS_FOR_BUILD)" \
@@ -113,6 +112,7 @@ M2MODS = ASCII.mod \
        TimeString.mod Environment.mod \
        FpuIO.mod Debug.mod \
        SysStorage.mod Storage.mod \
+       LongSysStorage.mod LongStorage.mod \
        StdIO.mod SEnvironment.mod \
        DynamicStrings.mod SFIO.mod \
        SArgs.mod SCmdArgs.mod \
@@ -148,6 +148,7 @@ M2DEFS = Args.def   ASCII.def \
          IO.def  ldtoa.def \
          LegacyReal.def  libc.def \
          libm.def  LMathLib0.def \
+         LongSysStorage.def LongStorage.def \
          M2Dependent.def \
          M2Diagnostic.def \
          M2EXCEPTION.def \
@@ -226,10 +227,10 @@ SYSTEM.def: Makefile
              -M=$(GM2_SRC)/gm2-libs-pim-common/SYSTEM.mod \
              -I=$(GM2_SRC)/gm2-libs-pim-common \
              -I=$(GM2_SRC)/gm2-libs \
-             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+             -C="$(GM2_FOR_TARGET)" -o $@
 else
 SYSTEM.def: Makefile
-	bash $(GM2_SRC)/tools-src/makeSystem -fpim \
+	$(SHELL) $(GM2_SRC)/tools-src/makeSystem -fpim \
              $(GM2_SRC)/gm2-libs-pim-common/SYSTEM.def \
              $(GM2_SRC)/gm2-libs-pim-common/SYSTEM.mod \
              -I$(GM2_SRC)/gm2-libs-pim-common \
@@ -244,7 +245,7 @@ Builtins.def: Makefile
              -M=$(GM2_SRC)/gm2-libs-pim-common/Builtins.mod \
              -I=$(GM2_SRC)/gm2-libs-pim-common \
              -I=$(GM2_SRC)/gm2-libs \
-             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+             -C="$(GM2_FOR_TARGET)" -o $@
 else
 Builtins.def: Makefile
 	cp $(GM2_SRC)/gm2-libs-pim-common/Builtins.def $@
@@ -256,7 +257,7 @@ Builtins.mod: Makefile
              -M=$(GM2_SRC)/gm2-libs-pim-common/Builtins.mod \
              -I=$(GM2_SRC)/gm2-libs-pim-common \
              -I=$(GM2_SRC)/gm2-libs \
-             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+             -C="$(GM2_FOR_TARGET)" -o $@
 else
 Builtins.mod: Makefile
 	cp $(GM2_SRC)/gm2-libs-pim-common/Builtins.mod $@
@@ -269,7 +270,7 @@ cbuiltin.def: Makefile
              -M=$(GM2_SRC)/gm2-libs-pim-common/Builtins.mod \
              -I=$(GM2_SRC)/gm2-libs-pim-common \
              -I=$(GM2_SRC)/gm2-libs \
-             -C="$(GM2_FOR_TARGET_ESC)" -o $@
+             -C="$(GM2_FOR_TARGET)" -o $@
 else
 cbuiltin.def: Makefile
 	cp $(GM2_SRC)/gm2-libs-pim-common/cbuiltin.def $@

@@ -1498,7 +1498,7 @@ mcdc027b (int a) /* conditions(1/2) false(0) */
     int v = mcdc027_inlined (a);
 
     if (v > 10) /* conditions(1/2) true(0) */
-		/* condiitions(end) */
+		/* conditions(end) */
 	x = 10;
 }
 
@@ -1512,8 +1512,74 @@ mcdc027c (int a, int b) /* conditions(1/2) false(0) */
     int v = mcdc027_inlined (a);
 
     if (v > 10 && b) /* conditions(1/4) true(0 1) false(1) */
-		     /* condiitions(end) */
+		     /* conditions(end) */
 	x = 10;
+}
+
+__attribute__((always_inline))
+inline int
+inline_with_cond1 (int a)
+{
+    if (a < 10 && a >= 0) /* conditions(2/4; 2/4) false(0 1;0 1) */
+			  /* conditions(end) */
+	return a;
+    else
+	return a+2;
+}
+
+__attribute__((always_inline))
+inline int
+inline_with_cond2 (int a)
+{
+    if (a < 10 && a >= 0) /* conditions(2/4; 2/4) false(0 1;0 1) */
+			  /* conditions(end) */
+	return a;
+    else
+	return a+2;
+}
+
+int
+mcdc027d_inner (int a, int b)
+{
+    int y = 0;
+    if (a < b						/* conditions(2/4; 2/4) true(0 1;) false(;0 1) */
+	|| inline_with_cond1 (a) < inline_with_cond1 (b))
+							/* conditions(end) */
+	y = a-b;
+    else
+	y = a+b;
+
+    if (a < b						/* conditions(2/4; 2/4) true(0 1;) false(;0 1) */
+	|| inline_with_cond2 (a) < inline_with_cond2 (b))
+							/* conditions(end) */
+	y = a-b;
+    else
+	y = a+b;
+    return y;
+}
+
+/* An always_inline may be called multiple times from both the same function
+   and in multiple functions without counts being broken.  The Boolean
+   expressions of the inlined functions will be included in the calling
+   function, too.  */
+void
+mcdc027d (int a, int b)
+{
+    if (a < b						/* conditions(2/4; 2/4) true(0 1;) false(;0 1) */
+	|| inline_with_cond1 (a) < inline_with_cond2 (b))
+							/* conditions(end) */
+	x = a-b;
+    else
+	x = a+b;
+
+    if (a < b						/* conditions(2/4; 2/4) true(0 1;) false(;0 1) */
+	|| inline_with_cond2 (a) < inline_with_cond1 (b))
+							/* conditions(end) */
+	x = a-b;
+    else
+	x = a+b;
+
+    x += mcdc027d_inner (a, b);
 }
 
 int main ()
@@ -1773,6 +1839,7 @@ int main ()
     mcdc027a (1);
     mcdc027b (1);
     mcdc027c (1, 0);
+    mcdc027d (1, 0);
 }
 
 /* { dg-final { run-gcov conditions { --conditions gcov-19.c } } } */

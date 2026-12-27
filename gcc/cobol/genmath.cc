@@ -340,7 +340,7 @@ all_results_integer(size_t nC, const cbl_num_result_t *C)
 
   for(size_t i=0; i<nC; i++)
     {
-    if(    !is_pure_integer(C[i].refer.field) 
+    if(    !is_pure_integer(C[i].refer.field)
         || C[i].rounded != truncation_e  )
 
       {
@@ -463,6 +463,47 @@ largest_binary_term(size_t nA, const cbl_refer_t *A,
   return properties.widest_type;
   }
 
+// Compute the magnitude of an arithmetic result for an unsigned receiver.
+// Unsigned intermediates also handle the minimum signed source value without
+// overflowing when its magnitude is taken.
+static tree
+unsigned_binary_arith_result(tree target, tree source, bool subtract)
+  {
+  tree source_type = TREE_TYPE(source);
+  tree target_type = TREE_TYPE(target);
+  tree work_type = unsigned_type_for(
+                    TYPE_PRECISION(source_type) > TYPE_PRECISION(target_type)
+                    ? source_type : target_type);
+  tree source_value = gg_define_variable(source_type);
+  gg_assign(source_value, source);
+  source = source_value;
+  tree target_value = gg_define_variable(work_type);
+  gg_assign(target_value, gg_cast(work_type, target));
+  target = target_value;
+  tree magnitude = gg_cast(work_type, source);
+  tree negative = NULL_TREE;
+  if( !TYPE_UNSIGNED(source_type) )
+    {
+    negative = gg_logical_lt(source, build_zero_cst(source_type));
+    tree source_magnitude = gg_define_variable(work_type);
+    gg_assign(source_magnitude,
+                if_condition(negative, gg_negate(magnitude), magnitude,
+                              work_type));
+    magnitude = source_magnitude;
+    }
+  tree sum = gg_add(target, magnitude);
+  tree difference = if_condition(gg_logical_ge(target, magnitude),
+                                  gg_subtract(target, magnitude),
+                                  gg_subtract(magnitude, target), work_type);
+  if( negative )
+    {
+    return if_condition(negative,
+                          subtract ? sum : difference,
+                          subtract ? difference : sum, work_type);
+    }
+  return subtract ? difference : sum;
+  }
+
 static bool
 fast_add( size_t nC, cbl_num_result_t *C,
           size_t nA, const cbl_refer_t *A,
@@ -479,13 +520,35 @@ fast_add( size_t nC, cbl_num_result_t *C,
   if(    all_results_integer(nC, C)
       && all_refers_integer(nA, A)
       && !error
-      && !not_error )
+      && !not_error
+      && !process_this_exception(ec_size_truncation_e) )
     {
     Analyze();
     // All targets are non-PICTURE binaries:
     tree term_type = largest_binary_term(nA, A);
     if( term_type )
       {
+      if( format == corresponding_e )
+        {
+        gcc_assert(nA == nC);
+        for(size_t i=0; i<nC; i++)
+          {
+          tree dest_type = tree_type_from_refer(C[i].refer);
+          tree source_type = TYPE_UNSIGNED(dest_type)
+                              ? tree_type_from_refer(A[i]) : dest_type;
+          tree source_value = get_binary_value(A[i], source_type);
+          tree dest_addr = gg_add(member(C[i].refer.field->var_decl_node,
+                                        "data"),
+                                  refer_offset(C[i].refer));
+          tree dest_value = safe_load(dest_addr, dest_type);
+          tree result = TYPE_UNSIGNED(dest_type)
+                          ? unsigned_binary_arith_result(dest_value,
+                                                          source_value, false)
+                          : gg_add(dest_value, source_value);
+          safe_store(dest_addr, dest_type, result);
+          }
+        return true;
+        }
       tree dest_type = tree_type_from_refer(C[0].refer);
       // All the numbers are integers without rdigits
       if(    nC == 1
@@ -502,21 +565,10 @@ fast_add( size_t nC, cbl_num_result_t *C,
 
         if( refer_is_clean(C[0].refer) )
           {
-          // We are accumulating into memory
-
-          if(is_working_storage(C[0].refer)
-             && C[0].refer.field->offset == 0 )
-            {
-            gg_assign(  C[0].refer.field->data_decl_node,
-                        gg_cast(TREE_TYPE(C[0].refer.field->data_decl_node),
-                        gg_add( C[0].refer.field->data_decl_node, A_value)));
-            }
-          else
-            {
-            tree dest_addr = member(C[0].refer.field->var_decl_node, "data");
-            tree dest_value = safe_load(dest_addr, dest_type);
-            safe_store(dest_addr, dest_type, gg_add(dest_value, A_value));
-            }
+          // We are accumulating into memory with no offset
+          tree dest_addr = member(C[0].refer.field->var_decl_node, "data");
+          tree dest_value = safe_load(dest_addr, dest_type);
+          safe_store(dest_addr, dest_type, gg_add(dest_value, A_value));
           }
         else
           {
@@ -613,7 +665,7 @@ fast_subtract(size_t nC, cbl_num_result_t *C,
       && all_results_integer(nC, C)
       && !error
       && !not_error
-      )
+      && !process_this_exception(ec_size_truncation_e) )
     {
     Analyze();
     // All targets are non-PICTURE binaries:
@@ -648,6 +700,27 @@ fast_subtract(size_t nC, cbl_num_result_t *C,
     if( term_type )
       {
       // All the terms are things we can work with.
+      if( format == corresponding_e )
+        {
+        gcc_assert(nA == nC);
+        for(size_t i=0; i<nC; i++)
+          {
+          tree dest_type = tree_type_from_refer(C[i].refer);
+          tree source_type = TYPE_UNSIGNED(dest_type)
+                              ? tree_type_from_refer(A[i]) : dest_type;
+          tree source_value = get_binary_value(A[i], source_type);
+          tree dest_addr = gg_add(member(C[i].refer.field->var_decl_node,
+                                        "data"),
+                                  refer_offset(C[i].refer));
+          tree dest_value = safe_load(dest_addr, dest_type);
+          tree result = TYPE_UNSIGNED(dest_type)
+                          ? unsigned_binary_arith_result(dest_value,
+                                                          source_value, true)
+                          : gg_subtract(dest_value, source_value);
+          safe_store(dest_addr, dest_type, result);
+          }
+        return true;
+        }
       // All the numbers are integers without rdigits
       if(    nC == 1
           && nA == 1
@@ -918,6 +991,40 @@ fast_divide(size_t nC, cbl_num_result_t *C,
   return retval;
   }
 
+tree get_fbinary_value(const cbl_refer_t &refer)
+  {
+  tree retval = get_binary_value(refer, FLOAT128);
+  int scale = refer.field->data.rdigits;
+  if( scale )
+    {
+    if( refer.field->attr & scaled_e )
+      {
+      if( refer.field->data.rdigits < 0 )
+        {
+        // This is like 999PPPP with rdigits = -4
+        // We multiply by 10^4 to get the 999 digits into place
+        scale = -refer.field->data.rdigits;
+        FIXED_WIDE_INT(128) power_of_ten = get_power_of_ten(scale);
+        tree pot = wide_int_to_tree(INT128, power_of_ten);
+        retval = gg_multiply(retval, gg_cast(FLOAT128, pot));
+        scale = 0;
+        }
+      else
+        {
+        // This is like PPP9999.  Digits stays 3, and rdigits becomes 7
+        scale += refer.field->data.digits;
+        }
+      }
+    if( scale )
+      {
+      FIXED_WIDE_INT(128) power_of_ten = get_power_of_ten(scale);
+      tree pot = wide_int_to_tree(INT128, power_of_ten);
+      retval = gg_real_divide(retval, gg_cast(FLOAT128, pot));
+      }
+    }
+  return retval;
+  }
+
 static bool
 add_floats( size_t nC, cbl_num_result_t *C,
             size_t nA, cbl_refer_t *A,
@@ -926,6 +1033,8 @@ add_floats( size_t nC, cbl_num_result_t *C,
             cbl_label_t *not_error,
             tree         compute_error )
   {
+  gcc_assert(nC > 0);
+  gcc_assert(nA > 0);
   bool handled = false;
 
   bool computation_is_float =    is_somebody_float(nA, A)
@@ -941,28 +1050,29 @@ add_floats( size_t nC, cbl_num_result_t *C,
 
         set_up_arithmetic_error_handler(error,
                                         not_error);
-        // Do phase 1, which calculates the subtotal and puts it into a
-        // temporary location
-        arithmetic_operation( 0, NULL,
-                              nA, A,
-                              0, NULL,
-                              format,
-                              error,
-                              not_error,
-                              compute_error,
-                              "__gg__add_float_phase1");
+        tree initial = gg_define_variable(FLOAT128);
+        gg_assign(initial, get_fbinary_value(A[0]));
+        tree next = gg_define_variable(FLOAT128);
+        for(size_t i=1; i<nA; i++ )
+          {
+          gg_assign(next, get_fbinary_value(A[i]));
+          gg_assign(initial, gg_add(initial, next));
+          }
 
-        // Do phase 2, which accumulates the subtotal into each target location in turn
         for(size_t i=0; i<nC; i++)
           {
-          arithmetic_operation(1, &C[i],
-                                0, NULL,
-                                0, NULL,
-                                format,
-                                error,
-                                not_error,
-                                compute_error,
-                                "__gg__addf1_float_phase2");
+          gg_assign(next, gg_add(initial, get_fbinary_value(C[i].refer)));
+          gg_assign(gg_indirect(compute_error),
+                    gg_bitwise_or(gg_indirect(compute_error),
+                                  gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash_float",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         size_t_zero_node,
+                         next,
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
           }
         arithmetic_error_handler( error,
                                   not_error,
@@ -977,28 +1087,28 @@ add_floats( size_t nC, cbl_num_result_t *C,
         // Float format 2
         set_up_arithmetic_error_handler(error,
                                         not_error);
-        // Do phase 1, which calculates the subtotal and puts it into a
-        // temporary location
-        arithmetic_operation( 0, NULL,
-                              nA, A,
-                              0, NULL,
-                              format,
-                              error,
-                              not_error,
-                              compute_error,
-                              "__gg__add_float_phase1");
+        tree initial = gg_define_variable(FLOAT128);
+        gg_assign(initial, get_fbinary_value(A[0]));
+        for(size_t i=1; i<nA; i++ )
+          {
+          tree next = gg_define_variable(FLOAT128);
+          gg_assign(next, get_fbinary_value(A[i]));
+          gg_assign(initial, gg_add(initial, next));
+          }
 
-        // Do phase 2, which puts the subtotal into each target location in turn
         for(size_t i=0; i<nC; i++)
           {
-          arithmetic_operation(1, &C[i],
-                                0, NULL,
-                                0, NULL,
-                                format,
-                                error,
-                                not_error,
-                                compute_error,
-                                "__gg__float_phase2_assign_to_c");
+          gg_assign(gg_indirect(compute_error),
+                    gg_bitwise_or(gg_indirect(compute_error),
+                                  gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash_float",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         size_t_zero_node,
+                         initial,
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
           }
         arithmetic_error_handler( error,
                                   not_error,
@@ -1015,14 +1125,21 @@ add_floats( size_t nC, cbl_num_result_t *C,
 
         set_up_arithmetic_error_handler(error,
                                         not_error);
-        arithmetic_operation(nC, C,
-                              nA, A,
-                              0, NULL,
-                              format,
-                              error,
-                              not_error,
-                              compute_error,
-                              "__gg__addf3");
+        for(size_t i=0; i<nC; i++)
+          {
+          gg_assign(gg_indirect(compute_error),
+                    gg_bitwise_or(gg_indirect(compute_error),
+                                  gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash_float",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         size_t_zero_node,
+                         gg_add(get_fbinary_value(C[i].refer),
+                                get_fbinary_value(A[i])),
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
+          }
         arithmetic_error_handler( error,
                                   not_error,
                                   compute_error);
@@ -1040,38 +1157,103 @@ add_floats( size_t nC, cbl_num_result_t *C,
   }
 
 static void
+determine_excess_rdigits(size_t nA, cbl_refer_t *A, int &digits, int &rdigits)
+  {
+  /* This routine scans through the refers, looking at each variable's digits
+     and rdigits.  Since these are all going to be added together, the returned
+     rdigits is the biggest possible that it can be and still have all of the
+     results fit into 37 digits.
+
+     The parameters digits and rdigits are cumulative; they have to be set to
+     zero by the first caller.  */
+  for(size_t i=0; i<nA; i++)
+    {
+    digits  = std::max( digits, get_scaled_digits( A[i].field));
+    rdigits = std::max(rdigits, get_scaled_rdigits(A[i].field));
+    }
+  // We need to make sure that digits + rdigits fits into __int128
+  int excess = (digits + rdigits) - MAX_FIXED_POINT_DIGITS;
+  if( excess > 0 )
+    {
+    // At least one receiver needs too many digits.  Reduce rdigits to bring
+    // the intermediate values into the range of __int128.
+    rdigits -= excess;
+    }
+  }
+
+static tree
+add_phase_1(size_t nA, cbl_refer_t *A, int rdigits )
+  {
+  tree type = INT128;
+
+  tree sum = gg_define_variable(type);
+  gg_assign(sum, get_binary_value(A[0], type));
+  // Now we need to scale that value
+  size_t scale = rdigits - get_scaled_rdigits(A[0].field);
+  if( A[0].field->attr & scaled_e )
+    {
+    if( A[0].field->data.rdigits < 0 )
+      {
+      scale = rdigits-A[0].field->data.rdigits;
+      }
+    }
+  gg_assign(sum, scale_by_power_of_ten(sum, build_int_cst_type(INT, scale)));
+  for(size_t i=1; i<nA; i++)
+    {
+    tree term = gg_define_variable(type);
+    gg_assign(term, get_binary_value(A[i], type));
+    scale = rdigits - get_scaled_rdigits(A[i].field);
+    if( A[i].field->attr & scaled_e )
+      {
+      if( A[i].field->data.rdigits < 0 )
+        {
+        scale = rdigits-A[i].field->data.rdigits;
+        }
+      }
+    term = scale_by_power_of_ten(term, build_int_cst_type(INT, scale));
+    gg_assign(sum, gg_add(sum, term));
+    }
+  return sum;
+  }
+
+static void
 ordinary_add_format_1( size_t nC, cbl_num_result_t *C,
                       size_t nA, cbl_refer_t *A,
-                      cbl_arith_format_t format,
+                      cbl_arith_format_t /*format*/,
                       cbl_label_t *error,
                       cbl_label_t *not_error,
                       tree         compute_error )
   {
   set_up_arithmetic_error_handler(error,
                                   not_error);
-  // Do phase 1, which calculates the subtotal and puts it into a
-  // temporary location
-  arithmetic_operation( 0, NULL,
-                        nA, A,
-                        0, NULL,
-                        format,
-                        error,
-                        not_error,
-                        compute_error,
-                        "__gg__add_fixed_phase1");
-
-  // Do phase 2, which accumulates the subtotal into each target location
-  // in turn
+  // Do phase 1, which calculates the subtotal of A[]
+  int digits=0;
+  int rdigits=0;
+  determine_excess_rdigits(nA, A, digits, rdigits);
   for(size_t i=0; i<nC; i++)
     {
-    arithmetic_operation(1, &C[i],
-                          0, NULL,
-                          0, NULL,
-                          format,
-                          error,
-                          not_error,
-                          compute_error,
-                          "__gg__addf1_fixed_phase2");
+    determine_excess_rdigits(1, &C[i].refer, digits, rdigits);
+    }
+  tree initial = add_phase_1(nA, A, rdigits);
+
+  // Do phase 2, which puts the subtotal into each target location in turn
+  for(size_t i=0; i<nC; i++)
+    {
+    tree identifier_2 = add_phase_1(1, &C[i].refer, rdigits);
+
+    gg_assign(gg_indirect(compute_error),
+              gg_bitwise_or(gg_indirect(compute_error), gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         error || not_error
+                                  ? build_int_cst_type(INT, ON_SIZE_ERROR)
+                                  : integer_zero_node,
+                         gg_add(initial, identifier_2),
+                         build_int_cst_type(INT, rdigits),
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
     }
   arithmetic_error_handler( error,
                             not_error,
@@ -1081,35 +1263,41 @@ ordinary_add_format_1( size_t nC, cbl_num_result_t *C,
 static void
 ordinary_subtract_format_1( size_t nC, cbl_num_result_t *C,
                             size_t nA, cbl_refer_t *A,
-                            cbl_arith_format_t format,
+                            cbl_arith_format_t /*format*/,
                             cbl_label_t *error,
                             cbl_label_t *not_error,
                             tree         compute_error )
   {
   set_up_arithmetic_error_handler(error,
                                   not_error);
-  // Do phase 1, which calculates the subtotal and puts it into a
-  // temporary location
-  arithmetic_operation( 0, NULL,
-                        nA, A,
-                        0, NULL,
-                        format,
-                        error,
-                        not_error,
-                        compute_error,
-                        "__gg__add_fixed_phase1");
-
-  // Do phase 2, which subtracts the subtotal from each target in turn
+  // Do phase 1, which calculates the subtotal of A[]
+  int digits=0;
+  int rdigits=0;
+  determine_excess_rdigits(nA, A, digits, rdigits);
   for(size_t i=0; i<nC; i++)
     {
-    arithmetic_operation(1, &C[i],
-                          0, NULL,
-                          0, NULL,
-                          format,
-                          error,
-                          not_error,
-                          compute_error,
-                          "__gg__subtractf1_fixed_phase2");
+    determine_excess_rdigits(1, &C[i].refer, digits, rdigits);
+    }
+  tree initial = add_phase_1(nA, A, rdigits);
+
+  // Do phase 2, which puts the subtotal into each target location in turn
+  for(size_t i=0; i<nC; i++)
+    {
+    tree identifier_2 = add_phase_1(1, &C[i].refer, rdigits);
+
+    gg_assign(gg_indirect(compute_error),
+              gg_bitwise_or(gg_indirect(compute_error), gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         error || not_error
+                                  ? build_int_cst_type(INT, ON_SIZE_ERROR)
+                                  : integer_zero_node,
+                         gg_subtract(identifier_2, initial),
+                         build_int_cst_type(INT, rdigits),
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
     }
   arithmetic_error_handler( error,
                             not_error,
@@ -1190,7 +1378,6 @@ add_case_1( tree pointer,
     {
     // We have rippled through every digit, meaning we just added
     // 1 to 9999, yielding 0000.
-
     set_exception_code(ec_size_truncation_e);
 
     gg_append_statement(break_goto);
@@ -1506,7 +1693,7 @@ add_litN_to_numdisp(size_t nC, cbl_num_result_t *C,
 
     HOST_WIDE_INT literal_value;
     bool literal_is_integer = real_isinteger(&val, &literal_value);
-    
+
     int  digits = C[0].refer.field->data.digits;
     int rdigits = C[0].refer.field->data.rdigits;
 
@@ -1544,7 +1731,7 @@ add_litN_to_numdisp(size_t nC, cbl_num_result_t *C,
       {
       int delta = static_cast<int>(literal_value);
       delta = subtracting ? -delta : delta;
-      
+
       // delta is a non-zero integer in the range of -9 to 9.
       tree tdelta = build_int_cst_type(UCHAR, delta);
 
@@ -2002,40 +2189,41 @@ add_format_2( size_t nC, cbl_num_result_t *C,
               cbl_label_t *not_error,
               tree         compute_error )
   {
+  gcc_assert(nC >= 1);
+  gcc_assert(nA >= 1);
+
   bool handled = false;
   if( format == giving_e )
     {
     // Fixed format 2
-
     set_up_arithmetic_error_handler(error,
                                     not_error);
-    // Do phase 1, which calculates the subtotal and puts it into a
-    // temporary location
-    arithmetic_operation( 0, NULL,
-                          nA, A,
-                          0, NULL,
-                          format,
-                          error,
-                          not_error,
-                          compute_error,
-                          "__gg__add_fixed_phase1");
+    // Do phase 1, which calculates the subtotal of A[]
+    int digits=0;
+    int rdigits=0;
+    determine_excess_rdigits(nA, A, digits, rdigits);
+    tree sum = add_phase_1(nA, A, rdigits);
 
     // Do phase 2, which puts the subtotal into each target location in turn
     for(size_t i=0; i<nC; i++)
       {
-      arithmetic_operation( 1, &C[i],
-                            0, NULL,
-                            0, NULL,
-                            format,
-                            error,
-                            not_error,
-                            compute_error,
-                            "__gg__fixed_phase2_assign_to_c");
+      gg_assign(gg_indirect(compute_error),
+                gg_bitwise_or(gg_indirect(compute_error), gg_call_expr(
+                           INT,
+                           "__gg__conditional_stash",
+                           gg_get_address_of(C[i].refer.field->var_decl_node),
+                           refer_offset(C[i].refer),
+                           error || not_error
+                                    ? build_int_cst_type(INT, ON_SIZE_ERROR)
+                                    : integer_zero_node,
+                           sum,
+                           build_int_cst_type(INT, rdigits),
+                           build_int_cst_type(INT, C[i].rounded),
+                           NULL_TREE)));
       }
     arithmetic_error_handler( error,
                               not_error,
                               compute_error);
-
     handled = true;
     }
   return handled;
@@ -2057,14 +2245,28 @@ add_format_3( size_t nC, cbl_num_result_t *C,
 
     set_up_arithmetic_error_handler(error,
                                     not_error);
-    arithmetic_operation(nC, C,
-                          nA, A,
-                          0, NULL,
-                          format,
-                          error,
-                          not_error,
-                          compute_error,
-                          "__gg__addf3");
+    for(size_t i=0; i<nC; i++)
+      {
+      int digits = 0;
+      int rdigits = 0;
+      determine_excess_rdigits(1, &C[i].refer, digits, rdigits);
+      determine_excess_rdigits(1, &A[i], digits, rdigits);
+      tree cval = add_phase_1(1, &C[i].refer, rdigits);
+      tree aval = add_phase_1(1, &A[i], rdigits);
+      gg_assign(gg_indirect(compute_error),
+                gg_bitwise_or(gg_indirect(compute_error), gg_call_expr(
+                           INT,
+                           "__gg__conditional_stash",
+                           gg_get_address_of(C[i].refer.field->var_decl_node),
+                           refer_offset(C[i].refer),
+                           error || not_error
+                                    ? build_int_cst_type(INT, ON_SIZE_ERROR)
+                                    : integer_zero_node,
+                           gg_add(cval, aval),
+                           build_int_cst_type(INT, rdigits),
+                           build_int_cst_type(INT, C[i].rounded),
+                           NULL_TREE)));
+      }
     arithmetic_error_handler( error,
                               not_error,
                               compute_error);
@@ -2082,6 +2284,11 @@ parser_add( size_t nC, cbl_num_result_t *C,
             void        *compute_error_p ) // Cast this to a tree INT *
   {
   Analyze();
+  // With no corresponding fields, there is no arithmetic to generate.
+  if( format == corresponding_e && nC == 0 && nA == 0 )
+    {
+    return;
+    }
   SHOW_PARSE
     {
     SHOW_PARSE_HEADER
@@ -2440,6 +2647,116 @@ parser_divide(  const cbl_refer_t& cref,
                   NULL );
   }
 
+static
+bool parser_as_two(cbl_refer_t *tgt,
+                   const std::deque<rpn_t>& operations,
+                   cbl_round_t rounded,
+                   cbl_label_t *on_error,
+                   cbl_label_t *not_error,
+                   cbl_label_t *compute_error_label)
+  {
+  bool retval = false;
+  if( operations.size() == 3
+      && strchr("+-*/", operations[2].op)
+      && (    (operations[0].term.field->type == FldLiteralN)
+          || !(operations[0].term.field->attr & intermediate_e))
+      && (    (operations[0].term.field->type == FldLiteralN)
+          || !(operations[1].term.field->attr & intermediate_e))  )
+    {
+    set_up_compute_error_label(compute_error_label);
+    gg_assign(var_decl_default_compute_error, integer_zero_node);
+    tree compute_error =    compute_error_label
+                          ? gg_get_address_of( compute_error_label->
+                                               structs.compute_error->
+                                               compute_error_code)
+                          : gg_get_address_of(var_decl_default_compute_error) ;
+    cbl_num_result_t result;
+    result.refer = *tgt;
+    result.rounded = rounded;
+    switch(operations[2].op)
+      {
+      case '+':
+        {
+        cbl_refer_t A[2];
+        A[0] = operations[0].term;
+        A[1] = operations[1].term;
+        parser_add( 1, &result,
+                    2, A,
+                    giving_e,
+                    on_error,
+                    not_error,
+                    compute_error );
+        retval = true;
+        break;
+        }
+
+      case '-':
+        {
+        cbl_refer_t A[1];
+        cbl_refer_t B[1];
+        A[0] = operations[1].term;
+        B[0] = operations[0].term;
+        // Yes, the A-ness and B-ness are not really consistent
+        parser_subtract(1, &result,
+                        1, A,
+                        1, B,
+                        giving_e,
+                        on_error,
+                        not_error,
+                        compute_error );
+        retval = true;
+        break;
+        }
+
+      case '*':
+        {
+        cbl_refer_t A[1];
+        cbl_refer_t B[1];
+        A[0] = operations[1].term;
+        B[0] = operations[0].term;
+        parser_multiply(1, &result,
+                        1, A,
+                        1, B,
+                        on_error,
+                        not_error,
+                        compute_error );
+        retval = true;
+        break;
+        }
+      case '/':
+        {
+        cbl_refer_t A[1];
+        cbl_refer_t B[1];
+        A[0] = operations[0].term;
+        B[0] = operations[1].term;
+        parser_divide(1, &result,
+                      1, A,
+                      1, B,
+                      NULL,
+                      on_error,
+                      not_error,
+                      compute_error );
+        retval = true;
+        break;
+        }
+      }
+
+    if( retval && process_this_exception(ec_size_truncation_e) )
+      {
+      IF( gg_indirect(compute_error), ne_op, integer_zero_node )
+        {
+        set_exception_code(ec_size_truncation_e);
+        }
+      ELSE
+        {
+        }
+      ENDIF
+      }
+    }
+
+  return retval;
+  }
+
 void
 parser_compute( cbl_refer_t *tgt,
                 const std::deque<rpn_t>& operations,
@@ -2448,6 +2765,17 @@ parser_compute( cbl_refer_t *tgt,
   RETURN_IF_PARSE_ONLY;
   CHECK_FIELD(tgt->field);
   gcc_assert(operations.size());
+
+  if( parser_as_two(tgt,
+                    operations,
+                    truncation_e,
+                    NULL,
+                    NULL,
+                    compute_error_label) )
+    {
+    // We were able to handle it as an operation on two variables.
+    return;
+    }
 
   set_up_compute_error_label(compute_error_label);
 
@@ -2527,8 +2855,22 @@ parser_compute( std::vector<cbl_num_result_t>& results,
                 const std::deque<rpn_t>& operations,
                 cbl_label_t *on_error,
                 cbl_label_t *not_error,
-                cbl_label_t *compute_error)
+                cbl_label_t *compute_error_label)
   {
+  if( results.size() == 1 )
+    {
+    if( parser_as_two(&results[0].refer,
+                      operations,
+                      results[0].rounded,
+                      on_error,
+                      not_error,
+                      compute_error_label) )
+      {
+      // We were able to handle it as an operation on two variables.
+      return;
+      }
+    }
+
   bool compute_float = false;
   for(auto op : operations)
     {
@@ -2557,7 +2899,7 @@ parser_compute( std::vector<cbl_num_result_t>& results,
   cbl_refer_t  temp_refer;
   temp_refer.field = temp_field;
 
-  parser_compute( &temp_refer, operations, compute_error );
+  parser_compute( &temp_refer, operations, compute_error_label );
 
   if( !results.empty() )
     {
@@ -2566,7 +2908,7 @@ parser_compute( std::vector<cbl_num_result_t>& results,
                   temp_refer,
                   on_error,
                   not_error,
-                  compute_error);
+                  compute_error_label);
     }
   }
 
@@ -2731,32 +3073,33 @@ subtract_floats( size_t nC, cbl_num_result_t *C,
       {
       case no_giving_e:
         {
-        // Float format 1
+        // Float SUBTRACT format 1
 
         set_up_arithmetic_error_handler(error,
                                         not_error);
-        // Do phase 1, which calculates the subtotal and puts it into a
-        // temporary location
-        arithmetic_operation( 0, NULL,
-                              nA, A,
-                              0, NULL,
-                              format,
-                              error,
-                              not_error,
-                              compute_error,
-                              "__gg__add_float_phase1");
+        tree initial = gg_define_variable(FLOAT128);
+        gg_assign(initial, get_fbinary_value(A[0]));
+        tree next = gg_define_variable(FLOAT128);
+        for(size_t i=1; i<nA; i++ )
+          {
+          gg_assign(next, get_fbinary_value(A[i]));
+          gg_assign(initial, gg_add(initial, next));
+          }
 
-        // Do phase 2, which subtracts the subtotal from each target in turn
         for(size_t i=0; i<nC; i++)
           {
-          arithmetic_operation(1, &C[i],
-                                0, NULL,
-                                0, NULL,
-                                format,
-                                error,
-                                not_error,
-                                compute_error,
-                                "__gg__subtractf1_float_phase2");
+          gg_assign(next, gg_subtract(get_fbinary_value(C[i].refer), initial));
+          gg_assign(gg_indirect(compute_error),
+                    gg_bitwise_or(gg_indirect(compute_error),
+                                  gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash_float",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         size_t_zero_node,
+                         next,
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
           }
         arithmetic_error_handler( error,
                                   not_error,
@@ -2774,33 +3117,33 @@ subtract_floats( size_t nC, cbl_num_result_t *C,
         gcc_assert(nB == 1);
         set_up_arithmetic_error_handler(error,
                                         not_error);
-        // Do phase 1, which calculates the subtotal and puts it into a
-        // temporary location
-        arithmetic_operation( 0, NULL,
-                              nA, A,
-                              nB, B,
-                              format,
-                              error,
-                              not_error,
-                              compute_error,
-                              "__gg__subtractf2_float_phase1");
+        tree initial = gg_define_variable(FLOAT128);
+        gg_assign(initial, get_fbinary_value(A[0]));
+        tree next = gg_define_variable(FLOAT128);
+        for(size_t i=1; i<nA; i++ )
+          {
+          gg_assign(next, get_fbinary_value(A[i]));
+          gg_assign(initial, gg_add(initial, next));
+          }
+        gg_assign(next, gg_subtract(get_fbinary_value(B[0]), initial));
 
-        // Do phase 2, which puts the subtotal into each target location in turn
         for(size_t i=0; i<nC; i++)
           {
-          arithmetic_operation(1, &C[i],
-                                0, NULL,
-                                0, NULL,
-                                format,
-                                error,
-                                not_error,
-                                compute_error,
-                                "__gg__float_phase2_assign_to_c");
+          gg_assign(gg_indirect(compute_error),
+                    gg_bitwise_or(gg_indirect(compute_error),
+                                  gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash_float",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         size_t_zero_node,
+                         next,
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
           }
         arithmetic_error_handler( error,
                                   not_error,
                                   compute_error);
-
         handled = true;
         break;
         }
@@ -2812,14 +3155,21 @@ subtract_floats( size_t nC, cbl_num_result_t *C,
 
         set_up_arithmetic_error_handler(error,
                                         not_error);
-        arithmetic_operation(nC, C,
-                              nA, A,
-                              0, NULL,
-                              format,
-                              error,
-                              not_error,
-                              compute_error,
-                              "__gg__subtractf3");
+        for(size_t i=0; i<nC; i++)
+          {
+          gg_assign(gg_indirect(compute_error),
+                    gg_bitwise_or(gg_indirect(compute_error),
+                                  gg_call_expr(
+                         INT,
+                         "__gg__conditional_stash_float",
+                         gg_get_address_of(C[i].refer.field->var_decl_node),
+                         refer_offset(C[i].refer),
+                         size_t_zero_node,
+                         gg_subtract(get_fbinary_value(C[i].refer),
+                                     get_fbinary_value(A[i])),
+                         build_int_cst_type(INT, C[i].rounded),
+                         NULL_TREE)));
+          }
         arithmetic_error_handler( error,
                                   not_error,
                                   compute_error);
@@ -2887,28 +3237,33 @@ subtract_format_2(size_t nC, cbl_num_result_t *C,
     gcc_assert(nB == 1);
     set_up_arithmetic_error_handler(error,
                                     not_error);
-    // Do phase 1, which calculates the subtotal and puts it into a
-    // temporary location
-    arithmetic_operation( 0, NULL,
-                          nA, A,
-                          nB, B,
-                          format,
-                          error,
-                          not_error,
-                          compute_error,
-                          "__gg__subtractf2_fixed_phase1");
+
+    // Do phase 1, which calculates the subtotal of A[]
+    int digits=0;
+    int rdigits=0;
+    determine_excess_rdigits(nA, A, digits, rdigits);
+    determine_excess_rdigits(1,  B, digits, rdigits);
+
+    tree initial      = add_phase_1(nA, A, rdigits);
+    tree identifier_2 = add_phase_1(1,  B, rdigits);
+    tree diff = gg_subtract(identifier_2, initial);
 
     // Do phase 2, which puts the subtotal into each target location in turn
     for(size_t i=0; i<nC; i++)
       {
-      arithmetic_operation( 1, &C[i],
-                            0, NULL,
-                            0, NULL,
-                            format,
-                            error,
-                            not_error,
-                            compute_error,
-                            "__gg__fixed_phase2_assign_to_c");
+      gg_assign(gg_indirect(compute_error),
+                gg_bitwise_or(gg_indirect(compute_error), gg_call_expr(
+                           INT,
+                           "__gg__conditional_stash",
+                           gg_get_address_of(C[i].refer.field->var_decl_node),
+                           refer_offset(C[i].refer),
+                           error || not_error
+                                    ? build_int_cst_type(INT, ON_SIZE_ERROR)
+                                    : integer_zero_node,
+                           diff,
+                           build_int_cst_type(INT, rdigits),
+                           build_int_cst_type(INT, C[i].rounded),
+                           NULL_TREE)));
       }
     arithmetic_error_handler( error,
                               not_error,
@@ -2935,14 +3290,28 @@ subtract_format_3(size_t nC, cbl_num_result_t *C,
 
     set_up_arithmetic_error_handler(error,
                                     not_error);
-    arithmetic_operation(nC, C,
-                          nA, A,
-                          0, NULL,
-                          format,
-                          error,
-                          not_error,
-                          compute_error,
-                          "__gg__subtractf3");
+    for(size_t i=0; i<nC; i++)
+      {
+      int digits = 0;
+      int rdigits = 0;
+      determine_excess_rdigits(1, &C[i].refer, digits, rdigits);
+      determine_excess_rdigits(1, &A[i], digits, rdigits);
+      tree cval = add_phase_1(1, &C[i].refer, rdigits);
+      tree aval = add_phase_1(1, &A[i], rdigits);
+      gg_assign(gg_indirect(compute_error),
+                gg_bitwise_or(gg_indirect(compute_error), gg_call_expr(
+                           INT,
+                           "__gg__conditional_stash",
+                           gg_get_address_of(C[i].refer.field->var_decl_node),
+                           refer_offset(C[i].refer),
+                           error || not_error
+                                    ? build_int_cst_type(INT, ON_SIZE_ERROR)
+                                    : integer_zero_node,
+                           gg_subtract(cval, aval),
+                           build_int_cst_type(INT, rdigits),
+                           build_int_cst_type(INT, C[i].rounded),
+                           NULL_TREE)));
+      }
     arithmetic_error_handler( error,
                               not_error,
                               compute_error);

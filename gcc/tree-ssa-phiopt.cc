@@ -56,6 +56,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "gimple-predict.h"
 #include "alias.h"
 #include "tree-ssa-threadedge.h"
+#include "gimple-walk.h"
 
 /* Return the singleton PHI in the SEQ of PHIs for edges E0 and E1. */
 
@@ -84,6 +85,29 @@ single_non_singleton_phi_for_edges (gimple_seq seq, edge e0, edge e1)
       phi = p;
     }
   return phi;
+}
+
+/* Move the debug binds of BB, a basic block that is about to be removed,
+   before the statement at GSI_TO and reset their values, so that the
+   variables they bind do not keep an earlier value after it.  */
+
+static void
+move_reset_debug_binds (basic_block bb, gimple_stmt_iterator *gsi_to)
+{
+  if (!MAY_HAVE_DEBUG_BIND_STMTS)
+    return;
+  for (gimple_stmt_iterator gsi = gsi_after_labels (bb); !gsi_end_p (gsi);)
+    {
+      gimple *stmt = gsi_stmt (gsi);
+      if (gimple_debug_bind_p (stmt))
+	{
+	  gsi_move_before (&gsi, gsi_to);
+	  gimple_debug_bind_reset_value (stmt);
+	  update_stmt (stmt);
+	}
+      else
+	gsi_next (&gsi);
+    }
 }
 
 /* Replace PHI node element whose edge is E in block BB with variable NEW.
@@ -145,9 +169,15 @@ replace_phi_edge_with_variable (basic_block cond_block,
     {
       basic_block bb1 = EDGE_SUCC (cond_block, 0)->dest;
       basic_block bb2 = EDGE_SUCC (cond_block, 1)->dest;
+      // If the new phi entry does not refer to either of
+      // the middle bb, then either middle bbs can be deleted
+      // as long as the middle bbs only reach the phi bb and only
+      // reachable from the conditional bb.
       if (single_pred_p (bb1) && single_pred_p (bb2)
 	  && single_succ_p (bb1) && single_succ_p (bb2)
-	  && empty_block_p (bb1) && empty_block_p (bb2))
+	  && (TREE_CODE (new_tree) != SSA_NAME
+	      || (gimple_bb (SSA_NAME_DEF_STMT (new_tree)) != bb1
+		  && gimple_bb (SSA_NAME_DEF_STMT (new_tree)) != bb2)))
 	deleteboth = true;
     }
   else
@@ -168,16 +198,20 @@ replace_phi_edge_with_variable (basic_block cond_block,
       e->flags |= EDGE_FALLTHRU;
       e->flags &= ~(EDGE_TRUE_VALUE | EDGE_FALSE_VALUE);
       e->probability = profile_probability::always ();
+      gsi = gsi_last_bb (cond_block);
+      move_reset_debug_binds (edge_to_remove->dest, &gsi);
       delete_basic_block (edge_to_remove->dest);
 
       /* Eliminate the COND_EXPR at the end of COND_BLOCK.  */
-      gsi = gsi_last_bb (cond_block);
       gsi_remove (&gsi, true);
     }
   else if (deleteboth)
     {
       basic_block bb1 = EDGE_SUCC (cond_block, 0)->dest;
       basic_block bb2 = EDGE_SUCC (cond_block, 1)->dest;
+      gsi = gsi_last_bb (cond_block);
+      move_reset_debug_binds (bb1, &gsi);
+      move_reset_debug_binds (bb2, &gsi);
 
       edge newedge = redirect_edge_and_branch (keep_edge, bb);
 
@@ -376,6 +410,11 @@ factor_out_conditional_operation (edge e0, edge e1, basic_block merge,
   /* Check if arg0 is an SSA_NAME and the stmt which defines arg0 is
      an unary operation.  */
   arg0_def_stmt = SSA_NAME_DEF_STMT (arg0);
+
+  // Don't factor out stmts that could throw
+  if (stmt_could_throw_p (cfun, arg0_def_stmt))
+    return false;
+
   if (!gimple_extract_op (arg0_def_stmt, &arg0_op))
     return false;
 
@@ -398,6 +437,10 @@ factor_out_conditional_operation (edge e0, edge e1, basic_block merge,
     {
       /* Check if arg1 is an SSA_NAME.  */
       arg1_def_stmt = SSA_NAME_DEF_STMT (arg1);
+      // Don't factor out stmts that could throw
+      if (stmt_could_throw_p (cfun, arg1_def_stmt))
+	return false;
+
       if (!gimple_extract_op (arg1_def_stmt, &arg1_op))
 	return false;
       if (arg1_op.code != arg0_op.code)
@@ -460,21 +503,63 @@ factor_out_conditional_operation (edge e0, edge e1, basic_block merge,
       /* For constants only handle if the phi was the only one. */
       if (single_non_singleton_phi_for_edges (phi_nodes (merge), e0, e1) == NULL)
 	return false;
-      /* TODO: handle more than just casts here. */
-      if (!gimple_assign_cast_p (arg0_def_stmt))
+      /* TODO: handle more than just casts and ~/- here. */
+      if (!gimple_assign_cast_p (arg0_def_stmt)
+	  && arg0_op.code != NEGATE_EXPR
+	  && arg0_op.code != BIT_NOT_EXPR)
 	return false;
       if (!is_factor_profitable (arg0_def_stmt, merge, arg0_op.ops, arg0_op.num_ops))
 	return false;
 
+      // Heuristics for ~/-, is about being able to being able to handle
+      // `if (a) t = -1; else t = -(CMP);`
+      // and the like.  - is usually used for a mask to emulate a
+      // vector.
+      if (arg0_op.code == NEGATE_EXPR
+	  || arg0_op.code == BIT_NOT_EXPR)
+	{
+	  if (TREE_CODE (arg1) != INTEGER_CST
+	      || TREE_CODE (new_arg0) != SSA_NAME)
+	    return false;
+
+	  // For neg, only allow -1, 0 as those
+	  //  the only ones which will reduce.
+	  if (arg0_op.code == NEGATE_EXPR
+	      && !integer_zerop (arg1)
+	      && !integer_minus_onep (arg1))
+	    return false;
+	  // For ~, only allow -2 (~1), -1 (~0) as those
+	  //  the only ones which will reduce.
+	  if (arg0_op.code == BIT_NOT_EXPR
+	      && !integer_minus_onep (arg1)
+	      && ~wi::to_wide (arg1) != 1)
+	    return false;
+
+	  // Look to see if the -/~ comes from a cast from a boolean.
+	  gimple *arg0_def_def_stmt = SSA_NAME_DEF_STMT (new_arg0);
+	  if (gimple_bb (arg0_def_def_stmt) != gimple_bb (arg0_def_stmt))
+	    return false;
+	  if (!gimple_assign_cast_p (arg0_def_def_stmt))
+	    return false;
+	  tree_code ass_code = gimple_assign_rhs_code (arg0_def_def_stmt);
+	  if (!CONVERT_EXPR_CODE_P (ass_code))
+	    return false;
+	  tree rhs_type = TREE_TYPE (gimple_assign_rhs1 (arg0_def_def_stmt));
+	  if (!INTEGRAL_TYPE_P (rhs_type)
+	      || !TYPE_UNSIGNED (rhs_type)
+	      || TYPE_PRECISION (rhs_type) != 1)
+	    return false;
+	}
+
       /* If arg1 is an INTEGER_CST, fold it to new type if it fits, or else
 	 if the bits will not be modified during the conversion, except for
 	 boolean types whose precision is not 1 (see int_fits_type_p).  */
-      if (!INTEGRAL_TYPE_P (TREE_TYPE (new_arg0))
-	  || !(int_fits_type_p (arg1, TREE_TYPE (new_arg0))
-	       || (TYPE_PRECISION (TREE_TYPE (new_arg0))
-		   == TYPE_PRECISION (TREE_TYPE (arg1))
-		   && (TREE_CODE (TREE_TYPE (new_arg0)) != BOOLEAN_TYPE
-		       || TYPE_PRECISION (TREE_TYPE (new_arg0)) == 1))))
+      else if (!INTEGRAL_TYPE_P (TREE_TYPE (new_arg0))
+	       || !(int_fits_type_p (arg1, TREE_TYPE (new_arg0))
+		    || (TYPE_PRECISION (TREE_TYPE (new_arg0))
+			 == TYPE_PRECISION (TREE_TYPE (arg1))
+			&& (TREE_CODE (TREE_TYPE (new_arg0)) != BOOLEAN_TYPE
+			    || TYPE_PRECISION (TREE_TYPE (new_arg0)) == 1))))
 	return false;
 
       /* For the INTEGER_CST case, we are just moving the
@@ -488,11 +573,11 @@ factor_out_conditional_operation (edge e0, edge e1, basic_block merge,
 	 etc.).  See PR71016.
 	 Note no-op conversions don't have this issue as
 	 it will not generate any zero/sign extend in that case.  */
-      if ((TYPE_PRECISION (TREE_TYPE (new_arg0))
-	   != TYPE_PRECISION (TREE_TYPE (arg1)))
-	  && new_arg0 != gimple_cond_lhs (cond_stmt)
-	  && new_arg0 != gimple_cond_rhs (cond_stmt)
-	  && gimple_bb (arg0_def_stmt) == e0->src)
+      else if ((TYPE_PRECISION (TREE_TYPE (new_arg0))
+		!= TYPE_PRECISION (TREE_TYPE (arg1)))
+	       && new_arg0 != gimple_cond_lhs (cond_stmt)
+	       && new_arg0 != gimple_cond_rhs (cond_stmt)
+	       && gimple_bb (arg0_def_stmt) == e0->src)
 	{
 	  gsi = gsi_for_stmt (arg0_def_stmt);
 	  gsi_prev_nondebug (&gsi);
@@ -531,7 +616,14 @@ factor_out_conditional_operation (edge e0, edge e1, basic_block merge,
 		return false;
 	    }
 	}
-      new_arg1 = fold_convert (TREE_TYPE (new_arg0), arg1);
+
+      // - is still the opposite of -, likewise for ~.
+      if (arg0_op.code == NEGATE_EXPR
+	  || arg0_op.code == BIT_NOT_EXPR)
+	new_arg1 = fold_build1 ((tree_code)arg0_op.code,
+				TREE_TYPE (new_arg0), arg1);
+      else
+	new_arg1 = fold_convert (TREE_TYPE (new_arg0), arg1);
 
       /* Drop the overflow that fold_convert might add. */
       if (TREE_OVERFLOW (new_arg1))
@@ -652,6 +744,60 @@ phiopt_early_allow (gimple_seq &seq, gimple_match_op &op)
     }
 }
 
+/* Remove unused statements in SEQ. That are used in OP.
+   This is needed for the way resimplify/match and simplify
+   works as it will place some unneeded statements in the sequence
+   which can get in the way of handling phiopt_early_allow.  */
+
+static void
+remove_unused_stmts (gimple_seq *seq, const gimple_match_op &op)
+{
+  if (*seq == nullptr)
+    return;
+
+  walk_stmt_info wi = {};
+
+  /* Since the sequence of statements are not part of
+     a basic block yet, have to manually go through the operands
+     to mark the uses.  */
+  auto_bitmap uses;
+  wi.info = (bitmap)uses;
+  auto fn = [](tree *tp, int *, void *data) -> tree
+	    {
+	      walk_stmt_info *wi = (walk_stmt_info*)data;
+	      if (wi->is_lhs)
+		return NULL_TREE;
+	      bitmap uses = (bitmap)wi->info;
+	      tree use = *tp;
+	      if (TREE_CODE (use) == SSA_NAME)
+		bitmap_set_bit (uses, SSA_NAME_VERSION (use));
+	      return NULL_TREE;
+	    };
+  for (unsigned i = 0; i < op.num_ops; i++)
+    {
+      tree use = op.ops[i];
+      walk_tree (&use, fn, &wi, nullptr);
+    }
+  gimple_stmt_iterator gsi = gsi_last (*seq);
+  while (!gsi_end_p (gsi))
+    {
+      gimple *s = *gsi;
+      tree lhs = gimple_get_lhs (s);
+      if (bitmap_bit_p (uses, SSA_NAME_VERSION (lhs)))
+	{
+	  walk_gimple_op (s, fn, &wi);
+	  gsi_prev (&gsi);
+	  continue;
+	}
+      gsi_remove (&gsi, true);
+      release_defs (s);
+      ggc_free (s);
+      /* gsi_remove goes to the next stmt so start over.  */
+      if (gsi_end_p (gsi))
+	gsi = gsi_last (*seq);
+    }
+}
+
 /* gimple_simplify_phiopt is like gimple_simplify but designed for PHIOPT.
    Return NULL if nothing can be simplified or the resulting simplified value
    with parts pushed if EARLY_P was true. Also rejects non allowed tree code
@@ -693,6 +839,7 @@ gimple_simplify_phiopt (bool early_p, tree type, gimple *comp_stmt,
 
   if (op.resimplify (&seq1, follow_all_ssa_edges))
     {
+      remove_unused_stmts (&seq1, op);
       bool allowed = !early_p || phiopt_early_allow (seq1, op);
       tree result = maybe_push_res_to_seq (&op, &seq1);
       if (dump_file && (dump_flags & TDF_FOLDING))
@@ -747,6 +894,7 @@ gimple_simplify_phiopt (bool early_p, tree type, gimple *comp_stmt,
 
   if (op1.resimplify (&seq1, follow_all_ssa_edges))
     {
+      remove_unused_stmts (&seq1, op1);
       bool allowed = !early_p || phiopt_early_allow (seq1, op1);
       tree result = maybe_push_res_to_seq (&op1, &seq1);
       if (dump_file && (dump_flags & TDF_FOLDING))
@@ -775,6 +923,117 @@ gimple_simplify_phiopt (bool early_p, tree type, gimple *comp_stmt,
   gimple_seq_discard (seq1);
 
   return NULL;
+}
+
+namespace {
+/* The return values for check_uses. */
+enum references_info
+{
+  /* Does not use any of the statements from either bb. */
+  ref_none,
+  /* References just the first statement from bb0. */
+  ref_bb0_first_stmt,
+  /* References a few statements from bb0. */
+  ref_bb0,
+  /* References just the first statement from bb0. */
+  ref_bb1_first_stmt,
+  /* References a few statements from bb1. */
+  ref_bb1,
+  /* References just the first statement from both bb0 and bb1. */
+  ref_both_first_stmt,
+  /* References a few statements from both bb1 and bb0
+     (and not just the first ones). */
+  ref_both,
+};
+}
+
+
+/* Returns usage information of the result R and the sequence SEQ.
+   STMT0 is the first statement of BB0 that could be referenced.
+   STMT1 is similar for BB1.
+   If R and SEQ does not reference any of the statements in BB0/BB1,
+   then ref_none is returned.
+   See references_info for other situtations.  */
+
+static references_info
+check_uses (tree r, gimple_seq seq,
+	    basic_block bb0, gimple *stmt0,
+	    basic_block bb1, gimple *stmt1)
+{
+  struct bb_info {
+    basic_block bb0;
+    basic_block bb1;
+    gimple *stmt0;
+    gimple *stmt1;
+    bool stmt0_referenced;
+    bool stmt1_referenced;
+    bool other_bb0_referenced;
+    bool other_bb1_referenced;
+  };
+  bb_info info = { bb0, bb1, stmt0, stmt1, false, false, false, false };
+
+  walk_stmt_info wi = {};
+  wi.info = &info;
+  auto fn = [](tree *tp, int *, void *data) -> tree
+	    {
+	      walk_stmt_info *wi = (walk_stmt_info*)data;
+	      if (wi->is_lhs)
+		return NULL_TREE;
+	      bb_info *uses = (bb_info*)wi->info;
+	      tree use = *tp;
+	      if (TREE_CODE (use) != SSA_NAME)
+	        return NULL_TREE;
+	      gimple *stmt = SSA_NAME_DEF_STMT (use);
+	      basic_block sbb = gimple_bb (stmt);
+	      // A stmt with a null bb is ok, either it is the sequnce
+	      // or is outside default defined one.
+	      if (sbb == nullptr)
+		return NULL_TREE;
+	      else if (stmt == uses->stmt0)
+		uses->stmt0_referenced = true;
+	      else if (stmt == uses->stmt1)
+		uses->stmt1_referenced = true;
+	      else if (sbb == uses->bb0)
+		{
+		  // If the other bb has been referenced this can be short
+		  // cutted.
+		  if (uses->other_bb1_referenced || uses->stmt1_referenced)
+		    return use;
+		  uses->other_bb0_referenced = true;
+		}
+	      else if (sbb == uses->bb1)
+		{
+		  // If the other bb has been referenced this can be short
+		  // cutted.
+		  if (uses->other_bb0_referenced || uses->stmt0_referenced)
+		    return use;
+		  uses->other_bb1_referenced = true;
+		}
+	      return NULL_TREE;
+	    };
+
+  fn(&r, nullptr, &wi);
+
+  gimple_stmt_iterator gsi = gsi_last (seq);
+  for( ; !gsi_end_p (gsi); gsi_prev (&gsi))
+    {
+      gimple *s = *gsi;
+      if (walk_gimple_op (s, fn, &wi))
+	return ref_both;
+    }
+  if (info.other_bb0_referenced && info.other_bb1_referenced)
+    return ref_both;
+  if (info.other_bb0_referenced)
+    return info.stmt1_referenced ? ref_both : ref_bb0;
+  if (info.other_bb1_referenced)
+    return info.stmt0_referenced ? ref_both : ref_bb1;
+  if (info.stmt0_referenced && info.stmt1_referenced)
+    return ref_both_first_stmt;
+  if (info.stmt0_referenced)
+    return ref_bb0_first_stmt;
+  if (info.stmt1_referenced)
+    return ref_bb1_first_stmt;
+  return ref_none;
 }
 
 /* one_feeding_comparison_into_p returns true if BB has one comparison
@@ -841,110 +1100,139 @@ one_feeding_comparison_into_p (basic_block bb,
   return true;
 }
 
-/* empty_bb_or_one_feeding_into_p returns true if bb was empty basic block
-   or it has one cheap preparation statement that feeds into the PHI
-   statement and it sets STMT to that statement. */
-static bool
-empty_bb_or_one_feeding_into_p (basic_block bb,
-				gimple *phi,
-				gimple *&stmt)
+
+/* Like gsi_next_nondebug but also skips over NOPs and predicats.  */
+static void
+gsi_next_nondebug_nonnop_nonpredict (gimple_stmt_iterator *i)
+{
+  do
+    {
+      gsi_next_nondebug (i);
+    }
+  while (!gsi_end_p (*i)
+	 && (gimple_code (**i) == GIMPLE_PREDICT
+	     || gimple_code (**i) == GIMPLE_NOP));
+}
+
+namespace {
+enum bbfeeding_info
+{
+  invalid_bb,
+  empty_bb,
+  one_stmt_bb,
+  feeding_bb
+};
+}
+
+/* This returns empty_bb if bb was empty basic block.
+   or returns one_stmt_bb if it has one cheap preparation statement that feeds into the PHI
+   statement and it sets STMT to that statement.
+   Returns feeding_bb if the basic block is not empty but has a sequence of statements
+   feeding into the phi that has no side effects.   */
+static bbfeeding_info
+feeding_bb_info (basic_block bb,
+		 gimple *phi,
+		 gimple *&stmt)
 {
   stmt = nullptr;
   gimple *stmt_to_move = nullptr;
   tree lhs;
 
-  if (empty_block_p (bb))
-    return true;
+  if (!bb || empty_block_p (bb))
+    return empty_bb;
 
   if (!single_pred_p (bb))
-    return false;
+    return invalid_bb;
 
   /* The middle bb cannot have phi nodes as we don't
      move those assignments yet. */
   if (!gimple_seq_empty_p (phi_nodes (bb)))
-    return false;
+    return invalid_bb;
 
   gimple_stmt_iterator gsi;
 
   gsi = gsi_start_nondebug_after_labels_bb (bb);
+  bool more_than_one = false;
+  /* Skip over Predict and nop statements. */
+  if (!gsi_end_p (gsi)
+      && (gimple_code (*gsi) == GIMPLE_PREDICT
+	  || gimple_code (*gsi) == GIMPLE_NOP))
+    gsi_next_nondebug_nonnop_nonpredict (&gsi);
   while (!gsi_end_p (gsi))
     {
-      gimple *s = gsi_stmt (gsi);
-      gsi_next_nondebug (&gsi);
-      /* Skip over Predict and nop statements. */
-      if (gimple_code (s) == GIMPLE_PREDICT
-	  || gimple_code (s) == GIMPLE_NOP)
-	continue;
+      gimple *s = *gsi;
+      gsi_next_nondebug_nonnop_nonpredict (&gsi);
       /* If there is more one statement return false. */
       if (stmt_to_move)
-	return false;
-      stmt_to_move = s;
+	more_than_one = true;
+      if (gimple_vuse (s))
+	return invalid_bb;
+      if (gimple_could_trap_p (s)
+	  || gimple_has_side_effects (s))
+	return invalid_bb;
+      ssa_op_iter it;
+      tree use;
+      FOR_EACH_SSA_TREE_OPERAND (use, s, it, SSA_OP_USE)
+	if (ssa_name_maybe_undef_p (use))
+	  return invalid_bb;
+
+      /* Allow assignments but allow some builtin/internal calls.
+	 As const calls don't match any of the above, yet they could
+	 still have some side-effects - they could contain
+	 gimple_could_trap_p statements, like floating point
+	 exceptions or integer division by zero.  See PR70586.
+	 FIXME: perhaps gimple_has_side_effects or gimple_could_trap_p
+	 should handle this.
+	 Allow some known builtin/internal calls that are known not to
+	 trap: logical functions (e.g. bswap and bit counting). */
+      if (!is_gimple_assign (s))
+	{
+	  if (!is_gimple_call (s))
+	    return invalid_bb;
+	  combined_fn cfn = gimple_call_combined_fn (s);
+	  switch (cfn)
+	    {
+	    default:
+	      return invalid_bb;
+	    CASE_CFN_BSWAP:
+	    CASE_CFN_BITREVERSE:
+	    CASE_CFN_FFS:
+	    CASE_CFN_PARITY:
+	    CASE_CFN_POPCOUNT:
+	    CASE_CFN_CLZ:
+	    CASE_CFN_CTZ:
+	    case CFN_BUILT_IN_CLRSB:
+	    case CFN_BUILT_IN_CLRSBL:
+	    case CFN_BUILT_IN_CLRSBLL:
+	      lhs = gimple_call_lhs (s);
+	      break;
+	    }
+	}
+      else
+	lhs = gimple_assign_lhs (s);
+
+      gimple *use_stmt;
+      use_operand_p use_p;
+
+      /* Allow only a statement which feeds into the next stmt
+	 or the phi (when last statement).  */
+      if (!lhs || TREE_CODE (lhs) != SSA_NAME
+	  || !single_imm_use (lhs, &use_p, &use_stmt)
+	  || use_stmt != (gsi_end_p (gsi) ? phi : *gsi ))
+	return invalid_bb;
+      if (!stmt_to_move)
+	stmt_to_move = s;
     }
 
   /* The only statement here was a Predict or a nop statement
-     so return true. */
+     so return 1. */
   if (!stmt_to_move)
-    return true;
-
-  if (gimple_vuse (stmt_to_move))
-    return false;
-
-  if (gimple_could_trap_p (stmt_to_move)
-      || gimple_has_side_effects (stmt_to_move))
-    return false;
-
-  ssa_op_iter it;
-  tree use;
-  FOR_EACH_SSA_TREE_OPERAND (use, stmt_to_move, it, SSA_OP_USE)
-    if (ssa_name_maybe_undef_p (use))
-      return false;
-
-  /* Allow assignments but allow some builtin/internal calls.
-     As const calls don't match any of the above, yet they could
-     still have some side-effects - they could contain
-     gimple_could_trap_p statements, like floating point
-     exceptions or integer division by zero.  See PR70586.
-     FIXME: perhaps gimple_has_side_effects or gimple_could_trap_p
-     should handle this.
-     Allow some known builtin/internal calls that are known not to
-     trap: logical functions (e.g. bswap and bit counting). */
-  if (!is_gimple_assign (stmt_to_move))
-    {
-      if (!is_gimple_call (stmt_to_move))
-	return false;
-      combined_fn cfn = gimple_call_combined_fn (stmt_to_move);
-      switch (cfn)
-	{
-	default:
-	  return false;
-	CASE_CFN_BSWAP:
-	CASE_CFN_BITREVERSE:
-	CASE_CFN_FFS:
-	CASE_CFN_PARITY:
-	CASE_CFN_POPCOUNT:
-	CASE_CFN_CLZ:
-	CASE_CFN_CTZ:
-	case CFN_BUILT_IN_CLRSB:
-	case CFN_BUILT_IN_CLRSBL:
-	case CFN_BUILT_IN_CLRSBLL:
-	  lhs = gimple_call_lhs (stmt_to_move);
-	  break;
-	}
-    }
-  else
-    lhs = gimple_assign_lhs (stmt_to_move);
-
-  gimple *use_stmt;
-  use_operand_p use_p;
-
-  /* Allow only a statement which feeds into the other stmt.  */
-  if (!lhs || TREE_CODE (lhs) != SSA_NAME
-      || !single_imm_use (lhs, &use_p, &use_stmt)
-      || use_stmt != phi)
-    return false;
-
-  stmt = stmt_to_move;
-  return true;
+    return empty_bb;
+  /* For more than one, only allow matching up with a cast.  */
+  if (!more_than_one
+      || gimple_assign_cast_p (stmt_to_move))
+    stmt = stmt_to_move;
+  return more_than_one ? feeding_bb : one_stmt_bb;
 }
 
 /* Move STMT to before GSI and insert its defining
@@ -976,14 +1264,17 @@ move_stmt (gimple *stmt, gimple_stmt_iterator *gsi, auto_bitmap &inserted_exprs)
 }
 
 /* RAII style class to temporarily remove flow sensitive
-   from ssa names defined by a gimple statement.  */
+   from ssa names defined by a gimple statement or
+   a whole Basic block.  */
 class auto_flow_sensitive
 {
 public:
   auto_flow_sensitive (gimple *s);
+  auto_flow_sensitive (basic_block bb);
   ~auto_flow_sensitive ();
 private:
-  auto_vec<std::pair<tree, flow_sensitive_info_storage>, 2> stack;
+  auto_vec<std::pair<tree, flow_sensitive_info_storage>, 4> stack;
+  void save_stmt (gimple *s);
 };
 
 /* Constructor for auto_flow_sensitive. Saves
@@ -995,6 +1286,15 @@ auto_flow_sensitive::auto_flow_sensitive (gimple *s)
 {
   if (!s)
     return;
+  save_stmt (s);
+}
+
+/* Saves off the ssa names' flow sensitive information
+   that was defined by gimple statement S and
+   resets it to be non-flow based ones. */
+void
+auto_flow_sensitive::save_stmt (gimple *s)
+{
   ssa_op_iter it;
   tree def;
   FOR_EACH_SSA_TREE_OPERAND (def, s, it, SSA_OP_DEF)
@@ -1003,6 +1303,21 @@ auto_flow_sensitive::auto_flow_sensitive (gimple *s)
       storage.save_and_clear (def);
       stack.safe_push (std::make_pair (def, storage));
     }
+}
+
+/* Constructor for auto_flow_sensitive. Saves
+   off the ssa names' flow sensitive information
+   that was defined in the BB and
+   resets it to be non-flow based ones. */
+
+auto_flow_sensitive::auto_flow_sensitive (basic_block bb)
+{
+  if (!bb)
+    return;
+  gimple_stmt_iterator gsi;
+  gsi = gsi_start_nondebug_after_labels_bb (bb);
+  for (; !gsi_end_p (gsi); gsi_next_nondebug (&gsi))
+    save_stmt (*gsi);
 }
 
 /* Deconstructor, restores the flow sensitive information
@@ -1061,15 +1376,19 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
   if (operand_equal_for_phi_arg_p (arg0, arg1))
     return false;
 
+  if (!threeway_p || middle_bb == middle_bb_alt)
+    middle_bb_alt = nullptr;
+
   /* If the basic block only has a cheap preparation statement,
      allow it and move it once the transformation is done. */
-  if (!empty_bb_or_one_feeding_into_p (middle_bb, phi, stmt_to_move))
+  bbfeeding_info middle_bb_info = feeding_bb_info (middle_bb,
+						   phi, stmt_to_move);
+  if (middle_bb_info == invalid_bb)
     return false;
 
-  if (threeway_p
-      && middle_bb != middle_bb_alt
-      && !empty_bb_or_one_feeding_into_p (middle_bb_alt, phi,
-					  stmt_to_move_alt))
+  bbfeeding_info middle_bb_alt_info = feeding_bb_info (middle_bb_alt, phi,
+						       stmt_to_move_alt);
+  if (middle_bb_alt_info == invalid_bb)
     return false;
 
   /* Do not make conditional undefs unconditional.  */
@@ -1120,8 +1439,8 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
 
   tree type = TREE_TYPE (gimple_phi_result (phi));
   {
-    auto_flow_sensitive s1(stmt_to_move);
-    auto_flow_sensitive s_alt(stmt_to_move_alt);
+    auto_flow_sensitive s1(middle_bb);
+    auto_flow_sensitive s_alt(middle_bb_alt);
 
     result = gimple_simplify_phiopt (early_p, type, stmt,
 				     arg_true, arg_false,
@@ -1141,8 +1460,8 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
 	check_it = true;
       else if (gimple_seq_singleton_p (seq))
         {
-	  gimple *stmt = gimple_seq_first_stmt (seq);
-	  if (is_gimple_assign (stmt)
+	  auto stmt = dyn_cast<gassign *> (gimple_seq_first_stmt (seq));
+	  if (stmt
 	      && result == gimple_assign_lhs (stmt)
 	      && TREE_CODE_CLASS (gimple_assign_rhs_code (stmt))
 		   == tcc_comparison)
@@ -1152,9 +1471,7 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
 	;
       else if (contains_hot_cold_predict (middle_bb))
 	return false;
-      else if (threeway_p
-	       && middle_bb != middle_bb_alt
-	       && contains_hot_cold_predict (middle_bb_alt))
+      else if (middle_bb_alt && contains_hot_cold_predict (middle_bb_alt))
 	return false;
     }
 
@@ -1165,7 +1482,7 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
 	 semantics (that's not IEEE max semantics).  */
       if (!HONOR_NANS (type) && !HONOR_SIGNED_ZEROS (type))
         return false;
-      if (stmt_to_move || stmt_to_move_alt)
+      if (middle_bb_info != empty_bb || middle_bb_alt_info != empty_bb)
 	return false;
       tree_code cmp = gimple_cond_code (stmt);
       if (cmp != LT_EXPR && cmp != LE_EXPR
@@ -1187,6 +1504,28 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
       statistics_counter_event (cfun, "Non-IEEE FP MIN/MAX PHI replacement",
 				1);
     }
+
+  references_info ref_info = ref_none;
+  ref_info = check_uses (result, seq,
+			 middle_bb, stmt_to_move,
+			 middle_bb_alt, stmt_to_move_alt);
+
+  // Make sure the sequence does not reference either basic blocks.
+  // The sequence can't also reference both first statements if either blocks
+  // didn't have more than one statement in it (empty or one stmt).
+  if (ref_info == ref_both
+      || ref_info == ref_bb0
+      || ref_info == ref_bb1
+      || ((middle_bb_info != feeding_bb || middle_bb_alt_info != feeding_bb)
+	  && ref_info == ref_both_first_stmt))
+    {
+      if (dump_file && (dump_flags & TDF_FOLDING))
+	fprintf (dump_file, "rejected the phiopt match-simplify as it uses"
+		 " both conditional statements.\n");
+      gimple_seq_discard (seq);
+      return false;
+    }
+
   if (dump_file && (dump_flags & TDF_FOLDING))
     fprintf (dump_file, "accepted the phiopt match-simplify.\n");
 
@@ -1201,6 +1540,12 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
       && !SSA_NAME_IS_DEFAULT_DEF (gimple_cond_rhs (stmt)))
     bitmap_set_bit (exprs_maybe_dce,
 		    SSA_NAME_VERSION (gimple_cond_rhs (stmt)));
+  if (TREE_CODE (arg_true) == SSA_NAME
+      && !SSA_NAME_IS_DEFAULT_DEF (arg_true))
+    bitmap_set_bit (exprs_maybe_dce, SSA_NAME_VERSION (arg_true));
+  if (TREE_CODE (arg_false) == SSA_NAME
+      && !SSA_NAME_IS_DEFAULT_DEF (arg_false))
+    bitmap_set_bit (exprs_maybe_dce, SSA_NAME_VERSION (arg_false));
 
   gsi = gsi_last_bb (cond_bb);
   /* Insert the sequence generated from gimple_simplify_phiopt.  */
@@ -1213,7 +1558,9 @@ match_simplify_replacement (basic_block cond_bb, basic_block middle_bb,
 
   /* If there was a statement to move, move it to right before
      the original conditional.  */
-  move_stmt (stmt_to_move, &gsi, exprs_maybe_dce);
+  if (ref_info == ref_both_first_stmt || ref_info == ref_bb0_first_stmt)
+    move_stmt (stmt_to_move, &gsi, exprs_maybe_dce);
+  if (ref_info == ref_both_first_stmt || ref_info == ref_bb1_first_stmt)
   move_stmt (stmt_to_move_alt, &gsi, exprs_maybe_dce);
 
   replace_phi_edge_with_variable (cond_bb, e1, phi, result, exprs_maybe_dce);
@@ -1349,7 +1696,7 @@ comparison_combine (basic_block cond_bb, basic_block middle_bb,
   tree result;
   tree_code newcmp_code;
   newcmp_code = combine_comparisons (logical, outer_code, inner_code,
-				     boolean_type_node,
+				     boolean_type_node, boolean_type_node,
 				     HONOR_NANS (larg), &result);
   if (newcmp_code == ERROR_MARK)
     return false;
@@ -1410,10 +1757,10 @@ rhs_is_fed_for_value_replacement (const_tree arg0, const_tree arg1,
      statement.  */
   if (TREE_CODE (rhs) == SSA_NAME)
     {
-      gimple *def1 = SSA_NAME_DEF_STMT (rhs);
+      auto *def1 = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (rhs));
 
       /* Verify the defining statement has an EQ_EXPR or NE_EXPR on the RHS.  */
-      if (is_gimple_assign (def1)
+      if (def1
 	  && ((bit_expression_code == BIT_AND_EXPR
 	       && gimple_assign_rhs_code (def1) == EQ_EXPR)
 	      || (bit_expression_code == BIT_IOR_EXPR
@@ -1449,7 +1796,6 @@ static bool
 operand_equal_for_value_replacement (const_tree arg0, const_tree arg1,
 				     enum tree_code *code, gimple *cond)
 {
-  gimple *def;
   tree lhs = gimple_cond_lhs (cond);
   tree rhs = gimple_cond_rhs (cond);
 
@@ -1469,8 +1815,8 @@ operand_equal_for_value_replacement (const_tree arg0, const_tree arg1,
     return false;
 
   /* Now ensure that SSA_NAME is set by a BIT_AND_EXPR or BIT_OR_EXPR.  */
-  def = SSA_NAME_DEF_STMT (lhs);
-  if (!is_gimple_assign (def)
+  auto def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (lhs));
+  if (!def
       || (gimple_assign_rhs_code (def) != BIT_AND_EXPR
 	  && gimple_assign_rhs_code (def) != BIT_IOR_EXPR))
     return false;
@@ -1876,8 +2222,8 @@ value_replacement (basic_block cond_bb, basic_block middle_bb,
   if (gsi_end_p (gsi))
     return 0;
 
-  gimple *assign = gsi_stmt (gsi);
-  if (!is_gimple_assign (assign)
+  auto assign = dyn_cast<gassign *> (gsi_stmt (gsi));
+  if (!assign
       || (!INTEGRAL_TYPE_P (TREE_TYPE (arg0))
 	  && !POINTER_TYPE_P (TREE_TYPE (arg0))))
     return 0;
@@ -1920,7 +2266,7 @@ value_replacement (basic_block cond_bb, basic_block middle_bb,
       _6 = x_5(D) r<< _1;
      <bb 4>:
       # _2 = PHI <x_5(D)(2), _6(3)>  */
-  gimple *prep_stmt[2] = { NULL, NULL };
+  gassign *prep_stmt[2] = { NULL, NULL };
   int prep_cnt;
   for (prep_cnt = 0; ; prep_cnt++)
     {
@@ -1929,11 +2275,12 @@ value_replacement (basic_block cond_bb, basic_block middle_bb,
       if (gsi_end_p (gsi))
 	break;
 
-      gimple *g = gsi_stmt (gsi);
-      if (gimple_code (g) == GIMPLE_LABEL)
+      gimple *gs = gsi_stmt (gsi);
+      if (gimple_code (gs) == GIMPLE_LABEL)
 	break;
 
-      if (prep_cnt == 2 || !is_gimple_assign (g))
+      auto g = dyn_cast<gassign *> (gsi_stmt (gsi));
+      if (prep_cnt == 2 || !g)
 	return 0;
 
       tree lhs = gimple_assign_lhs (g);
@@ -1986,7 +2333,7 @@ value_replacement (basic_block cond_bb, basic_block middle_bb,
      make sure UB isn't invoked while doing that.  */
   for (int i = prep_cnt - 1; i >= 0; --i)
     {
-      gimple *g = prep_stmt[i];
+      gassign *g = prep_stmt[i];
       tree grhs1 = gimple_assign_rhs1 (g);
       if (!operand_equal_for_phi_arg_p (cond_lhs, grhs1))
 	return 0;
@@ -2212,17 +2559,17 @@ spaceship_replacement (basic_block cond_bb, basic_block middle_bb,
       lhs = gimple_cond_lhs (use_stmt);
       rhs = gimple_cond_rhs (use_stmt);
     }
-  else if (is_gimple_assign (use_stmt))
+  else if (auto assign = dyn_cast<gassign *> (use_stmt))
     {
-      if (gimple_assign_rhs_class (use_stmt) == GIMPLE_BINARY_RHS)
+      if (gimple_assign_rhs_class (assign) == GIMPLE_BINARY_RHS)
 	{
-	  cmp = gimple_assign_rhs_code (use_stmt);
-	  lhs = gimple_assign_rhs1 (use_stmt);
-	  rhs = gimple_assign_rhs2 (use_stmt);
+	  cmp = gimple_assign_rhs_code (assign);
+	  lhs = gimple_assign_rhs1 (assign);
+	  rhs = gimple_assign_rhs2 (assign);
 	}
-      else if (gimple_assign_rhs_code (use_stmt) == COND_EXPR)
+      else if (gimple_assign_rhs_code (assign) == COND_EXPR)
 	{
-	  tree cond = gimple_assign_rhs1 (use_stmt);
+	  tree cond = gimple_assign_rhs1 (assign);
 	  if (!COMPARISON_CLASS_P (cond))
 	    return false;
 	  cmp = TREE_CODE (cond);
@@ -2400,7 +2747,7 @@ spaceship_replacement (basic_block cond_bb, basic_block middle_bb,
       if (!single_pred_p (cond2_bb) || !cond_only_block_p (cond2_bb))
 	return false;
       cond3_bb = single_pred (cond2_bb);
-      if (EDGE_COUNT (cond2_bb->succs) != 2)
+      if (EDGE_COUNT (cond3_bb->succs) != 2)
 	return false;
       if (EDGE_SUCC (cond3_bb, 0)->dest == cond2_bb)
 	{
@@ -2887,13 +3234,13 @@ cond_removal_in_builtin_zero_pattern (basic_block cond_bb,
     {
       /* We have a cast stmt feeding popcount/clz/ctz builtin.  */
       /* Check that we have a cast prior to that.  */
-      if (gimple_code (cast) != GIMPLE_ASSIGN
-	  || !CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (cast)))
+      auto assign = dyn_cast<gassign *> (cast);
+      if (!assign || !CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (cast)))
 	return false;
       /* Result of the cast stmt is the argument to the builtin.  */
-      if (arg != gimple_assign_lhs (cast))
+      if (arg != gimple_assign_lhs (assign))
 	return false;
-      arg = gimple_assign_rhs1 (cast);
+      arg = gimple_assign_rhs1 (assign);
     }
 
   gcond *cond = dyn_cast <gcond *> (*gsi_last_bb (cond_bb));
@@ -3503,12 +3850,12 @@ cond_if_else_store_replacement_1 (basic_block then_bb, basic_block else_bb,
 }
 
 /* Return the last store in BB with VDEF or NULL if there are
-   loads following the store. VPHI is where the only use of the
+   loads following the store. VUSE_ONLY is where the only use of the
    vdef should be.  If ONLYONESTORE is true, then the store is
    the only store in the BB.  */
 
 static gimple *
-trailing_store_in_bb (basic_block bb, tree vdef, gphi *vphi, bool onlyonestore)
+trailing_store_in_bb (basic_block bb, tree vdef, gimple *vuse_only, bool onlyonestore)
 {
   if (SSA_NAME_IS_DEFAULT_DEF (vdef))
     return NULL;
@@ -3524,14 +3871,17 @@ trailing_store_in_bb (basic_block bb, tree vdef, gphi *vphi, bool onlyonestore)
       && gimple_code (SSA_NAME_DEF_STMT (gimple_vuse (store))) != GIMPLE_PHI)
     return NULL;
 
+  // Needs to be an simple store and not a call.
+  if (!gimple_assign_single_p (store))
+    return NULL;
 
   /* Verify there is no load or store after the store, the vdef of the store
-     should only be used by the vphi joining the 2 bbs.  */
+     should only be used by the vuse_only.  */
   use_operand_p use_p;
   gimple *use_stmt;
   if (!single_imm_use (gimple_vdef (store), &use_p, &use_stmt))
     return NULL;
-  if (use_stmt != vphi)
+  if (use_stmt != vuse_only)
     return NULL;
 
   return store;
@@ -3601,7 +3951,9 @@ cond_store_replacement_limited (basic_block middle_bb, basic_block join_bb,
 
   if (!store_middle
       || !gimple_assign_single_p (store_middle)
-      || gimple_has_volatile_ops (store_middle))
+      || gimple_has_volatile_ops (store_middle)
+      // Rejects clobbers too.
+      || gimple_clobber_p (store_middle))
     return false;
 
   locus = gimple_location (store_middle);
@@ -3610,8 +3962,6 @@ cond_store_replacement_limited (basic_block middle_bb, basic_block join_bb,
   if ((!REFERENCE_CLASS_P (lhs)
        && !DECL_P (lhs))
       || !is_gimple_reg_type (TREE_TYPE (lhs)))
-    return false;
-  if (TREE_CODE (rhs) != SSA_NAME)
     return false;
 
   /* Three cases that can be handled:
@@ -3854,8 +4204,49 @@ cond_if_else_store_replacement_limited (basic_block then_bb, basic_block else_bb
   if (!else_assign)
     return false;
 
-  return cond_if_else_store_replacement_1 (then_bb, else_bb, join_bb,
-					   then_assign, else_assign, vphi);
+  if (!cond_if_else_store_replacement_1 (then_bb, else_bb, join_bb,
+					 then_assign, else_assign, vphi))
+    {
+      gimple *then_n, *else_n;
+
+      // Try to see if one "store" can be skipped on either side.
+      if (!flag_expensive_optimizations)
+	return false;
+      then_n = trailing_store_in_bb (then_bb, gimple_vuse (then_assign),
+				     then_assign, true);
+      if (then_n)
+	{
+	  ao_ref then_ref_n;
+	  ao_ref_init (&then_ref_n, gimple_assign_lhs (then_n));
+	  if (stmt_may_clobber_ref_p_1 (then_assign, &then_ref_n, false)
+	      || ref_maybe_used_by_stmt_p (then_assign, &then_ref_n, false))
+	    then_n = nullptr;
+	}
+      else_n = trailing_store_in_bb (else_bb, gimple_vuse (else_assign),
+				     else_assign, true);
+      if (else_n)
+	{
+	  ao_ref else_ref_n;
+	  ao_ref_init (&else_ref_n, gimple_assign_lhs (else_n));
+	  if (stmt_may_clobber_ref_p_1 (else_assign, &else_ref_n, false)
+	      || ref_maybe_used_by_stmt_p (else_assign, &else_ref_n, false))
+	    else_n = nullptr;
+	}
+      if (then_n
+	  && cond_if_else_store_replacement_1 (then_bb, else_bb, join_bb,
+					       then_n, else_assign, vphi))
+	return true;
+      if (else_n
+	  && cond_if_else_store_replacement_1 (then_bb, else_bb, join_bb,
+					       then_assign, else_n, vphi))
+	return true;
+      if (else_n && then_n
+	  && cond_if_else_store_replacement_1 (then_bb, else_bb, join_bb,
+					       then_n, else_n, vphi))
+	return true;
+      return false;
+  }
+  return true;
 }
 
 /* Conditional store replacement.  We already know
@@ -4063,6 +4454,22 @@ cond_if_else_store_replacement (basic_block then_bb, basic_block else_bb,
   return ok;
 }
 
+/* Returns true when P is based on an induction variable
+   inside MERGE's inner most loop.  */
+static bool
+induction_based (tree p, basic_block merge)
+{
+  if (TREE_CODE (p) != SSA_NAME)
+    return false;
+  tree ev = analyze_scalar_evolution (merge->loop_father, p);
+  if (chrec_contains_undetermined (ev)
+      || chrec_contains_symbols_defined_in_loop (ev, merge->loop_father->num))
+    return false;
+  if (tree_does_not_contain_chrecs (ev))
+    return false;
+  return true;
+}
+
 /* If PHI at MERGE is a "load PHI", PHI <*P, *Q> whose two arguments are
    single-use, non-volatile scalar MEM_REF loads reading the same memory state
    (same VUSE), factor the load out: introduce P' = PHI <P, Q> and a single
@@ -4078,15 +4485,6 @@ static bool
 factor_out_conditional_load (edge e0, edge e1, basic_block merge, gphi *phi,
 			     bool early_p, bool before_vect)
 {
-  /* Factoring out a load during the first phi means we can't
-     trust if this is inside a loop or not; due to before inlining.  */
-  if (early_p)
-    return false;
-
-  /* Before vectorization, we don't want to factor out loads unless not inside a loop.  */
-  if (before_vect && bb_loop_depth (merge) != 0)
-    return false;
-
   /* Not a virtual operand. */
   if (virtual_operand_p (gimple_phi_result (phi))
       /* can only handle the merge bb having 2 predecessors.  */
@@ -4204,6 +4602,23 @@ factor_out_conditional_load (edge e0, edge e1, basic_block merge, gphi *phi,
   gimple_stmt_iterator gsi;
   gsi = gsi_after_labels (merge);
 
+  // factoring of the same pointer should be allowed
+  // irrespect to loops.
+  if (p0 == p1 && operand_equal_p (index0, index1))
+    ;
+  // Before inlining, we can't tell if different
+  // pointers are going to be induction variable based
+  // or not.
+  else if (early_p)
+    return false;
+  // Before vectorization, don't factor out
+  // pointers which are based on induction variables.
+  else if (before_vect
+	   && bb_loop_depth (merge) != 0
+	   && (induction_based (p0, merge)
+	       || induction_based (p1, merge)))
+    return false;
+
   /* Try to handle different indices.  */
   if (operand_equal_p (index0, index1))
     newindex = fold_convert (atype, index0);
@@ -4291,9 +4706,14 @@ factor_out_conditional_load (edge e0, edge e1, basic_block merge, gphi *phi,
      newptr = p0;
 
   /* Build the combined load RES = *PTR, reusing the PHI result so any range
-     info on it is preserved (as factor_out_conditional_operation does).  */
+     info on it is preserved (as factor_out_conditional_operation does).
+     Keep a TARGET_MEM_REF even without an index if either load was one:
+     IVOPTs creates TARGET_MEM_REF bases that may point outside of the
+     accessed object, which is not valid for a MEM_REF (see
+     create_mem_ref_raw).  */
   tree nref;
-  if (index || step || index2)
+  if (TREE_CODE (ref0) == TARGET_MEM_REF
+      || TREE_CODE (ref1) == TARGET_MEM_REF)
     nref = build5 (TARGET_MEM_REF, TREE_TYPE (ref0), newptr,
 		   newindex, index, step, index2);
   else
@@ -4354,6 +4774,11 @@ factor_out_all (edge e1, edge e2, basic_block merge,
 {
   bool changed = false;
   bool do_over;
+  bool before_vect = !fold_before_rtl_expansion_p ();
+  // If vectorization is disable, then we are never before the vectorizer.
+  if (!flag_tree_loop_vectorize
+      && !merge->loop_father->force_vectorize)
+    before_vect = false;
   basic_block bb1 = e1->src;
   basic_block bb2 = e2->src;
   do
@@ -4385,7 +4810,7 @@ factor_out_all (edge e1, edge e2, basic_block merge,
 	  /* Conditional load elimination can only be on a diamond.  */
 	  if ((diamond_p
 	       && factor_out_conditional_load (e1, e2, merge, phi, early_p,
-					       !fold_before_rtl_expansion_p ()))
+					       before_vect))
 	      || factor_out_conditional_operation (e1, e2, merge, phi,
 						   cond_stmt, early_p))
 	    {
@@ -4569,6 +4994,10 @@ hoist_adjacent_loads (basic_block bb0, basic_block bb1,
       gsi_move_to_bb_end (&gsi2, bb0);
       gsi2 = gsi_for_stmt (def2);
       gsi_move_to_bb_end (&gsi2, bb0);
+      /* Clear range info from the defs we've moved from under the
+	 condition.  */
+      reset_flow_sensitive_info (gimple_assign_lhs (def1));
+      reset_flow_sensitive_info (gimple_assign_lhs (def2));
       statistics_counter_event (cfun, "hoisted loads", 1);
 
       if (dump_file && (dump_flags & TDF_DETAILS))
@@ -4969,6 +5398,18 @@ pass_phiopt::execute (function *)
 {
   bool do_hoist_loads = !early_p ? gate_hoist_loads () : false;
   bool cfgchanged = false;
+  bool need_loop_finalize = false;
+
+  if (!early_p
+      && !fold_before_rtl_expansion_p ()
+      && (flag_tree_loop_vectorize
+	  || cfun->has_force_vectorize_loops)
+      && number_of_loops (cfun) > 1)
+  {
+    loop_optimizer_init (LOOPS_NORMAL);
+    scev_initialize ();
+    need_loop_finalize = true;
+  }
 
   calculate_dominance_info (CDI_DOMINATORS);
   mark_ssa_maybe_undefs ();
@@ -5059,6 +5500,11 @@ pass_phiopt::execute (function *)
 
   execute_over_cond_phis (phiopt_exec);
 
+  if (need_loop_finalize)
+    {
+      loop_optimizer_finalize ();
+      scev_finalize ();
+    }
   if (replicate_conds_over_phis ())
     {
       free_dominance_info (CDI_DOMINATORS);

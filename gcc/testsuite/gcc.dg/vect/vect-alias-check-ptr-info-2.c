@@ -2,7 +2,6 @@
    run) may still point to a non-escaped local; the dependence against
    that local must be preserved.  Execution test: the store stream
    through 'tab[idx & 1]' aliases 't' when idx is even.  */
-/* { dg-do run } */
 /* { dg-additional-options "-O3 -ffast-math" } */
 
 extern void abort (void);
@@ -15,6 +14,8 @@ f (int c)
 {
   int n = hi - lo + 2;
   double t[n], u[n];
+  __builtin_memset(t, 0, sizeof(t));
+  __builtin_memset(u, 0, sizeof(u));
   double *tab[2] = { t, u };
 
   /* Load tab[idx&1] on both arms so PRE hoists it into a pretmp.  */

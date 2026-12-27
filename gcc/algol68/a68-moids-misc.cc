@@ -439,11 +439,15 @@ a68_is_transput_mode (MOID_T *p, char rw)
     return true;
   else if (p == M_LONG_LONG_INT)
     return true;
+  else if (p == M_WORD_INT)
+    return true;
   else if (p == M_REAL)
     return true;
   else if (p == M_LONG_REAL)
     return true;
   else if (p == M_LONG_LONG_REAL)
+    return true;
+  else if (p == M_WORD_REAL)
     return true;
   else if (p == M_BOOL)
     return true;
@@ -459,11 +463,15 @@ a68_is_transput_mode (MOID_T *p, char rw)
     return true;
   else if (p == M_LONG_LONG_BITS)
     return true;
+  else if (p == M_WORD_BITS)
+    return true;
   else if (p == M_COMPLEX)
     return true;
   else if (p == M_LONG_COMPLEX)
     return true;
   else if (p == M_LONG_LONG_COMPLEX)
+    return true;
+  else if (p == M_WORD_COMPLEX)
     return true;
   else if (p == M_ROW_CHAR)
     return true;
@@ -729,7 +737,7 @@ a68_widens_to (MOID_T *p, MOID_T *q)
     }
   else if (p == M_LONG_INT)
     {
-      if (q == M_LONG_REAL)
+      if (q == M_LONG_REAL || q == M_LONG_COMPLEX)
 	{
 	  return M_LONG_REAL;
 	}
@@ -742,6 +750,13 @@ a68_widens_to (MOID_T *p, MOID_T *q)
     {
       if (q == M_LONG_LONG_REAL || q == M_LONG_LONG_COMPLEX)
 	  return M_LONG_LONG_REAL;
+      else
+	return NO_MOID;
+    }
+  else if (p == M_WORD_INT)
+    {
+      if (q == M_WORD_REAL || q == M_WORD_COMPLEX)
+	return M_WORD_REAL;
       else
 	return NO_MOID;
     }
@@ -767,6 +782,13 @@ a68_widens_to (MOID_T *p, MOID_T *q)
     {
       if (q == M_LONG_LONG_COMPLEX)
 	return M_LONG_LONG_COMPLEX;
+      else
+	return NO_MOID;
+    }
+  else if (p == M_WORD_REAL)
+    {
+      if (q == M_WORD_COMPLEX)
+	return M_WORD_COMPLEX;
       else
 	return NO_MOID;
     }
@@ -815,13 +837,26 @@ a68_widens_to (MOID_T *p, MOID_T *q)
       else
 	return NO_MOID;
     }
+  else if (p == M_WORD_BITS)
+    {
+      if (q == M_ROW_BOOL)
+	return M_ROW_BOOL;
+      else if (q == M_FLEX_ROW_BOOL)
+	return M_FLEX_ROW_BOOL;
+      else
+	return NO_MOID;
+    }
   else if (p == M_BYTES && q == M_ROW_CHAR)
     return M_ROW_CHAR;
   else if (p == M_LONG_BYTES && q == M_ROW_CHAR)
     return M_ROW_CHAR;
+  else if (p == M_WORD_BYTES && q == M_ROW_CHAR)
+    return M_ROW_CHAR;
   else if (p == M_BYTES && q == M_FLEX_ROW_CHAR)
     return M_FLEX_ROW_CHAR;
   else if (p == M_LONG_BYTES && q == M_FLEX_ROW_CHAR)
+    return M_FLEX_ROW_CHAR;
+  else if (p == M_WORD_BYTES && q == M_FLEX_ROW_CHAR)
     return M_FLEX_ROW_CHAR;
   else
     return NO_MOID;
@@ -1189,6 +1224,14 @@ a68_determine_unique_mode (SOID_T *z, int deflex)
     }
 }
 
+static bool
+is_one_dimensional_row (MOID_T *m, int level)
+{
+  return m == M_STRING
+    || (IS_ROW (m) && DIM (m) == 1
+	&& a68_is_c_mode (SUB (m), level + 1));
+}
+
 /* Whether the given mode M is a valid mode for a C formal hole.  See
    metaproduction rule 561B in ga68.vw.  */
 
@@ -1209,14 +1252,15 @@ a68_is_c_mode (MOID_T *m, int level)
     {
       bool yielded_mode_valid =
 	((level == 0
-	  && (SUB (m) == M_STRING
-	      || (IS_REF (SUB (m)) && SUB (SUB (m)) == M_STRING)))
+	  && (is_one_dimensional_row (SUB (m), level)
+	      || (IS_REF (SUB (m))
+		  && is_one_dimensional_row (SUB (SUB (m)), level))))
 	 || a68_is_c_mode (SUB (m), level + 1));
       bool params_valid = true;
 
       for (PACK_T *z = PACK (m); z != NO_PACK; FORWARD (z))
 	{
-	  if (level == 0 && MOID (z) == M_STRING)
+	  if (level == 0 && is_one_dimensional_row (MOID (z), level))
 	    ;
 	  else
 	    params_valid &= a68_is_c_mode (MOID (z), level + 1);

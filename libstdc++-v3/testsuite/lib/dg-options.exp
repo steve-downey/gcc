@@ -286,6 +286,15 @@ proc dg-require-cpp-feature-test { n args } {
     return
 }
 
+proc dg-require-sysv-or-posix-semaphore { args } {
+    if { ![ check_v3_target_posix_or_sysv_semaphore ] } {
+	upvar dg-do-what dg-do-what
+	set dg-do-what [list [lindex ${dg-do-what} 0] "N" "P"]
+	return
+    }
+    return
+}
+
 proc add_options_for_no_pch { flags } {
     # Remove any inclusion of bits/stdc++.h from the options.
     regsub -all -- "-include bits/stdc...h" $flags "" flags
@@ -369,6 +378,21 @@ proc add_options_for_libatomic { flags } {
 # Add options to enable use of deprecated features.
 proc add_options_for_using-deprecated { flags } {
     return "$flags -U_GLIBCXX_USE_DEPRECATED -D_GLIBCXX_USE_DEPRECATED=1"
+}
+
+# Add options to enable use of either TBB or OpenMP for parallel algos.
+proc add_options_for_pstl { flags } {
+    if [check_effective_target_openmp_backend] {
+	verbose -log "openmp pstl backend selected"
+	global env
+	return "$flags -D_GLIBCXX_USE_OPENMP_PAR_BACKEND -fopenmp $env(libgomp_flags)"
+    } elseif [check_effective_target_tbb_backend] {
+	verbose -log "tbb pstl backend selected"
+	return "$flags -D_GLIBCXX_USE_TBB_PAR_BACKEND -ltbb"
+    } else {
+	verbose -log "sequential pstl backend selected"
+	return "$flags"
+    }
 }
 
 # Add options for strict -std=c++NN dialects.

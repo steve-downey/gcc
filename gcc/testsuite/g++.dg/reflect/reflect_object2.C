@@ -1,5 +1,4 @@
 // { dg-do compile { target c++26 } }
-// { dg-additional-options "-freflection" }
 // Test std::meta::reflect_object.
 
 #include <meta>
@@ -112,4 +111,5 @@ g ()
 {
   int i = [:robj:];
   [:rbar:](42);
+  [:robj:] += 42;
 }

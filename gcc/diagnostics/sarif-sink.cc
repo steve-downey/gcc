@@ -573,7 +573,7 @@ private:
   sarif_result &m_parent;
   const unsigned m_idx_within_parent;
 
-  hash_map<int_hash<paths::thread_id_t, -1, -2>,
+  std::map<paths::thread_id_t,
 	   sarif_thread_flow *> m_thread_id_map; // borrowed ptr
   json::array *m_thread_flows_arr; // borrowed
 
@@ -1017,7 +1017,7 @@ private:
   std::unique_ptr<json::array> m_rules_arr;
 
   /* The set of all CWE IDs we've seen, if any.  */
-  hash_set <int_hash <int, 0, 1> > m_cwe_id_set;
+  std::set<int> m_cwe_id_set;
 
   std::unique_ptr<sarif_array_of_unique<sarif_logical_location>> m_cached_logical_locs;
 
@@ -1092,7 +1092,7 @@ sarif_invocation::add_notification_for_ice (const diagnostic_info &diagnostic,
 
   /* Support for related locations within a notification was added
      in SARIF 2.2; see https://github.com/oasis-tcs/sarif-spec/issues/540  */
-  if (builder.get_version () >= sarif_version::v2_2_prerelease_2024_08_08)
+  if (builder.get_version () >= sarif_version::v2_2_prerelease_csd01)
     notification->process_worklist (builder);
 
   m_notifications_arr->append<sarif_ice_notification>
@@ -1552,7 +1552,7 @@ add_related_location (std::unique_ptr<sarif_location> location_obj,
 {
   /* Support for related locations within a notification was added
      in SARIF 2.2; see https://github.com/oasis-tcs/sarif-spec/issues/540  */
-  if (builder.get_version () >= sarif_version::v2_2_prerelease_2024_08_08)
+  if (builder.get_version () >= sarif_version::v2_2_prerelease_csd01)
     sarif_location_manager::add_related_location (std::move (location_obj),
 						  builder);
   /* Otherwise implicitly discard LOCATION_OBJ.  */
@@ -1617,14 +1617,14 @@ sarif_thread_flow &
 sarif_code_flow::get_or_append_thread_flow (const paths::thread &thread,
 					    paths::thread_id_t thread_id)
 {
-  sarif_thread_flow **slot = m_thread_id_map.get (thread_id);
-  if (slot)
-    return **slot;
+  auto iter = m_thread_id_map.find (thread_id);
+  if (iter != m_thread_id_map.end ())
+    return *iter->second;
 
   unsigned next_thread_flow_idx = m_thread_flows_arr->size ();
   auto thread_flow_obj
     = std::make_unique<sarif_thread_flow> (*this, thread, next_thread_flow_idx);
-  m_thread_id_map.put (thread_id, thread_flow_obj.get ()); // borrowed
+  m_thread_id_map[thread_id] = thread_flow_obj.get (); // borrowed
   sarif_thread_flow *result = thread_flow_obj.get ();
   m_thread_flows_arr->append<sarif_thread_flow> (std::move (thread_flow_obj));
   return *result;
@@ -1633,9 +1633,9 @@ sarif_code_flow::get_or_append_thread_flow (const paths::thread &thread,
 sarif_thread_flow &
 sarif_code_flow::get_thread_flow (paths::thread_id_t thread_id)
 {
-  sarif_thread_flow **slot = m_thread_id_map.get (thread_id);
-  gcc_assert (slot); // it must already have one
-  return **slot;
+  auto iter = m_thread_id_map.find (thread_id);
+  gcc_assert (iter != m_thread_id_map.end ()); // it must already have one
+  return *iter->second;
 }
 
 void
@@ -2246,7 +2246,7 @@ make_reporting_descriptor_reference_object_for_cwe_id (int cwe_id)
 
   /* Add CWE_ID to our set.  */
   gcc_assert (cwe_id > 0);
-  m_cwe_id_set.add (cwe_id);
+  m_cwe_id_set.insert (cwe_id);
 
   return desc_ref_obj;
 }
@@ -2971,7 +2971,7 @@ make_sarif_node (const digraphs::node &n,
   auto result = std::make_unique<sarif_node> ();
 
   // 3.40.2 id property
-  result->set_string ("id", n.get_id ().c_str ());
+  result->set_string ("id", n.get_id ());
 
   copy_any_property_bag (n, *result);
 
@@ -3019,7 +3019,7 @@ make_sarif_edge (const digraphs::edge &e,
   auto result = std::make_unique<sarif_edge> ();
 
   // 3.41.2 id property
-  result->set_string ("id", e.get_id ().c_str ());
+  result->set_string ("id", e.get_id ());
 
   copy_any_property_bag (e, *result);
 
@@ -3030,10 +3030,10 @@ make_sarif_edge (const digraphs::edge &e,
 				  builder->make_message_object (label));
 
   // 3.41.4 sourceNodeId property
-  result->set_string ("sourceNodeId", e.get_src_node ().get_id ().c_str ());
+  result->set_string ("sourceNodeId", e.get_src_node ().get_id ());
 
   // 3.41.5 targetNodeId property
-  result->set_string ("targetNodeId", e.get_dst_node ().get_id ().c_str ());
+  result->set_string ("targetNodeId", e.get_dst_node ().get_id ());
 
   return result;
 }
@@ -3316,7 +3316,7 @@ set_string_property_escaping_braces (json::object &obj,
 				     const char *value)
 {
   std::string escaped (escape_braces (value));
-  obj.set_string (property_name, escaped.c_str ());
+  obj.set_string (property_name, escaped);
 }
 
 /* Make a "message" object (SARIF v2.1.0 section 3.11) for MSG.  */
@@ -3392,8 +3392,8 @@ sarif_version_to_url (enum sarif_version version)
       gcc_unreachable ();
     case sarif_version::v2_1_0:
       return "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
-    case sarif_version::v2_2_prerelease_2024_08_08:
-      return "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/refs/tags/2.2-prerelease-2024-08-08/sarif-2.2/schema/sarif-2-2.schema.json";
+    case sarif_version::v2_2_prerelease_csd01:
+      return "https://docs.oasis-open.org/sarif/sarif/v2.2/csd01/schema/sarif.json";
     }
 }
 
@@ -3409,9 +3409,8 @@ sarif_version_to_property (enum sarif_version version)
       gcc_unreachable ();
     case sarif_version::v2_1_0:
       return "2.1.0";
-    case sarif_version::v2_2_prerelease_2024_08_08:
-      /* I would have used "2.2-prerelease-2024-08-08",
-	 but the schema only accepts "2.2".  */
+    case sarif_version::v2_2_prerelease_csd01:
+      /* The schema only accepts "2.2".  */
       return "2.2";
     }
 }
@@ -3636,7 +3635,7 @@ sarif_builder::maybe_make_taxonomies_array () const
 std::unique_ptr<sarif_tool_component>
 sarif_builder::maybe_make_cwe_taxonomy_object () const
 {
-  if (m_cwe_id_set.is_empty ())
+  if (m_cwe_id_set.empty ())
     return nullptr;
 
   auto taxonomy_obj = std::make_unique<sarif_tool_component> ();
@@ -4275,7 +4274,7 @@ private:
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wformat-diag"
 #endif
-    pp_printf (&pp_header, "Content-Length: %li\n\n", content_length);
+    pp_printf (&pp_header, "Content-Length: %zu\n\n", content_length);
 #if __GNUC__ >= 10
 #  pragma GCC diagnostic pop
 #endif
@@ -4608,8 +4607,8 @@ get_dump_string_for_sarif_version (enum sarif_version version)
       gcc_unreachable ();
     case sarif_version::v2_1_0:
       return "v2_1_0";
-    case sarif_version::v2_2_prerelease_2024_08_08:
-      return "v2_2_prerelease_2024_08_08";
+    case sarif_version::v2_2_prerelease_csd01:
+      return "v2_2_prerelease_csd01";
     }
 }
 

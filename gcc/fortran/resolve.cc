@@ -79,6 +79,14 @@ static bool first_actual_arg = false;
 
 static int omp_workshare_flag;
 
+/* True when reprocessing expresions of OpenMP declare mapper. Namely,
+   Variables inside OpenMP's 'declare mapper' might refer to global variables
+   at module scope - or in the parent scope. When invoking the mapper on a
+   'target ...' construct, those might be hidden or shadowed.  Thus, when
+   resolving a use-associated 'declare mapper' or when resolving (instantiating)
+   the mapper, do avoid import/use-only checks or adding the variable to the
+   current namespace.  */
+bool gfc_in_omp_mapper_resolve_flag = false;
 
 /* True if we are resolving a specification expression.  */
 static bool specification_expr = false;
@@ -1378,8 +1386,23 @@ resolve_structure_cons (gfc_expr *expr, int init)
       if (cons->expr->ts.type == BT_UNION && cons->expr->expr_type == EXPR_NULL)
         continue;
 
+      /* A default taken from a PDT template has the template's unknown
+	 kind.  */
+      if (comp->ts.kind != 0 && cons->expr->ts.kind == 0
+	  && cons->expr->ts.type == comp->ts.type
+	  && expr->ts.u.derived->attr.pdt_type)
+	cons->expr->ts.kind = comp->ts.kind;
+
       if (!gfc_resolve_expr (cons->expr))
 	{
+	  t = false;
+	  continue;
+	}
+
+      if (cons->expr->ts.type == BT_HOLLERITH)
+	{
+	  gfc_error ("Hollerith constant at %L is not allowed in structure "
+		     "constructor", &cons->expr->where);
 	  t = false;
 	  continue;
 	}
@@ -1435,8 +1458,8 @@ resolve_structure_cons (gfc_expr *expr, int init)
       /* For strings, the length of the constructor should be the same as
 	 the one of the structure, ensure this if the lengths are known at
  	 compile time and when we are dealing with PARAMETER or structure
-	 constructors.  */
-      if (cons->expr->ts.type == BT_CHARACTER
+	 constructors. Skip for PDT types which have type parameters.  */
+      if (!IS_PDT (expr) && cons->expr->ts.type == BT_CHARACTER
 	  && comp->ts.type == BT_CHARACTER
 	  && comp->ts.u.cl && comp->ts.u.cl->length
 	  && comp->ts.u.cl->length->expr_type == EXPR_CONSTANT
@@ -2357,6 +2380,59 @@ cleanup:
   return return_value;
 }
 
+
+/* Enforce F2023 15.4.2.2 (4)(e): A procedure with a PDT dummy argument
+   requires an explicit interface.  */
+
+static bool
+resolve_external_pdt_args (gfc_expr *expr, gfc_code *c)
+{
+  gfc_actual_arglist *arg = NULL;
+  gfc_symbol *sym = NULL;
+  bool dummy_fcn;
+
+  if (expr && expr->value.function.actual != NULL)
+    {
+      sym = expr->value.function.esym;
+      arg = expr->value.function.actual;
+    }
+  else if (c && c->ext.actual != NULL)
+    {
+      /* Intrinsic subroutines are OK.  */
+      if (c->resolved_isym)
+	return true;
+      sym = c->resolved_sym ? c->resolved_sym : c->symtree->n.sym;
+      arg = c->ext.actual;
+    }
+
+  if (arg == NULL)
+    return true;
+
+  /* Catch dummy procedures with an implicit interface.  */
+  if (!sym && expr && expr->symtree && expr->symtree->n.sym)
+    sym = expr->symtree->n.sym;
+  dummy_fcn = sym && sym->attr.dummy && !sym->attr.external
+	      && sym->attr.if_source == IFSRC_UNKNOWN;
+
+  /* Use all potential filters for intrinsic functions.  */
+  if (!dummy_fcn
+      && (!sym || sym->attr.if_source != IFSRC_UNKNOWN
+	  || sym->attr.proc == PROC_INTRINSIC
+	  || sym->attr.intrinsic
+	  || sym->attr.always_explicit))
+    return true;
+
+  for (; arg; arg = arg->next)
+    if (IS_PDT (arg->expr) || IS_CLASS_PDT (arg->expr))
+      {
+	gfc_error ("F2023 15.4.2.2: Procedure %qs with a PDT dummy argument "
+		   "at %L requires an explicit interface", sym->name,
+		   &arg->expr->where);
+	return false;
+      }
+
+  return true;
+}
 
 /* Do the checks of the actual argument list that are specific to elemental
    procedures.  If called with c == NULL, we have a function, otherwise if
@@ -3588,6 +3664,10 @@ resolve_function (gfc_expr *expr)
   if (!resolve_elemental_actual (expr, NULL))
     return false;
 
+  /* Enforce F2023 15.4.2.2 (4)(e)  */
+  if (!resolve_external_pdt_args (expr, NULL))
+    return false;
+
   if (omp_workshare_flag
       && expr->value.function.esym
       && ! gfc_elemental (expr->value.function.esym))
@@ -4337,6 +4417,10 @@ resolve_call (gfc_code *c)
 
   /* Some checks of elemental subroutine actual arguments.  */
   if (!resolve_elemental_actual (NULL, c))
+    return false;
+
+  /* Enforce F2023 15.4.2.2 (4)(e)  */
+  if (!resolve_external_pdt_args (NULL, c))
     return false;
 
   /* Deal with complicated dependencies that the scalarizer cannot handle.  */
@@ -5676,11 +5760,21 @@ find_array_spec (gfc_expr *e)
 
       case REF_COMPONENT:
 	c = ref->u.c.component;
-	if (c->attr.dimension)
+	if (c->attr.dimension || c->attr.codimension)
 	  {
 	    if (as != NULL && !(class_as && as == c->as))
 	      gfc_internal_error ("find_array_spec(): unused as(1)");
 	    as = c->as;
+	  }
+	else if (c->ts.type == BT_CLASS && CLASS_DATA (c)
+		 && (CLASS_DATA (c)->attr.dimension
+		     || CLASS_DATA (c)->attr.codimension)
+		 && ref->next && ref->next->type == REF_ARRAY)
+	  {
+	    /* CLASS array component with an implicit '_data' reference.  */
+	    if (as != NULL)
+	      gfc_internal_error ("find_array_spec(): unused as(1)");
+	    as = CLASS_DATA (c)->as;
 	  }
 
 	break;
@@ -6100,10 +6194,10 @@ reset_array_ref_to_scalar (gfc_expr *expr, gfc_ref *array_ref)
       else
 	array_ref->u.ar.start[dim] = gfc_copy_expr (unity);
 
-      if (array_ref->u.ar.end[dim])
-	gfc_free_expr (array_ref->u.ar.end[dim]);
-      if (array_ref->u.ar.stride[dim])
-	gfc_free_expr (array_ref->u.ar.stride[dim]);
+      gfc_free_expr (array_ref->u.ar.end[dim]);
+      array_ref->u.ar.end[dim] = NULL;
+      gfc_free_expr (array_ref->u.ar.stride[dim]);
+      array_ref->u.ar.stride[dim] = NULL;
     }
   gfc_free_expr (unity);
 }
@@ -6344,7 +6438,7 @@ fail:
 void
 gfc_expression_rank (gfc_expr *e)
 {
-  gfc_ref *ref, *last_arr_ref = nullptr;
+  gfc_ref *ref, *coarray_ref = nullptr;
   int i, rank, corank;
 
   /* Just to make sure, because EXPR_COMPCALL's also have an e->ref and that
@@ -6389,10 +6483,27 @@ gfc_expression_rank (gfc_expr *e)
 	  corank = ref->u.c.component->as ? ref->u.c.component->as->corank : 0;
 	}
 
+      /* F2018:5.4.7(5): an allocatable or pointer component selector ends the
+	 codimensions inherited from an enclosing coarray.  */
+      if (ref->type == REF_COMPONENT)
+	{
+	  gfc_component *comp = ref->u.c.component;
+
+	  if (comp->ts.type == BT_CLASS && comp->attr.class_ok)
+	    {
+	      if (CLASS_DATA (comp)->attr.class_pointer
+		  || CLASS_DATA (comp)->attr.allocatable)
+		coarray_ref = nullptr;
+	    }
+	  else if (comp->attr.pointer || comp->attr.allocatable)
+	    coarray_ref = nullptr;
+	}
+
       if (ref->type != REF_ARRAY)
 	continue;
 
-      last_arr_ref = ref;
+      if (!coarray_ref && ref->u.ar.as && ref->u.ar.as->corank > 0)
+	coarray_ref = ref;
       if (ref->u.ar.type == AR_FULL && ref->u.ar.as)
 	{
 	  rank = ref->u.ar.as->rank;
@@ -6413,25 +6524,26 @@ gfc_expression_rank (gfc_expr *e)
 	  break;
 	}
     }
-  if (last_arr_ref && last_arr_ref->u.ar.as
-      && last_arr_ref->u.ar.as->rank != -1)
+  /* The codimensions come from the reference carrying them, which need not be
+     the last array reference: a subobject of a coarray is itself a coarray.  */
+  if (coarray_ref && coarray_ref->u.ar.as->rank != -1)
     {
-      for (i = last_arr_ref->u.ar.as->rank;
-	   i < last_arr_ref->u.ar.as->rank + last_arr_ref->u.ar.as->corank; ++i)
+      for (i = coarray_ref->u.ar.as->rank;
+	   i < coarray_ref->u.ar.as->rank + coarray_ref->u.ar.as->corank; ++i)
 	{
 	  /* For unknown dimen in non-resolved as assume full corank.  */
-	  if (last_arr_ref->u.ar.dimen_type[i] == DIMEN_STAR
-	      || (last_arr_ref->u.ar.dimen_type[i] == DIMEN_UNKNOWN
-		  && !last_arr_ref->u.ar.as->resolved))
+	  if (coarray_ref->u.ar.dimen_type[i] == DIMEN_STAR
+	      || (coarray_ref->u.ar.dimen_type[i] == DIMEN_UNKNOWN
+		  && !coarray_ref->u.ar.as->resolved))
 	    {
-	      corank = last_arr_ref->u.ar.as->corank;
+	      corank = coarray_ref->u.ar.as->corank;
 	      break;
 	    }
-	  else if (last_arr_ref->u.ar.dimen_type[i] == DIMEN_RANGE
-		   || last_arr_ref->u.ar.dimen_type[i] == DIMEN_VECTOR
-		   || last_arr_ref->u.ar.dimen_type[i] == DIMEN_THIS_IMAGE)
+	  else if (coarray_ref->u.ar.dimen_type[i] == DIMEN_RANGE
+		   || coarray_ref->u.ar.dimen_type[i] == DIMEN_VECTOR
+		   || coarray_ref->u.ar.dimen_type[i] == DIMEN_THIS_IMAGE)
 	    corank++;
-	  else if (last_arr_ref->u.ar.dimen_type[i] != DIMEN_ELEMENT)
+	  else if (coarray_ref->u.ar.dimen_type[i] != DIMEN_ELEMENT)
 	    gfc_internal_error ("Illegal coarray index");
 	}
     }
@@ -6459,6 +6571,78 @@ gfc_op_rank_conformable (gfc_expr *op1, gfc_expr *op2)
 	 && (op1->corank == 0 || op2->corank == 0 || op1->corank == op2->corank
 	     || (!gfc_is_coindexed (op1) && !gfc_is_coindexed (op2)));
 }
+
+
+/* Given an expression EXPR that is a variable, figure out what the ultimate
+   variable's type is and store it in TS, traversing the reference structures
+   if necessary.
+
+   We start at the base symbol and store the type.  Component references
+   overwrite a completely new type.  */
+
+static void
+get_data_ref_type (gfc_expr *expr, gfc_typespec *ts)
+{
+  gfc_ref *ref;
+  gfc_symbol *sym;
+  gfc_component *comp;
+  bool has_inquiry_part;
+  bool has_substring_ref = false;
+
+  if (expr->expr_type != EXPR_VARIABLE
+      && expr->expr_type != EXPR_FUNCTION
+      && !(expr->expr_type == EXPR_NULL && expr->ts.type != BT_UNKNOWN))
+    gfc_internal_error ("get_data_ref_type(): Expression isn't a variable");
+
+  sym = expr->symtree->n.sym;
+
+  if (ts != NULL && expr->ts.type == BT_UNKNOWN)
+    *ts = sym->ts;
+
+  /* Catch left-overs from match_actual_arg, where an actual argument of a
+     procedure is given a temporary ts.type == BT_PROCEDURE.  The fixup is
+     needed for structure constructors in DATA statements, where a pointer
+     is associated with a data target, and the argument has not been fully
+     resolved yet.  Components references are dealt with further below.  */
+  if (ts != NULL
+      && expr->ts.type == BT_PROCEDURE
+      && expr->ref == NULL
+      && sym->attr.flavor != FL_PROCEDURE
+      && sym->attr.target)
+    *ts = sym->ts;
+
+  has_inquiry_part = false;
+  for (ref = expr->ref; ref; ref = ref->next)
+    if (ref->type == REF_SUBSTRING)
+      has_substring_ref = true;
+    else if (ref->type == REF_INQUIRY)
+      {
+	has_inquiry_part = true;
+	break;
+      }
+
+  for (ref = expr->ref; ref; ref = ref->next)
+    switch (ref->type)
+      {
+      case REF_COMPONENT:
+	comp = ref->u.c.component;
+	if (ts != NULL && !has_inquiry_part)
+	  {
+	    *ts = comp->ts;
+	    /* Don't set the string length if a substring reference
+	       follows.  */
+	    if (ts->type == BT_CHARACTER && has_substring_ref)
+	      ts->u.cl = NULL;
+	  }
+	break;
+
+      case REF_ARRAY:
+      case REF_INQUIRY:
+      case REF_SUBSTRING:
+	break;
+      }
+}
+
 
 /* Resolve a variable expression.  */
 
@@ -6627,7 +6811,8 @@ resolve_variable (gfc_expr *e)
      TODO Understand why class scalar expressions must be excluded.  */
   if (sym->assoc && !(sym->ts.type == BT_CLASS && e->rank == 0))
     {
-      if (sym->ts.type == BT_CLASS)
+      /* Inferred-type references are already fixed up above.  */
+      if (sym->ts.type == BT_CLASS && !IS_INFERRED_TYPE (e))
 	gfc_fix_class_refs (e);
       if (!sym->attr.dimension && !sym->attr.codimension && e->ref
 	  && e->ref->type == REF_ARRAY)
@@ -6721,7 +6906,7 @@ resolve_variable (gfc_expr *e)
     {
       gfc_ref *ref;
       for (ref = e->ref; ref; ref = ref->next)
-	if (ref->type == REF_SUBSTRING)
+	if (ref->type == REF_SUBSTRING || ref->type == REF_INQUIRY)
 	  break;
       if (ref == NULL)
 	e->ts = sym->ts;
@@ -6741,7 +6926,7 @@ resolve_variable (gfc_expr *e)
     }
 
   if (sym->ts.type != BT_UNKNOWN)
-    gfc_variable_attr (e, &e->ts);
+    get_data_ref_type (e, &e->ts);
   else if (sym->attr.flavor == FL_PROCEDURE
 	   && sym->attr.function && sym->result
 	   && sym->result->ts.type != BT_UNKNOWN
@@ -6907,6 +7092,76 @@ resolve_procedure:
 }
 
 
+/* The reference at *LINK follows a reference to component C in the
+   inferred type expression E.  Make it agree with the array spec of C.  */
+
+static void
+fixup_inferred_component_array_ref (gfc_expr *e, gfc_component *c,
+				    gfc_ref **link)
+{
+  gfc_ref *ref = *link;
+  gfc_array_spec *as;
+
+  if (c->ts.type == BT_CLASS)
+    as = CLASS_DATA (c) ? CLASS_DATA (c)->as : NULL;
+  else
+    as = c->as;
+
+  if (ref && ref->type == REF_ARRAY)
+    {
+      if (as)
+	ref->u.ar.as = as;
+      else if (ref->u.ar.type == AR_FULL)
+	{
+	  /* Drop the full array ref of a component guessed to be an array.  */
+	  *link = ref->next;
+	  free (ref);
+	}
+      else if (c->ts.type == BT_CHARACTER && ref->u.ar.dimen == 1
+	       && ref->u.ar.dimen_type[0] == DIMEN_RANGE
+	       && !ref->u.ar.stride[0])
+	{
+	  /* A substring misidentified as an array section.  */
+	  gfc_expr *start = ref->u.ar.start[0];
+	  gfc_expr *end = ref->u.ar.end[0];
+	  ref->type = REF_SUBSTRING;
+	  ref->u.ss.start = start;
+	  ref->u.ss.end = end;
+	  ref->u.ss.length = c->ts.u.cl;
+	}
+      else
+	/* Leave the array ref of a scalar to find_array_spec to diagnose.  */
+	ref->u.ar.as = NULL;
+    }
+  else if (as && as->rank == 1 && ref && ref->type == REF_SUBSTRING)
+    {
+      /* An array section misidentified as a substring.  */
+      gfc_expr *start = ref->u.ss.start;
+      gfc_expr *end = ref->u.ss.end;
+      memset (&ref->u, 0, sizeof (ref->u));
+      ref->type = REF_ARRAY;
+      ref->u.ar.type = AR_SECTION;
+      ref->u.ar.dimen = 1;
+      ref->u.ar.dimen_type[0] = DIMEN_RANGE;
+      ref->u.ar.start[0] = start;
+      ref->u.ar.end[0] = end;
+      ref->u.ar.as = as;
+      ref->u.ar.where = e->where;
+    }
+  else if (as)
+    {
+      /* Supply the full array ref of a component guessed to be scalar.  */
+      ref = gfc_get_ref ();
+      ref->type = REF_ARRAY;
+      ref->u.ar.type = AR_FULL;
+      ref->u.ar.as = as;
+      ref->u.ar.where = e->where;
+      ref->next = *link;
+      *link = ref;
+    }
+}
+
+
 /* 'sym' was initially guessed to be derived type but has been corrected
    in resolve_assoc_var to be a class entity or the derived type correcting.
    If a class entity it will certainly need the _data reference or the
@@ -6917,7 +7172,7 @@ void
 gfc_fixup_inferred_type_refs (gfc_expr *e)
 {
   gfc_ref *ref, *new_ref;
-  gfc_symbol *sym, *derived;
+  gfc_symbol *sym, *derived, *dt, *container;
   gfc_expr *target;
   sym = e->symtree->n.sym;
 
@@ -7018,17 +7273,82 @@ gfc_fixup_inferred_type_refs (gfc_expr *e)
 	}
     }
 
-  /* Proceed as far as the first component reference and ensure that the
-     correct derived type is being used.  */
-  for (ref = e->ref; ref; ref = ref->next)
-    if (ref->type == REF_COMPONENT)
-      {
-	if (ref->u.c.component->name[0] != '_')
-	  ref->u.c.sym = derived;
-	else
-	  ref->u.c.sym = sym->ts.u.derived;
+  /* The type used to build the component references at parse time was only
+     a guess, so they can point into a different derived type that happens
+     to have a component of the same name.  Bind each one by name to the
+     corrected type and fix up the array ref that follows it.  */
+  dt = derived;
+  container = sym->ts.type == BT_CLASS ? sym->ts.u.derived : NULL;
+  gfc_component *comp = NULL;
+  gfc_ref **link;
+  for (link = &e->ref; ; link = &(*link)->next)
+    {
+      gfc_component *c;
+
+      ref = *link;
+      if (comp && !(ref && ref->type == REF_COMPONENT
+		    && ref->u.c.component->name[0] == '_'))
+	{
+	  fixup_inferred_component_array_ref (e, comp, link);
+	  comp = NULL;
+	  ref = *link;
+	}
+
+      if (!ref)
 	break;
-      }
+
+      if (ref->type != REF_COMPONENT)
+	continue;
+
+      /* '_data', '_vptr' and '_len' are fields of the preceding class
+	 container; 'dt' already is the declared type that follows '_data'.  */
+      if (ref->u.c.component->name[0] == '_')
+	{
+	  if (!container)
+	    break;
+	  c = gfc_find_component (container, ref->u.c.component->name,
+				  true, true, NULL);
+	  if (!c)
+	    break;
+	  ref->u.c.sym = container;
+	  ref->u.c.component = c;
+	  container = NULL;
+	  if (strcmp (c->name, "_data") != 0)
+	    break;
+	  continue;
+	}
+
+      if (!dt)
+	break;
+
+      c = gfc_find_component (dt, ref->u.c.component->name, false, true, NULL);
+      if (!c)
+	{
+	  if (gfc_find_component (dt, ref->u.c.component->name,
+				  true, true, NULL))
+	    gfc_error ("Component %qs at %L is a PRIVATE component of %qs",
+		       ref->u.c.component->name, &e->where, dt->name);
+	  else
+	    gfc_error ("%qs at %L is not a member of the %qs structure",
+		       ref->u.c.component->name, &e->where, dt->name);
+	  return;
+	}
+
+      ref->u.c.sym = dt;
+      ref->u.c.component = c;
+      comp = c;
+
+      container = NULL;
+      if (c->ts.type == BT_DERIVED)
+	dt = c->ts.u.derived;
+      else if (c->ts.type == BT_CLASS && CLASS_DATA (c))
+	{
+	  container = c->ts.u.derived;
+	  dt = CLASS_DATA (c)->ts.u.derived;
+	}
+      else
+	dt = NULL;
+    }
 
   /* Verify that the type inference mechanism has not introduced a spurious
      array reference.  This can happen with an associate name, whose selector
@@ -7100,10 +7420,13 @@ check_host_association (gfc_expr *e)
 
   /*  If the expression is the result of substitution in
       interface.cc(gfc_extend_expr) because there is no way in
-      which the host association can be wrong.  */
+      which the host association can be wrong. Skip also when resolving OpenMP
+      declare_mapper, when the declare_mapper is from a module or when
+      instantiating a mapper.  */
   if (e->symtree == NULL
-	|| e->symtree->n.sym == NULL
-	|| e->user_operator)
+      || e->symtree->n.sym == NULL
+      || e->user_operator
+      || gfc_in_omp_mapper_resolve_flag)
     return retval;
 
   old_sym = e->symtree->n.sym;
@@ -7837,6 +8160,52 @@ resolve_compcall (gfc_expr* e, const char **name)
 static bool resolve_fl_derived (gfc_symbol *sym);
 
 
+/* Fix up the references of the EXPR_COMPCALL or EXPR_PPC E, whose base
+   object is an inferred type associate name, as for the equivalent
+   variable.  Look up the type-bound procedure again in the corrected
+   type.  */
+
+static void
+fixup_inferred_compcall_refs (gfc_expr *e)
+{
+  gfc_symbol *sym, *dt;
+  gfc_symtree *tbp;
+  gfc_expr *var;
+  bool t;
+
+  sym = e->symtree->n.sym;
+  if (!sym->assoc || !sym->assoc->inferred_type
+      || (sym->ts.type != BT_DERIVED && sym->ts.type != BT_CLASS))
+    return;
+
+  if (e->ref)
+    {
+      var = gfc_get_expr ();
+      var->expr_type = EXPR_VARIABLE;
+      var->symtree = e->symtree;
+      var->ref = e->ref;
+      var->ts = sym->ts;
+      var->where = e->where;
+      gfc_fixup_inferred_type_refs (var);
+      e->ref = var->ref;
+      var->ref = NULL;
+      gfc_free_expr (var);
+    }
+
+  if (e->expr_type != EXPR_COMPCALL || !e->value.compcall.name)
+    return;
+
+  dt = get_declared_from_expr (NULL, NULL, e, true);
+  if (dt->attr.is_class && dt->components)
+    dt = dt->components->ts.u.derived;
+
+  tbp = gfc_find_typebound_proc (dt, &t, e->value.compcall.name, false,
+				 &e->where);
+  if (tbp && t)
+    e->value.compcall.tbp = tbp->n.tb;
+}
+
+
 /* Resolve a typebound function, or 'method'. First separate all
    the non-CLASS references by calling resolve_compcall directly.  */
 
@@ -7904,6 +8273,8 @@ resolve_typebound_function (gfc_expr* e)
 
   if (st == NULL)
     return resolve_compcall (e, NULL);
+
+  fixup_inferred_compcall_refs (e);
 
   if (!gfc_resolve_ref (e))
     return false;
@@ -8054,6 +8425,8 @@ resolve_typebound_subroutine (gfc_code *code)
   if (st == NULL)
     return resolve_typebound_call (code, NULL, NULL);
 
+  fixup_inferred_compcall_refs (code->expr1);
+
   if (!gfc_resolve_ref (code->expr1))
     return false;
 
@@ -8108,6 +8481,8 @@ resolve_ppc_call (gfc_code* c)
 {
   gfc_component *comp;
 
+  fixup_inferred_compcall_refs (c->expr1);
+
   comp = gfc_get_proc_ptr_comp (c->expr1);
   gcc_assert (comp != NULL);
 
@@ -8145,6 +8520,8 @@ static bool
 resolve_expr_ppc (gfc_expr* e)
 {
   gfc_component *comp;
+
+  fixup_inferred_compcall_refs (e);
 
   comp = gfc_get_proc_ptr_comp (e);
   gcc_assert (comp != NULL);
@@ -8287,8 +8664,7 @@ gfc_resolve_expr (gfc_expr *e)
       else
 	t = resolve_variable (e);
 
-      if (e->ts.type == BT_CHARACTER && e->ts.u.cl == NULL && e->ref
-	  && e->ref->type != REF_SUBSTRING)
+      if (e->ts.type == BT_CHARACTER && e->ts.u.cl == NULL && e->ref)
 	gfc_resolve_substring_charlen (e);
 
       break;
@@ -8367,7 +8743,8 @@ gfc_resolve_expr (gfc_expr *e)
       && UNLIMITED_POLY (e->symtree->n.sym))
     e->do_not_resolve_again = 1;
 
-  if (t && gfc_current_ns->import_state != IMPORT_NOT_SET)
+  if (t && !gfc_in_omp_mapper_resolve_flag
+      && gfc_current_ns->import_state != IMPORT_NOT_SET)
     t = check_import_status (e);
 
   return t;
@@ -8619,11 +8996,9 @@ check_default_none_expr (gfc_expr **e, int *, void *data)
 	      if (!iter->var || !iter->var->symtree)
 		continue;
 	      const char *iter_name = iter->var->symtree->name;
-	      /* Shadow iterators (from inline type-spec: integer :: i = ...)
-		 store the iterator with a leading underscore internally; the
-		 user-visible name does not have the underscore.  */
+	      /* Use the user-visible name of a shadow iterator.  */
 	      if (iter->shadow)
-		iter_name++;
+		iter_name = iter->shadow_outer_sym->name;
 	      if (strcmp (sym->name, iter_name) == 0)
 		return 0;
 	    }
@@ -8640,6 +9015,26 @@ check_default_none_expr (gfc_expr **e, int *, void *data)
 	}
     }
   return 0;
+}
+
+/* True if SYM is the result variable of the function, or of an ENTRY of
+   the function, whose scope NS is or is contained in.  */
+
+static bool
+enclosing_function_result_p (gfc_symbol *sym, gfc_namespace *ns)
+{
+  if (sym->attr.flavor != FL_PROCEDURE || !sym->attr.function
+      || sym->result != sym)
+    return false;
+  for (; ns; ns = ns->parent)
+    {
+      if (ns->proc_name == sym)
+	return true;
+      for (gfc_entry_list *el = ns->entries; el; el = el->next)
+	if (el->sym == sym)
+	  return true;
+    }
+  return false;
 }
 
 static void
@@ -8676,11 +9071,16 @@ resolve_locality_spec (gfc_code *code, gfc_namespace *ns)
 	  if (!gfc_resolve_expr (expr))
 	    continue;
 
+	  /* A scalar coarray has a reference without subscripts.  */
 	  if (expr->expr_type != EXPR_VARIABLE
-	      || expr->symtree->n.sym->attr.flavor != FL_VARIABLE
+	      || (expr->symtree->n.sym->attr.flavor != FL_VARIABLE
+		  && !enclosing_function_result_p (expr->symtree->n.sym, ns))
 	      || (expr->ref
 		  && (expr->ref->type != REF_ARRAY
-		      || expr->ref->u.ar.type != AR_FULL
+		      || (expr->ref->u.ar.type != AR_FULL
+			  && !(expr->ref->u.ar.type == AR_ELEMENT
+			       && expr->ref->u.ar.dimen == 0
+			       && !gfc_is_coindexed (expr)))
 		      || expr->ref->next)))
 	    {
 	      gfc_error ("Expected variable name in %s locality spec at %L",
@@ -8744,6 +9144,12 @@ resolve_locality_spec (gfc_code *code, gfc_namespace *ns)
 			   " for %qs in %s locality-spec at %L",
 			   sym->name, name, &expr->where);
 
+	      else if (expr->ts.type == BT_CLASS && sym->assoc
+		       && !(sym->attr.select_rank_temporary && attr.pointer))
+		gfc_error ("Sorry, polymorphic associate name in %s "
+			   "locality-spec at %L is not yet supported",
+			   name, &expr->where);
+
 	      else if (attr.codimension)
 		gfc_error ("Coarray not permitted for %qs in %s locality-spec "
 			   "at %L",
@@ -8758,6 +9164,12 @@ resolve_locality_spec (gfc_code *code, gfc_namespace *ns)
 	      else if (gfc_has_ultimate_allocatable (expr))
 		gfc_error ("Type with ultimate allocatable component not "
 			   "permitted for %qs in %s locality-spec at %L",
+			   sym->name, name, &expr->where);
+
+	      /* The copy would have no storage of its own.  */
+	      else if (sym->attr.cray_pointee)
+		gfc_error ("Cray pointee not permitted for %qs in %s "
+			   "locality-spec at %L",
 			   sym->name, name, &expr->where);
 	    }
 
@@ -8951,8 +9363,7 @@ resolve_forall_iterators (gfc_forall_iterator *it)
 	  if (iter->stride->ts.type != BT_INTEGER || iter->stride->rank != 0)
 	    gfc_error ("FORALL stride expression at %L must be a scalar %s",
 		       &iter->stride->where, "INTEGER");
-
-	  if (iter->stride->expr_type == EXPR_CONSTANT
+	  else if (iter->stride->expr_type == EXPR_CONSTANT
 	      && mpz_cmp_ui (iter->stride->value.integer, 0) == 0)
 	    gfc_error ("FORALL stride expression at %L cannot be zero",
 		       &iter->stride->where);
@@ -9513,14 +9924,14 @@ resolve_allocate_expr (gfc_expr *e, gfc_code *code, bool *array_alloc_wo_spec)
   if (code->ext.alloc.ts.type == BT_CHARACTER && !e->ts.deferred
       && !UNLIMITED_POLY (e))
     {
-      int cmp;
+      int cmp = 0;
 
       if (!e->ts.u.cl->length)
 	goto failure;
 
       cmp = gfc_dep_compare_expr (e->ts.u.cl->length,
 				  code->ext.alloc.ts.u.cl->length);
-      if (cmp == 1 || cmp == -1 || cmp == -3)
+      if (cmp == 1 || cmp == -1)
 	{
 	  gfc_error ("Allocating %s at %L with type-spec requires the same "
 		     "character-length parameter as in the declaration",
@@ -9586,7 +9997,15 @@ resolve_allocate_expr (gfc_expr *e, gfc_code *code, bool *array_alloc_wo_spec)
       if (code->expr3)
 	ts = &code->expr3->ts;
       else
-	ts = &code->ext.alloc.ts;
+	{
+	  ts = &code->ext.alloc.ts;
+	  if (ts->type == BT_DERIVED && ts->u.derived->attr.pdt_type)
+	    {
+	      code->expr3 = gfc_default_initializer (ts);
+	      code->expr3->mold = 1;
+	      code->ext.alloc.expr3_not_explicit = 1;
+	    }
+	}
 
       gcc_assert (ts);
 
@@ -9975,6 +10394,7 @@ done_errmsg:
 	 once here.  */
       if (code->expr3 && code->expr3->mold
 	  && code->expr3->ts.type == BT_DERIVED
+	  && !IS_PDT (code->expr3) && !IS_CLASS_PDT (code->expr3)
 	  && !(code->expr3->ref && code->expr3->ref->type == REF_ARRAY))
 	{
 	  /* Default initialization via MOLD (non-polymorphic).  */
@@ -10627,6 +11047,40 @@ resolve_assoc_var (gfc_symbol* sym, bool resolve_target)
 	}
     }
 
+  /* F2023:C1105 - the selector shall be neither a procedure pointer
+     designator nor a function reference returning a procedure pointer.
+     Note that calling a procedure pointer is fine; what matters here is
+     whether the function result is itself a procedure pointer.  */
+  if (target->expr_type == EXPR_VARIABLE
+      && gfc_expr_attr (target).proc_pointer)
+    {
+      gfc_error ("Associating entity %qs at %L is a procedure pointer",
+		 target->symtree->n.sym->name, &target->where);
+      return;
+    }
+
+  if (target->expr_type == EXPR_FUNCTION)
+    {
+      gfc_symbol *fsym = target->value.function.esym;
+      gfc_symbol *result = NULL;
+
+      if (fsym && fsym->attr.proc_pointer)
+	/* Called through a procedure pointer, whose own result symbol is
+	   itself; the result is described by the interface instead.  */
+	result = fsym->ts.interface ? fsym->ts.interface->result : NULL;
+      else if (fsym)
+	result = fsym->result;
+      else if (target->symtree && target->symtree->n.sym->ts.interface)
+	result = target->symtree->n.sym->ts.interface->result;
+
+      if (result && result->attr.proc_pointer)
+	{
+	  gfc_error ("Selector at %L returns a procedure pointer",
+		     &target->where);
+	  return;
+	}
+    }
+
   /* For variable targets, we get some attributes from the target.  */
   if (target->expr_type == EXPR_VARIABLE
       || (target->expr_type == EXPR_OP
@@ -10637,13 +11091,6 @@ resolve_assoc_var (gfc_symbol* sym, bool resolve_target)
 
       tsym = target->expr_type == EXPR_VARIABLE ? target->symtree->n.sym :
 				  target->value.op.op1->symtree->n.sym;
-
-      if (gfc_expr_attr (target).proc_pointer)
-	{
-	  gfc_error ("Associating entity %qs at %L is a procedure pointer",
-		     tsym->name, &target->where);
-	  return;
-	}
 
       if (tsym->attr.flavor == FL_PROCEDURE && tsym->generic
 	  && (dsym = gfc_find_dt_in_generic (tsym)) != NULL
@@ -10689,6 +11136,13 @@ resolve_assoc_var (gfc_symbol* sym, bool resolve_target)
 		 &target->where);
       return;
     }
+
+  /* The elements of a pointer function result may be spaced by more than
+     the element size.  */
+  if (target->expr_type == EXPR_FUNCTION
+      && target->rank > 0
+      && gfc_expr_attr (target).pointer)
+    sym->attr.subref_array_pointer = 1;
 
   if (sym->assoc->inferred_type || IS_INFERRED_TYPE (target))
     {
@@ -10757,6 +11211,11 @@ resolve_assoc_var (gfc_symbol* sym, bool resolve_target)
       gfc_error ("Selector at %L has no type", &target->where);
       return;
     }
+  else if (target->ts.type == BT_HOLLERITH)
+    {
+      gfc_error ("Selector at %L cannot be of type Hollerith", &target->where);
+      return;
+    }
 
   /* Get type if this was not already set.  Note that it can be
      some other type than the target in case this is a SELECT TYPE
@@ -10770,6 +11229,16 @@ resolve_assoc_var (gfc_symbol* sym, bool resolve_target)
   sym->assoc->variable = ((target->expr_type == EXPR_VARIABLE
 			   && !gfc_has_vector_subscript (target))
 			  || gfc_is_ptr_fcn (target));
+
+  /* A type parameter inquiry is not a variable.  */
+  if (sym->assoc->variable && target->expr_type == EXPR_VARIABLE)
+    for (gfc_ref *ref = target->ref; ref; ref = ref->next)
+      if (ref->type == REF_INQUIRY
+	  && (ref->u.i == INQUIRY_LEN || ref->u.i == INQUIRY_KIND))
+	{
+	  sym->assoc->variable = false;
+	  break;
+	}
 
   /* Finally resolve if this is an array or not.  */
   if (target->expr_type == EXPR_FUNCTION && target->rank == 0
@@ -11507,16 +11976,20 @@ resolve_select_type (gfc_code *code, gfc_namespace *old_ns)
 	      swapped = false;
 	      for (c1 = &class_is; (*c1) && (*c1)->block; c1 = &((*c1)->block))
 		{
+#define C1_DERIVED (*c1)->ext.block.case_list->ts.u.derived
+#define C2_DERIVED c2->ext.block.case_list->ts.u.derived
 		  c2 = (*c1)->block;
+
 		  /* F03:C817 (check for doubles).  */
-		  if ((*c1)->ext.block.case_list->ts.u.derived->hash_value
-		      == c2->ext.block.case_list->ts.u.derived->hash_value)
+		  if (C1_DERIVED->hash_value == C2_DERIVED->hash_value)
 		    {
 		      gfc_error ("Double CLASS IS block in SELECT TYPE "
 				 "statement at %L",
 				 &c2->ext.block.case_list->where);
 		      return;
 		    }
+#undef C1_DERIVED
+#undef C2_DERIVED
 		  if ((*c1)->ext.block.case_list->ts.u.derived->attr.extension
 		      < c2->ext.block.case_list->ts.u.derived->attr.extension)
 		    {
@@ -12044,7 +12517,7 @@ resolve_team_argument (gfc_expr *team)
     }
 }
 
-static void
+static bool
 resolve_scalar_variable_as_arg (const char *name, bt exp_type, int exp_kind,
 				gfc_expr *e)
 {
@@ -12052,18 +12525,25 @@ resolve_scalar_variable_as_arg (const char *name, bt exp_type, int exp_kind,
   if (e
       && (e->ts.type != exp_type || e->ts.kind < exp_kind || e->rank != 0
 	  || e->expr_type != EXPR_VARIABLE))
-    gfc_error ("%s argument at %L must be a scalar %s variable of at least "
-	       "kind %d", name, &e->where, gfc_basic_typename (exp_type),
-	       exp_kind);
+    {
+      gfc_error ("%s argument at %L must be a scalar %s variable of at least "
+		 "kind %d", name, &e->where, gfc_basic_typename (exp_type),
+		 exp_kind);
+      return false;
+    }
+  return true;
 }
 
-void
+bool
 gfc_resolve_sync_stat (struct sync_stat *sync_stat)
 {
-  resolve_scalar_variable_as_arg ("STAT=", BT_INTEGER, 2, sync_stat->stat);
-  resolve_scalar_variable_as_arg ("ERRMSG=", BT_CHARACTER,
-				  gfc_default_character_kind,
-				  sync_stat->errmsg);
+  if (!resolve_scalar_variable_as_arg ("STAT=", BT_INTEGER, 2, sync_stat->stat))
+    return false;
+  if (!resolve_scalar_variable_as_arg ("ERRMSG=", BT_CHARACTER,
+				       gfc_default_character_kind,
+				       sync_stat->errmsg))
+    return false;
+  return true;
 }
 
 static void
@@ -12795,8 +13275,19 @@ replace_in_code_recursive (gfc_code *code, gfc_symbol *old_sym, gfc_symtree *new
 	  break;
 	}
 
-      /* Recurse into blocks */
-      if (c->block)
+      /* Recurse into blocks, except a nested FORALL/DO CONCURRENT that
+	 shadows OLD_SYM itself.  */
+      bool skip_nested_shadow = false;
+      if (c->op == EXEC_FORALL || c->op == EXEC_DO_CONCURRENT)
+	for (gfc_forall_iterator *fa = c->ext.concur.forall_iterator;
+	     fa; fa = fa->next)
+	  if (fa->shadow && fa->shadow_outer_sym == old_sym)
+	    {
+	      skip_nested_shadow = true;
+	      break;
+	    }
+
+      if (c->block && !skip_nested_shadow)
 	replace_in_code_recursive (c->block->next, old_sym, new_st);
     }
 }
@@ -12891,29 +13382,9 @@ gfc_resolve_forall (gfc_code *code, gfc_namespace *ns, int forall_save)
 	{
 	  if (fa->shadow)
 	    {
-	      gfc_symtree *shadow_st;
-	      const char *shadow_name_str;
-	      char *outer_name;
+	      gfc_symtree *shadow_st = fa->var->symtree;
 
-	      /* fa->var now points to the shadow variable "_name".  */
-	      shadow_name_str = fa->var->symtree->name;
-	      shadow_st = fa->var->symtree;
-
-	      if (shadow_name_str[0] != '_')
-		gfc_internal_error ("Expected shadow variable name to start with _");
-
-	      outer_name = (char *) alloca (strlen (shadow_name_str));
-	      strcpy (outer_name, shadow_name_str + 1);
-
-	      /* Find the ITERATOR symbol in the current namespace.
-		 This is the local DO CONCURRENT variable that body expressions reference.  */
-	      gfc_symtree *iter_st = gfc_find_symtree (ns->sym_root, outer_name);
-
-	      if (!iter_st)
-		/* No iterator variable found - this shouldn't happen */
-		continue;
-
-	      gfc_symbol *iter_sym = iter_st->n.sym;
+	      gfc_symbol *iter_sym = fa->shadow_outer_sym;
 
 	      /* Walk the FORALL/DO CONCURRENT body and replace all references.  */
 	      if (code->block && code->block->next)
@@ -13138,24 +13609,6 @@ gfc_resolve_blocks (gfc_code *b, gfc_namespace *ns)
     }
 }
 
-bool
-caf_possible_reallocate (gfc_expr *e)
-{
-  symbol_attribute caf_attr;
-  gfc_ref *last_arr_ref = nullptr;
-
-  caf_attr = gfc_caf_attr (e);
-  if (!caf_attr.codimension || !caf_attr.allocatable || !caf_attr.dimension)
-    return false;
-
-  /* Only full array refs can indicate a needed reallocation.  */
-  for (gfc_ref *ref = e->ref; ref; ref = ref->next)
-    if (ref->type == REF_ARRAY && ref->u.ar.dimen)
-      last_arr_ref = ref;
-
-  return last_arr_ref && last_arr_ref->u.ar.type == AR_FULL;
-}
-
 /* Does everything to resolve an ordinary assignment.  Returns true
    if this is an interface assignment.  */
 static bool
@@ -13239,10 +13692,11 @@ resolve_ordinary_assign (gfc_code *code, gfc_namespace *ns)
   /* Handle the case of a BOZ literal on the RHS.  */
   if (rhs->ts.type == BT_BOZ)
     {
-      if (gfc_invalid_boz ("BOZ literal constant at %L is neither a DATA "
-			   "statement value nor an actual argument of "
-			   "INT/REAL/DBLE/CMPLX intrinsic subprogram",
-			   &rhs->where))
+      if ((lhs->ts.type == BT_INTEGER || lhs->ts.type == BT_REAL)
+	  && !gfc_notify_std (GFC_STD_F2023,
+			      "BOZ literal constant at %L in initialization "
+			      "or assignment to INTEGER or REAL variable",
+			      &rhs->where))
 	return false;
 
       switch (lhs->ts.type)
@@ -13555,6 +14009,14 @@ get_temp_from_expr (gfc_expr *e, gfc_namespace *ns,
       e->ref = gfc_copy_ref (ref);
     }
   return e;
+}
+
+
+gfc_expr*
+gfc_get_temp_from_expr (gfc_expr *e, gfc_namespace *ns,
+			bool allocatable = false)
+{
+  return get_temp_from_expr (e, ns, allocatable);
 }
 
 
@@ -13997,6 +14459,9 @@ generate_component_assignments (gfc_code **code, gfc_namespace *ns)
 		    tmp_ns = (*code)->expr1->symtree->n.sym->ns;
 		  t1 = get_temp_from_expr ((*code)->expr1, tmp_ns);
 		  t1->symtree->n.sym->attr.artificial = 1;
+		  /* The temporary is a copy of the lhs, not a pointer.  */
+		  if (t1->rank == 0)
+		    t1->symtree->n.sym->attr.pointer = 0;
 		  temp_code = build_assignment (EXEC_ASSIGN,
 						t1, (*code)->expr1,
 				NULL, NULL, (*code)->loc);
@@ -15604,7 +16069,7 @@ apply_default_init_local (gfc_symbol *sym)
   if (!sym->attr.automatic
       && (sym->attr.save || sym->ns->save_all
 	  || (flag_max_stack_var_size == 0 && !sym->attr.result
-	      && (sym->ns->proc_name && !sym->ns->proc_name->attr.recursive)
+	      && sym->ns->proc_name && !gfc_locals_stay_automatic (sym->ns)
 	      && (!sym->attr.dimension || !is_non_constant_shape_array (sym)))))
     {
       /* Don't clobber an existing initializer!  */
@@ -15966,6 +16431,42 @@ resolve_fl_variable (gfc_symbol *sym, int mp_flag)
       specification_expr = saved_specification_expr;
       specification_expr_symbol = saved_specification_expr_symbol;
       return false;
+    }
+
+  if (IS_PDT (sym) && !sym->attr.dummy
+      && !sym->attr.allocatable && !sym->attr.pointer
+      && !sym->assoc && !sym->attr.select_type_temporary)
+    {
+      gfc_component *c = sym->ts.u.derived->components;
+      gfc_actual_arglist *p = sym->param_list, *pn;
+      bool name_seen = false;
+      for (; c ; c = c->next)
+	{
+	  if (!c->attr.pdt_kind && !c->attr.pdt_len)
+	    break;
+	  if (p && p->name)
+	    name_seen = true;
+	  if (!name_seen)
+	    pn = p;
+	  else
+	    {
+	      pn = NULL;
+	      for (p = sym->param_list; p; p = p->next)
+		if (p->name && !strcmp (p->name, c->name))
+		  pn = p;
+	    }
+	  if ((!name_seen && (!pn || !c->initializer))
+	      || (name_seen && !pn && !c->initializer))
+	    {
+	      gfc_error ("C797: A type-param-spec for %qs at %L is required "
+			 "for the parameter %qs that has no default value",
+			 sym->name, &sym->declared_at, c->name);
+	      gfc_free_actual_arglist (sym->param_list);
+	      sym->param_list = NULL;
+	      return false;
+	    }
+	  if (p && !name_seen) p = p->next;
+	}
     }
 
 no_init_error:
@@ -16588,6 +17089,26 @@ gfc_resolve_finalizers (gfc_symbol* derived, bool *finalizable)
 	  goto error;
 	}
 
+      if (IS_PDT (arg) && !derived->attr.pdt_template)
+	{
+	  gfc_component *c = arg->ts.u.derived->components;
+	  gfc_actual_arglist *p = arg->param_list;
+	  for (; c; c = c->next)
+	    {
+	      if (c->attr.pdt_len && !(p && p->spec_type == SPEC_ASSUMED))
+		{
+		  gfc_error ("C791: The dummy argument coresponding to the "
+		  "length type parameter %qs of the final subroutine %qs at "
+		  "%L must be assumed.", c->name, list->proc_sym->name,
+		  &list->proc_sym->declared_at);
+		  list->proc_sym->refs++;
+		  goto error;
+		}
+	      if (p)
+		p = p->next;
+	    }
+	}
+
       /* Warn if the procedure is non-scalar and not assumed shape.  */
       if (warn_surprising && arg->as && arg->as->rank != 0
 	  && arg->as->type != AS_ASSUMED_SHAPE)
@@ -16618,6 +17139,7 @@ gfc_resolve_finalizers (gfc_symbol* derived, bool *finalizable)
 			     " rank (%d) as %qs",
 			     list->proc_sym->name, &list->where, my_rank,
 			     i->proc_sym->name);
+		  list->proc_sym->refs++;
 		  goto error;
 		}
 	    }
@@ -17518,6 +18040,62 @@ check_defined_assignments (gfc_symbol *derived)
 }
 
 
+/* gfc_check_kind_exprs has two seperate functions. If 'comp0' is NULL it
+   checks a 'kind_expr', which is required to be a constant expression for any
+   LEN parameters.  Otherwise, if 'comp0' is non-null, it is used to check for
+   forward referencing of type spec parameters. 'comp1' is the current
+   component in resolve_component. If a match to the parameter name is not
+   found and pdt_sym is an extention, recurse up through the parent type.
+   Note that it also prevents self referencing.  */
+
+static bool
+gfc_check_kind_exprs (gfc_expr *e, gfc_symbol *pdt_sym);
+
+static gfc_component *comp1 = NULL;
+
+static bool
+check_kind_exprs (gfc_expr* e, gfc_symbol* pdt_sym,
+		  int* f ATTRIBUTE_UNUSED)
+{
+  gfc_component *comp0 = pdt_sym ? pdt_sym->components : NULL;
+
+  if (!comp0 && e->expr_type == EXPR_VARIABLE
+      && e->symtree->n.sym->attr.pdt_len)
+    return true;
+
+  else if (comp0 && e->expr_type == EXPR_VARIABLE
+	   && e->symtree->n.sym->attr.pdt_kind)
+    {
+      gfc_component *c = comp0;
+      bool forward_ref = true;
+      for (; c; c = c->next)
+	{
+	  if (c->attr.pdt_kind
+	      && !strcmp (e->symtree->n.sym->name, c->name)
+	      && strcmp (comp1->name, c->name))
+	  forward_ref = false;;
+	  if (c == comp1)
+	    break;
+	}
+      /* Recurse into parent PDT if necessary.  */
+      gfc_symbol *parent = gfc_get_derived_super_type (pdt_sym);
+      if (parent && parent->attr.pdt_template && forward_ref)
+	return gfc_check_kind_exprs (e, parent);
+      else if (forward_ref)
+	return true;
+    }
+
+  return false;
+}
+
+
+static bool
+gfc_check_kind_exprs (gfc_expr *e, gfc_symbol *pdt_sym)
+{
+  return gfc_traverse_expr (e, pdt_sym, &check_kind_exprs, 0);
+}
+
+
 /* Resolve a single component of a derived type or structure.  */
 
 static bool
@@ -17598,6 +18176,41 @@ resolve_component (gfc_component *c, gfc_symbol *sym)
     {
       gfc_error ("Component %qs of BIND(C) type at %L must have length one",
 		 c->name, &c->loc);
+      return false;
+    }
+
+  if (sym->attr.pdt_template && c->kind_expr
+      && gfc_check_kind_exprs (c->kind_expr, NULL))
+    {
+      gfc_error ("F2023 10.1.12: Only a KIND parameter may be "
+		 "as a primary a CONSTANT expression. The kind "
+		 "selector at %L contains a LEN parameter.",
+		 &c->kind_expr->where);
+      return false;
+    }
+
+  if (sym->attr.pdt_template && c->initializer
+      && gfc_check_kind_exprs (c->initializer, NULL))
+    {
+      gfc_error ("F2023 10.1.12: Only a KIND parameter may be "
+		 "as a primary a CONSTANT expression. The "
+		 "initializer at %L contains a LEN parameter.",
+		 &c->initializer->where);
+      return false;
+    }
+
+  /* Reset comp0 and comp1 before any return so that later calls to
+     gfc_check_kind_exprs do not see stale state.  */
+  comp1 = c;
+  bool forward_ref = sym->attr.pdt_template && c->initializer
+		     && (c->attr.pdt_kind || c->attr.pdt_len)
+		     && gfc_check_kind_exprs (c->initializer, sym);
+  comp1 = NULL;
+  if (forward_ref)
+    {
+      gfc_error ("F2023 10.1.12 (12): The kind type parameter used in an "
+		 "initializer expression at %L shall be PREVIOUSLY declared",
+		 &c->initializer->where);
       return false;
     }
 
@@ -17945,6 +18558,7 @@ resolve_component (gfc_component *c, gfc_symbol *sym)
 
   if (c->initializer && !sym->attr.vtype
       && !c->attr.pdt_kind && !c->attr.pdt_len
+      && !(sym->attr.pdt_template && c->ts.kind == 0)
       && !gfc_check_assign_symbol (sym, c, c->initializer))
     return false;
 
@@ -18061,6 +18675,21 @@ resolve_cyclic_derived_type (gfc_symbol *derived)
     }
 }
 
+/* Return true if the default initializer of a KIND or LEN type parameter of
+   a PDT template is not a constant expression (R733).  Template initializers
+   are not yet resolved here, and gfc_is_constant_expr does not recognize an
+   unresolved intrinsic call such as kind (0.0d0), so resolve first.  If the
+   resolution itself fails, the error has already been reported.  */
+
+static bool
+pdt_init_not_constant (gfc_expr *e)
+{
+  if (!gfc_resolve_expr (e))
+    return false;
+  gfc_simplify_expr (e, 0);
+  return !gfc_is_constant_expr (e);
+}
+
 /* Resolve the components of a derived type. This does not have to wait until
    resolution stage, but can be done as soon as the dt declaration has been
    parsed.  */
@@ -18154,9 +18783,18 @@ resolve_fl_derived0 (gfc_symbol *sym)
       && !ensure_not_abstract (sym, super_type))
     return false;
 
-  /* Check that there is a component for every PDT parameter.  */
+  /* Check that there is a component for every PDT parameter and that the PDT
+     template is compliant with C1802, C745, C759 and R733.  */
   if (sym->attr.pdt_template)
     {
+      if (sym->attr.is_bind_c)
+	gfc_error ("C1802: The derived type at %L with the BIND attribute "
+		   "shall not have type parameters", &sym->declared_at);
+
+      if (sym->attr.sequence)
+	gfc_error ("C745: The SEQUENCE type at %L shall not have any type "
+		   "parameter", &sym->declared_at);
+
       for (f = sym->formal; f; f = f->next)
 	{
 	  if (!f->sym)
@@ -18170,6 +18808,32 @@ resolve_fl_derived0 (gfc_symbol *sym)
 	      break;
 	    }
 	}
+
+      for (c = sym->components; c; c = c->next)
+	if (c->ts.type == BT_DERIVED && c->ts.u.derived->attr.pdt_template
+	    && c->param_list)
+	  {
+	    gfc_actual_arglist *parms = c->param_list;
+	    for (; parms; parms = parms->next)
+	      if (parms->spec_type == SPEC_ASSUMED)
+		{
+		  gfc_error ("C759: The type-param-value in the component-"
+			     "def-stmt for %qs at %L shall be a colon or a "
+			     "component specification expression.", c->name,
+			     &c->loc);
+		  break;
+		}
+	  }
+	else if ((c->attr.pdt_kind || c->attr.pdt_len) && c->initializer
+		 && !(c->initializer->expr_type == EXPR_VARIABLE
+		      && (gfc_expr_attr (c->initializer).pdt_kind
+			  || gfc_expr_attr (c->initializer).pdt_len))
+		 && pdt_init_not_constant (c->initializer))
+	  {
+	    gfc_error ("R733: The type parameter default value at %L shall be "
+			 "a scalar-int-constant-expr", &c->loc);
+	    break;
+	  }
     }
 
   /* Add derived type to the derived type list.  */
@@ -18502,6 +19166,14 @@ resolve_pdt (gfc_symbol* sym)
 
   gcc_assert (derived->attr.pdt_type);
 
+  /* Now that the result symbol has been corrected for these module
+     procedures, we can transfer the param_list from the proc sym.  */
+  if (sym->abr_modproc_decl && sym->result && sym != sym->result)
+    {
+      sym->result->param_list = sym->param_list;
+      sym->param_list = NULL;
+    }
+
   for (param = sym->param_list; param; param = param->next)
     {
       c = gfc_find_component (derived, param->name, false, true, NULL);
@@ -18523,7 +19195,6 @@ resolve_pdt (gfc_symbol* sym)
 		   "or ALLOCATABLE attribute",
 		   sym->name, &sym->declared_at,
 		   param->name);
-
     }
 
   if (!const_len_exprs
@@ -18726,6 +19397,10 @@ skip_interfaces:
       if (sym->attr.flavor == FL_VARIABLE || sym->attr.flavor == FL_PARAMETER)
 	{
 	  gfc_set_default_type (sym, 1, NULL);
+	  /* A class container built here is added to the namespace after
+	     gfc_traverse_ns took its snapshot, so resolve it now.  */
+	  if (sym->ts.type == BT_CLASS)
+	    resolve_symbol (sym->ts.u.derived);
 	}
 
       if (sym->attr.flavor == FL_PROCEDURE && sym->attr.external
@@ -19230,8 +19905,7 @@ skip_interfaces:
   /* F2008, C525.  */
   if ((((sym->ts.type == BT_DERIVED && sym->ts.u.derived->attr.coarray_comp)
 	 || (sym->ts.type == BT_CLASS && sym->attr.class_ok
-	     && sym->ts.u.derived && CLASS_DATA (sym)
-	     && CLASS_DATA (sym)->attr.coarray_comp))
+	     && declared_has_coarray_comp))
        || class_attr.codimension)
       && (sym->attr.result || sym->result == sym))
     {
@@ -19249,13 +19923,18 @@ skip_interfaces:
       return;
     }
 
-  /* F2008, C525.  */
+  /* F2023, C825.  An entity whose type has a coarray potential subobject
+     component shall not be a pointer or a coarray.  F2008 C525 and its F2018
+     successor also forbid an ALLOCATABLE or dimensioned entity.  The pointer
+     attribute that gfc_change_class gives a SELECT TYPE or ASSOCIATE name of
+     CLASS type is not a declared one.  */
   if (((sym->ts.type == BT_DERIVED && sym->ts.u.derived->attr.coarray_comp)
 	|| (sym->ts.type == BT_CLASS && sym->attr.class_ok
-	    && sym->ts.u.derived && CLASS_DATA (sym)
-	    && CLASS_DATA (sym)->attr.coarray_comp))
-      && (class_attr.codimension || class_attr.pointer || class_attr.dimension
-	  || class_attr.allocatable))
+	    && declared_has_coarray_comp
+	    && !sym->attr.select_type_temporary && !sym->attr.associate_var))
+      && (class_attr.codimension || class_attr.pointer
+	  || (!(gfc_option.allow_std & GFC_STD_F2023)
+	      && (class_attr.dimension || class_attr.allocatable))))
     {
       gfc_error ("Variable %qs at %L with coarray component shall be a "
 		 "nonpointer, nonallocatable scalar, which is not a coarray",
@@ -19291,6 +19970,31 @@ skip_interfaces:
     {
       gfc_error ("Allocatable coarray variable %qs at %L must have "
 		 "deferred shape", sym->name, &sym->declared_at);
+      return;
+    }
+
+  /* F2023, C826.  An object with a coarray potential subobject component
+     shall be an associate name or a dummy argument, or have the ALLOCATABLE
+     or SAVE attribute.  Pointers are dealt with above, and in F2008 and F2018
+     an allocatable object is excluded by C525 above.  Block data has no
+     namespace procedure, and its variables are not local.  */
+  if (((sym->ts.type == BT_DERIVED && sym->ts.u.derived->attr.coarray_comp)
+       || (sym->ts.type == BT_CLASS && sym->attr.class_ok
+	   && declared_has_coarray_comp))
+      && !class_attr.pointer && sym->attr.flavor == FL_VARIABLE
+      && sym->ns->proc_name
+      && !(sym->attr.dummy || sym->attr.save || sym->attr.data
+	   || class_attr.allocatable
+	   || sym->attr.select_type_temporary
+	   || sym->attr.associate_var
+	   || (sym->ns->save_all && !sym->attr.automatic)
+	   || sym->ns->proc_name->attr.flavor == FL_MODULE
+	   || sym->ns->proc_name->attr.is_main_program
+	   || sym->attr.function || sym->attr.result || sym->attr.use_assoc))
+    {
+      gfc_error ("Variable %qs at %L has a coarray component and is not "
+		 "ALLOCATABLE, SAVE nor a dummy argument", sym->name,
+		 &sym->declared_at);
       return;
     }
 
@@ -19496,7 +20200,8 @@ skip_interfaces:
 }
 
 
-void gfc_resolve_symbol (gfc_symbol *sym)
+void
+gfc_resolve_symbol (gfc_symbol *sym)
 {
   resolve_symbol (sym);
   return;
@@ -19925,9 +20630,14 @@ resolve_data_variables (gfc_data_variable *d)
 static void
 resolve_data (gfc_data *d)
 {
+  gfc_data_value *v;
 
   if (!resolve_data_variables (d->var))
     return;
+
+  for (v = d->value; v; v = v->next)
+    if (v->expr && !gfc_resolve_expr (v->expr))
+      return;
 
   values.vnode = d->value;
   if (d->value == NULL)
@@ -20026,6 +20736,30 @@ gfc_pure (gfc_symbol *sym)
   attr = sym->attr;
 
   return attr.flavor == FL_PROCEDURE && attr.pure;
+}
+
+
+/* Return true if the local variables of namespace NS keep automatic storage
+   despite -fno-automatic and -fmax-stack-var-size=0: in a RECURSIVE
+   procedure, and with -fno-automatic in a PURE procedure, whose local
+   variables cannot have the SAVE attribute (F2023 C1598).  */
+
+bool
+gfc_locals_stay_automatic (gfc_namespace *ns)
+{
+  if (ns->proc_name && ns->proc_name->attr.recursive)
+    return true;
+
+  gfc_namespace *proc_ns = gfc_find_proc_namespace (ns);
+  gfc_symbol *proc = proc_ns->proc_name;
+  /* The master procedure of ENTRY statements lacks the prefix attributes
+     of the procedure they are in.  */
+  if (proc && proc->attr.entry_master)
+    proc = proc_ns->entries->sym;
+  if (proc && proc->attr.recursive)
+    return true;
+
+  return !flag_automatic && proc && gfc_pure (proc);
 }
 
 
@@ -20747,7 +21481,6 @@ resolve_types (gfc_namespace *ns)
   gfc_data *d;
   gfc_equiv *eq;
   gfc_namespace* old_ns = gfc_current_ns;
-  bool recursive = ns->proc_name && ns->proc_name->attr.recursive;
 
   if (ns->types_resolved)
     return;
@@ -20804,7 +21537,7 @@ resolve_types (gfc_namespace *ns)
 
   gfc_traverse_ns (ns, resolve_values);
 
-  if (ns->save_all || (!flag_automatic && !recursive))
+  if (ns->save_all || (!flag_automatic && !gfc_locals_stay_automatic (ns)))
     gfc_save_all (ns);
 
   iter_stack = NULL;

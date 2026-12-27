@@ -709,6 +709,11 @@ get_intel_cpu (struct __processor_model *cpu_model,
       case 0x01:
       case 0x03:
 	/* Nova Lake.  */
+      case 0x06:
+      case 0x07:
+      case 0x09:
+      case 0x0a:
+	/* Razor Lake.  */
 	cpu = "novalake";
 	CHECK___builtin_cpu_is ("corei7");
 	CHECK___builtin_cpu_is ("novalake");
@@ -729,6 +734,14 @@ get_intel_cpu (struct __processor_model *cpu_model,
 	CHECK___builtin_cpu_is ("diamondrapids");
 	cpu_model->__cpu_type = INTEL_COREI7;
 	cpu_model->__cpu_subtype = INTEL_COREI7_DIAMONDRAPIDS;
+	break;
+      case 0x08:
+	/* Coral Rapids.  */
+	cpu = "coralrapids";
+	CHECK___builtin_cpu_is ("corei7");
+	CHECK___builtin_cpu_is ("coralrapids");
+	cpu_model->__cpu_type = INTEL_COREI7;
+	cpu_model->__cpu_subtype = INTEL_COREI7_CORALRAPIDS;
 	break;
       default:
 	break;
@@ -782,6 +795,17 @@ get_zhaoxin_cpu (struct __processor_model *cpu_model,
   return cpu;
 }
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+/* Will return false if the queried state is either absent or 0.  */
+static inline int
+darwin_get_kernel_bool (const char *name)
+{
+  int val = 0; size_t len = sizeof (val);
+  return sysctlbyname (name, &val, &len, NULL, 0) == 0 && val != 0;
+}
+#endif
+
 /* ECX and EDX are output of CPUID at level one.  */
 static inline void
 get_available_features (struct __processor_model *cpu_model,
@@ -826,7 +850,7 @@ get_available_features (struct __processor_model *cpu_model,
   int has_kl = 0;
   /* Record AVX10 version.  */
   int avx10_set = 0;
-  int ace_set = 0, avx10v2aux_set = 0;
+  int ace_set = 0, avx10v2aux_set = 0, avx10v1aux_set = 0;
   int version = 0;
   if ((ecx & bit_OSXSAVE))
     {
@@ -840,8 +864,14 @@ get_available_features (struct __processor_model *cpu_model,
       if ((xcrlow & XCR_AVX_ENABLED_MASK) == XCR_AVX_ENABLED_MASK)
 	{
 	  avx_usable = 1;
+#ifdef __APPLE__
+	  /* Darwin enables the avx512 XSAVE state lazily, so a constructor
+	     that reads XCR0 is not reliable - query the kernel instead.  */
+	  avx512_usable = darwin_get_kernel_bool ("hw.optional.avx512f");
+#else
 	  avx512_usable = ((xcrlow & XCR_AVX512F_ENABLED_MASK)
 			   == XCR_AVX512F_ENABLED_MASK);
+#endif
 	}
       amx_usable = ((xcrlow & XCR_AMX_ENABLED_MASK)
 		    == XCR_AMX_ENABLED_MASK);
@@ -1025,6 +1055,8 @@ get_available_features (struct __processor_model *cpu_model,
 	    set_feature (FEATURE_USER_MSR);
 	  if (eax & bit_MOVRS)
 	    set_feature (FEATURE_MOVRS);
+	  if (ecx & bit_USER_DOITM)
+	    set_feature (FEATURE_USER_DOITM);
 	  if (avx_usable)
 	    {
 	      if (eax & bit_AVXVNNI)
@@ -1134,6 +1166,9 @@ get_available_features (struct __processor_model *cpu_model,
       version = ebx & 0xff;
       switch (version)
 	{
+	case 3:
+	  set_feature (FEATURE_AVX10_3);
+	  /* Fall through.  */
 	case 2:
 	  set_feature (FEATURE_AVX10_2);
 	  /* Fall through.  */
@@ -1152,13 +1187,24 @@ get_available_features (struct __processor_model *cpu_model,
 	      set_feature (FEATURE_AVX10V2AUX);
 	      avx10v2aux_set = 1;
 	    }
+	  if (ecx & bit_AVX10V1AUX)
+	    {
+	      set_feature (FEATURE_AVX10V1AUX);
+	      avx10v1aux_set = 1;
+	    }
+	  if (ecx & bit_AVX10BMM)
+	    set_feature (FEATURE_AVX10BMM);
+	  if (ecx & bit_AVX10VPMLDSABFLYDQ)
+	    set_feature (FEATURE_AVX10VPMLDSABFLYDQ);
 	}
     }
 
   /* Get Advanced Features at level 0x1d (eax = 0x1d).
-     ACE check must be put after AVX10 check to get AVX10 features.
-     TODO: Change the condition after AVX10V1AUX is added.  */
-  if (version >= 2 && avx10v2aux_set && ace_set && max_cpuid_level >= 0x1d)
+     ACE check must be put after AVX10 check to get AVX10 features.  */
+  if (((avx10v1aux_set && version >= 1) || version >= 2)
+	&& avx10v2aux_set
+	&& ace_set
+	&& max_cpuid_level >= 0x1d)
     {
       __cpuid_count (0x1d, 0, eax, ebx, ecx, edx);
       if (eax == 2)
@@ -1167,6 +1213,9 @@ get_available_features (struct __processor_model *cpu_model,
 	  version = eax & 0xff;
 	  switch (version)
 	    {
+	    case 2:
+	      set_feature (FEATURE_ACEV2);
+	      /* Fall through.  */
 	    case 1:
 	      set_feature (FEATURE_ACEV1);
 	      break;
@@ -1174,6 +1223,12 @@ get_available_features (struct __processor_model *cpu_model,
 	      set_feature (FEATURE_ACEV1);
 	      break;
 	    }
+	  if (eax & bit_ACEOPFP16)
+	    set_feature (FEATURE_ACEOPFP16);
+	  if (eax & bit_ACEOPFP32)
+	    set_feature (FEATURE_ACEOPFP32);
+	  if (eax & bit_ACEOPFP64)
+	    set_feature (FEATURE_ACEOPFP64);
 	}
     }
 

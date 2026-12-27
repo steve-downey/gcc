@@ -445,11 +445,11 @@ struct to_text
     pp_emit_prefix (&m_pp);
   }
 
-  void push_html_tag (std::string, bool)
+  void push_html_tag (const char *, bool)
   {
     // no-op for text
   }
-  void push_html_tag_with_class (std::string, std::string, bool)
+  void push_html_tag_with_class (const char *, const char *, bool)
   {
     // no-op for text
   }
@@ -458,7 +458,7 @@ struct to_text
     // no-op for text
   }
 
-  void add_html_tag_with_class (std::string, std::string, bool)
+  void add_html_tag_with_class (const char *, const char *, bool)
   {
     // no-op for text
   }
@@ -571,19 +571,17 @@ struct to_html
     // no-op for HTML
   }
 
-  void push_html_tag (std::string name,
+  void push_html_tag (const char *name,
 		      bool preserve_whitespace)
   {
-    m_xp.push_tag (std::move (name), preserve_whitespace);
+    m_xp.push_tag (name, preserve_whitespace);
   }
 
-  void push_html_tag_with_class (std::string name,
-				 std::string class_,
+  void push_html_tag_with_class (const char *name,
+				 const char *class_,
 				 bool preserve_whitespace)
   {
-    m_xp.push_tag_with_class (std::move (name),
-			      std::move (class_),
-			      preserve_whitespace);
+    m_xp.push_tag_with_class (name, class_, preserve_whitespace);
   }
 
   void pop_html_tag (const char *expected_name)
@@ -591,13 +589,12 @@ struct to_html
     m_xp.pop_tag (expected_name);
   }
 
-  void add_html_tag_with_class (std::string name,
-				std::string class_,
+  void add_html_tag_with_class (const char *name,
+				const char *class_,
 				bool preserve_whitespace)
   {
-    auto element = std::make_unique<xml::element> (std::move (name),
-						   preserve_whitespace);
-    element->set_attr ("class", std::move (class_));
+    auto element = std::make_unique<xml::element> (name, preserve_whitespace);
+    element->set_attr ("class", class_);
     m_xp.append (std::move (element));
   }
 
@@ -2202,9 +2199,9 @@ layout::calculate_x_offset_display ()
       return;
     }
 
-  const diagnostics::char_span line
-    = m_file_cache.get_source_line (m_exploc.file,
-				    m_exploc.line);
+  diagnostics::char_span line
+    = m_file_cache.get_source_line_maybe_preprocessed (m_exploc.file,
+						       m_exploc.line);
   if (!line)
     {
       /* Nothing to do, we couldn't find the source line.  */
@@ -3365,7 +3362,8 @@ source_line::source_line (diagnostics::file_cache &fc,
 			  const char *filename,
 			  int line)
 {
-  diagnostics::char_span span = fc.get_source_line (filename, line);
+  diagnostics::char_span span
+    = fc.get_source_line_maybe_preprocessed (filename, line);
   chars = span.get_buffer ();
   width = span.length ();
 }
@@ -3722,7 +3720,9 @@ layout_printer<TextOrHtml>::print_line (linenum_type row)
   typename TextOrHtml::auto_check_tag_nesting sentinel (m_text_or_html);
 
   diagnostics::char_span line
-    = m_layout.m_file_cache.get_source_line (m_layout.m_exploc.file, row);
+    = m_layout.m_file_cache.get_source_line_maybe_preprocessed
+	(m_layout.m_exploc.file, row);
+
   if (!line)
     return;
 

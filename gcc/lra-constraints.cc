@@ -608,6 +608,36 @@ get_equiv_with_elimination (rtx x, rtx_insn *insn)
   return res;
 }
 
+/* Record invariant INVARIANT_RTX as an equivalence of REG.  The equivalence is
+   used instead of spilling pseudo REG when it gets no hard register, which
+   avoids a stack slot and therefore a change of the elimination offsets.
+
+   Do not do this when spill slots are not shared as every lra_spill pass
+   allocates **fresh** slots, so the frame grows, offsets are changed and can
+   be reloaded for targets with small address displacement.  This can result in
+   LRA cycling (see PR 128174).  */
+static void
+add_invariant (rtx reg, rtx invariant_rtx)
+{
+  int regno = REGNO (reg);
+
+  if (! flag_ira_share_spill_slots)
+    return;
+  ira_expand_reg_equiv ();
+  ira_reg_equiv[regno].defined_p = true;
+  ira_reg_equiv[regno].profitable_p = true;
+  if (CONSTANT_P (invariant_rtx))
+    ira_reg_equiv[regno].constant = copy_rtx (invariant_rtx);
+  else
+    ira_reg_equiv[regno].invariant = copy_rtx (invariant_rtx);
+  if (lra_dump_file != NULL)
+    {
+      fprintf (lra_dump_file, "    Add r%d invariant: ", regno);
+      dump_value_slim (lra_dump_file, invariant_rtx, 0);
+      fprintf (lra_dump_file, "\n");
+    }
+}
+
 /* Set up curr_operand_mode.  */
 static void
 init_curr_operand_mode (void)
@@ -1159,6 +1189,8 @@ match_reload (signed char out, signed char *ins, signed char *outs,
 	     pseudos still live where reload pseudos dies.  */
 	  if (REG_P (in_rtx) && (int) REGNO (in_rtx) < lra_new_regno_start
 	      && find_regno_note (curr_insn, REG_DEAD, REGNO (in_rtx))
+	      && (out < 0
+		  || regno_val_use_in (REGNO (in_rtx), out_rtx) == NULL_RTX)
 	      && (!early_clobber_p
 		  || check_conflict_input_operands(REGNO (in_rtx), ins)))
 	    lra_assign_reg_val (REGNO (in_rtx), REGNO (reg));
@@ -1190,6 +1222,9 @@ match_reload (signed char out, signed char *ins, signed char *outs,
 		  && GET_MODE (subreg_reg) == outmode
 		  && known_eq (SUBREG_BYTE (in_rtx), SUBREG_BYTE (new_in_reg))
 		  && find_regno_note (curr_insn, REG_DEAD, REGNO (subreg_reg))
+		  && (out < 0
+		      || (regno_val_use_in (REGNO (subreg_reg), out_rtx)
+			  == NULL_RTX))
 		  && (! early_clobber_p
 		      || check_conflict_input_operands (REGNO (subreg_reg),
 							ins)))
@@ -1763,7 +1798,8 @@ simplify_operand_subreg (int nop, machine_mode reg_mode)
 				  [ira_class_hard_regs
 				   [base_reg_class (GET_MODE (subst),
 						    MEM_ADDR_SPACE (subst),
-						    ADDRESS, SCRATCH)][0]],
+						    ADDRESS, SCRATCH,
+						    subst, curr_insn)][0]],
 				  MEM_ADDR_SPACE (subst))))
 	{
 	  /* If we change the address for a paradoxical subreg of memory, the
@@ -2124,6 +2160,14 @@ spilled_pseudo_p (rtx op)
 	  && REGNO (op) >= FIRST_PSEUDO_REGISTER && in_mem_p (REGNO (op)));
 }
 
+/* Return true if OP is (plus (reg) (const)).  */
+static inline bool
+reg_plus_const_p (rtx op)
+{
+  return (GET_CODE (op) == PLUS && REG_P (XEXP (op, 0))
+	  && CONSTANT_P (XEXP (op, 1)));
+}
+
 /* Return true if X is a general constant.  */
 static inline bool
 general_constant_p (rtx x)
@@ -2212,22 +2256,27 @@ struct dependent_filter_cache_hasher
   : free_ptr_hash <dependent_filter_entry>
 {
   static inline hashval_t hash (const dependent_filter_entry *e)
-  {
-    hashval_t h = (hashval_t) e->id;
-    h = iterative_hash_hashval_t ((hashval_t) e->mode, h);
-    h = iterative_hash_hashval_t ((hashval_t) e->partner_mode, h);
-    h = iterative_hash_hashval_t (e->partner_regno, h);
-    h = iterative_hash_hashval_t ((hashval_t) e->is_ref, h);
-    return h;
-  }
+    {
+      hashval_t h = (hashval_t) e->id;
+      h = iterative_hash_hashval_t ((hashval_t) e->mode, h);
+      h = iterative_hash_hashval_t ((hashval_t) e->subreg_mode, h);
+      h = iterative_hash_hashval_t ((hashval_t) e->subreg_byte.coeffs[0], h);
+      h = iterative_hash_hashval_t ((hashval_t) e->partner_mode, h);
+      h = iterative_hash_hashval_t (e->partner_regno, h);
+      h = iterative_hash_hashval_t ((hashval_t) e->is_ref, h);
+      return h;
+    }
+
   static inline bool equal (const dependent_filter_entry *a,
 			    const dependent_filter_entry *b)
-  {
-    return (a->id == b->id && a->mode == b->mode
-	    && a->partner_mode == b->partner_mode
-	    && a->partner_regno == b->partner_regno
-	    && a->is_ref == b->is_ref);
-  }
+    {
+      return (a->id == b->id && a->mode == b->mode
+	      && a->subreg_mode == b->subreg_mode
+	      && known_eq (a->subreg_byte, b->subreg_byte)
+	      && a->partner_mode == b->partner_mode
+	      && a->partner_regno == b->partner_regno
+	      && a->is_ref == b->is_ref);
+    }
 };
 
 static hash_table<dependent_filter_cache_hasher> *dependent_filter_htab;
@@ -2269,15 +2318,42 @@ lra_reset_dependent_filters (void)
    a hash table if it doesn't already exist in it.  */
 
 const HARD_REG_SET *
-lra_get_dependent_filter (int id, machine_mode mode,
-			  unsigned int partner_regno,
-			  machine_mode partner_mode, bool is_ref)
+lra_get_dependent_filter (int id, machine_mode mode, poly_int64 subreg_byte,
+			  machine_mode subreg_mode, unsigned int partner_regno,
+			  machine_mode partner_mode,
+			  poly_int64 partner_subreg_byte,
+			  machine_mode partner_subreg_mode, bool is_ref)
 {
+  /* Resolve a subreg in the partner if necessary.  */
+  if (known_ge (partner_subreg_byte, 0)
+      && partner_regno != INVALID_REGNUM)
+    {
+      if (!targetm.hard_regno_mode_ok (partner_regno, partner_subreg_mode))
+	partner_regno = INVALID_REGNUM;
+      else
+	{
+	  int prno = simplify_subreg_regno
+	    (partner_regno, partner_subreg_mode, partner_subreg_byte,
+	     partner_mode, true);
+
+	  /* If we cannot resolve the subreg here, assume that it needs to be
+	     reloaded later and treat it as unassigned.  */
+	  if (prno < 0)
+	    partner_regno = INVALID_REGNUM;
+	  else
+	    partner_regno = prno;
+	}
+    }
+
   dependent_filter_entry key;
   key.id = id;
   key.mode = mode;
-  key.partner_mode = partner_mode;
+  key.subreg_byte = subreg_byte;
+  key.subreg_mode = subreg_mode;
   key.partner_regno = partner_regno;
+  key.partner_mode = partner_mode;
+  key.partner_subreg_mode = VOIDmode;
+  key.partner_subreg_byte = -1;
   key.is_ref = is_ref;
 
   dependent_filter_entry **slot
@@ -2288,23 +2364,63 @@ lra_get_dependent_filter (int id, machine_mode mode,
   auto *e = XCNEW (dependent_filter_entry);
   e->id = id;
   e->mode = mode;
-  e->partner_mode = partner_mode;
+  e->subreg_byte = subreg_byte;
+  e->subreg_mode = subreg_mode;
   e->partner_regno = partner_regno;
+  e->partner_mode = partner_mode;
+  e->partner_subreg_mode = VOIDmode;
+  e->partner_subreg_byte = -1;
   e->is_ref = is_ref;
+
+  /* If we're the reference operand and the partner (the constrained op)
+     is not determined yet, allow everything.  This corresponds to
+     the !ANY_P case below.  */
+  if (is_ref && partner_regno == INVALID_REGNUM)
+    {
+      SET_HARD_REG_SET (e->allowed);
+      *slot = e;
+      return &e->allowed;
+    }
+
+  bool any_p = false;
 
   /* ??? Should we restrict ourselves to a register class here?  */
   for (unsigned regno = 0; regno < FIRST_PSEUDO_REGISTER; ++regno)
     {
       bool ok;
+
+      /* Resolve own subreg if necessary.  */
+      int rno = regno;
+      if (known_ge (subreg_byte, 0))
+	{
+	  /* Check if a subreg of mode SUBREG_MODE is valid for REGNO.  */
+	  if (!targetm.hard_regno_mode_ok (regno, subreg_mode))
+	    continue;
+
+	  rno = simplify_subreg_regno
+	    (regno, subreg_mode, subreg_byte, mode, true);
+	}
+
+      if (rno < 0)
+	continue;
+
+      any_p = true;
+
       if (is_ref)
-	ok = eval_dependent_filter (id, partner_regno, partner_mode,
-				    regno, mode);
+	ok = eval_dependent_filter
+	  (id, partner_regno, partner_mode, rno, mode);
       else
-	ok = eval_dependent_filter (id, regno, mode,
-				    partner_regno, partner_mode);
+	ok = eval_dependent_filter
+	  (id, rno, mode, partner_regno, partner_mode);
       if (ok)
 	SET_HARD_REG_BIT (e->allowed, regno);
     }
+
+  /* If we had a subreg that wouldn't simplify down to a regno, assume that
+     we need to reload later and allow everything.  */
+  if (!any_p)
+    SET_HARD_REG_SET (e->allowed);
+
   *slot = e;
   return &e->allowed;
 }
@@ -2316,8 +2432,10 @@ lra_get_dependent_filter (int id, machine_mode mode,
 
 void
 lra_add_dependent_filter (int regno, int id, machine_mode mode,
+			  poly_int64 subreg_byte, machine_mode subreg_mode,
 			  int partner_regno, machine_mode partner_mode,
-			  bool is_ref)
+			  poly_int64 partner_subreg_byte,
+			  machine_mode partner_subreg_mode, bool is_ref)
 {
   /* Only meaningful for pseudo partners.  */
   if (partner_regno < FIRST_PSEUDO_REGISTER)
@@ -2332,6 +2450,10 @@ lra_add_dependent_filter (int regno, int id, machine_mode mode,
     if (filter->id == id
 	&& filter->partner_regno == (unsigned int) partner_regno
 	&& filter->mode == mode && filter->partner_mode == partner_mode
+	&& known_eq (filter->subreg_byte, subreg_byte)
+	&& filter->subreg_mode == subreg_mode
+	&& known_eq (filter->partner_subreg_byte, partner_subreg_byte)
+	&& filter->partner_subreg_mode == partner_subreg_mode
 	&& filter->is_ref == is_ref)
       return;
 
@@ -2342,6 +2464,10 @@ lra_add_dependent_filter (int regno, int id, machine_mode mode,
   new_filter.partner_mode = partner_mode;
   new_filter.partner_regno = (unsigned int) partner_regno;
   new_filter.is_ref = is_ref;
+  new_filter.subreg_byte = subreg_byte;
+  new_filter.subreg_mode = subreg_mode;
+  new_filter.partner_subreg_byte = partner_subreg_byte;
+  new_filter.partner_subreg_mode = partner_subreg_mode;
   filters.safe_push (new_filter);
 }
 
@@ -2363,27 +2489,40 @@ get_dependent_filter (constraint_num cn, machine_mode mode)
   gcc_assert (ref_opno >= 0 && ref_opno < curr_static_id->n_operands);
 
   rtx ref_op = *curr_id->operand_loc[ref_opno];
+
+  poly_int64 ref_subreg_byte = -1;
+  machine_mode ref_subreg_mode = VOIDmode;
+  rtx inner = ref_op;
   if (SUBREG_P (ref_op))
-     ref_op = SUBREG_REG (ref_op);
-  if (!REG_P (ref_op))
+    {
+      ref_subreg_byte = SUBREG_BYTE (ref_op);
+      inner = SUBREG_REG (ref_op);
+      ref_subreg_mode = GET_MODE (inner);
+    }
+
+  if (!REG_P (inner))
     return nullptr;
-  unsigned int ref_regno = REGNO (ref_op);
+
+  int ref_regno = REGNO (inner);
+
   if (ref_regno >= FIRST_PSEUDO_REGISTER)
     {
-      int ref_hard_regno = reg_renumber[ref_regno];
+      ref_regno = reg_renumber[ref_regno];
       /* Even with a pseudo reference op, the filter can still reject
 	 based on the partner.  We call it with INVALID_REGNUM
 	 to give it a chance to do so.  Otherwise we'd introduce
 	 an "all choices legal" filter that might later
 	 "change its mind" once there is a fixed reference.  */
-      if (ref_hard_regno < 0)
-	return lra_get_dependent_filter (id, mode, INVALID_REGNUM,
-					 GET_MODE (ref_op), false);
-      ref_regno = (unsigned int) ref_hard_regno;
+      if (ref_regno < 0)
+	return lra_get_dependent_filter (id, mode, -1, VOIDmode,
+					 INVALID_REGNUM, GET_MODE (ref_op),
+					 ref_subreg_byte, ref_subreg_mode,
+					 false);
     }
 
-  return lra_get_dependent_filter (id, mode, ref_regno, GET_MODE (ref_op),
-				   false);
+  return lra_get_dependent_filter (id, mode, -1, VOIDmode,
+				   ref_regno, GET_MODE (ref_op),
+				   ref_subreg_byte, ref_subreg_mode, false);
 }
 
 /* Go through all operands and their constraints, looking for a dependent
@@ -2398,6 +2537,14 @@ process_dependent_filters (void)
   for (int i = 0; i < n_operands; i++)
     {
       rtx op = *curr_id->operand_loc[i];
+      poly_int64 subreg_byte = -1;
+      machine_mode subreg_mode = VOIDmode;
+      if (SUBREG_P (op))
+	{
+	  subreg_byte = SUBREG_BYTE (op);
+	  op = SUBREG_REG (op);
+	  subreg_mode = GET_MODE (op);
+	}
       if (!REG_P (op) || HARD_REGISTER_P (op))
 	continue;
       const char *constraint
@@ -2417,14 +2564,27 @@ process_dependent_filters (void)
 	  if (ref_opno < 0 || ref_opno >= n_operands)
 	    continue;
 	  rtx ref_op = *curr_id->operand_loc[ref_opno];
+
+	  machine_mode ref_mode = GET_MODE (ref_op);
+	  poly_int64 ref_subreg_byte = -1;
+	  machine_mode ref_subreg_mode = VOIDmode;
+	  if (SUBREG_P (ref_op))
+	    {
+	      ref_subreg_byte = SUBREG_BYTE (ref_op);
+	      ref_op = SUBREG_REG (ref_op);
+	      ref_subreg_mode = GET_MODE (ref_op);
+	    }
 	  if (!REG_P (ref_op) || HARD_REGISTER_P (ref_op))
 	    continue;
 	  machine_mode mode = curr_operand_mode[i];
 	  lra_add_dependent_filter (REGNO (op), id, mode,
-				    REGNO (ref_op), GET_MODE (ref_op),
-				    false);
-	  lra_add_dependent_filter (REGNO (ref_op), id, GET_MODE (ref_op),
-				    REGNO (op), mode, true);
+				    subreg_byte, subreg_mode,
+				    REGNO (ref_op), ref_mode,
+				    ref_subreg_byte, ref_subreg_mode, false);
+	  lra_add_dependent_filter (REGNO (ref_op), id, ref_mode,
+				    ref_subreg_byte, ref_subreg_mode,
+				    REGNO (op), mode,
+				    subreg_byte, subreg_mode, true);
 	}
     }
 }
@@ -2775,9 +2935,11 @@ process_alt_operands (int only_alternative)
 				  break;
 			      }
 			  }
-			/* Both operands must allow a reload register,
-			   otherwise we cannot make them match.  */
-			if (curr_alt[m] == NO_REGS)
+			/* Both operands must allow a reload register or the
+			   matched operand accepts memory (e.g. 'g' with a mode
+			   that fits no hard reg), in which case the operands
+			   can be matched in memory.  */
+			if (curr_alt[m] == NO_REGS && !curr_alt_offmemok[m])
 			  break;
 			/* Retroactively mark the operand we had to
 			   match as a loser, if it wasn't already and
@@ -2857,6 +3019,11 @@ process_alt_operands (int only_alternative)
 		    this_alternative_set = curr_alt_set[m];
 		    this_alternative_exclude_start_hard_regs
 			= curr_alt_exclude_start_hard_regs[m];
+		    /* If the matched operand permits memory (e.g. 'g'),
+		       so does this one -- they share the same location.
+		       This lets a matching reload go to memory when no
+		       hard reg of the class can hold the operand mode.  */
+		    offmemok = curr_alt_offmemok[m];
 		    winreg = this_alternative != NO_REGS;
 		    break;
 		  }
@@ -2927,7 +3094,11 @@ process_alt_operands (int only_alternative)
 			  || MEM_P (op) || REG_P (op)
 			  /* We can restore the equiv insn by a
 			     reload.  */
-			  || equiv_substition_p[nop])
+			  || equiv_substition_p[nop]
+			  /* It can be a sum produced by elimination of a
+			     register. We can materialized into a register and
+			     then spill into memory.  */
+			  || reg_plus_const_p (op))
 			badop = false;
 		      constmemok = true;
 		      offmemok = true;
@@ -2945,7 +3116,8 @@ process_alt_operands (int only_alternative)
 		      if (satisfies_address_constraint_p (op, cn))
 			win = true;
 		      cl = base_reg_class (VOIDmode, ADDR_SPACE_GENERIC,
-					   ADDRESS, SCRATCH);
+					   ADDRESS, SCRATCH, NULL_RTX,
+					   curr_insn);
 		      cl_filter = nullptr;
 		      cl_dep_filter = nullptr;
 		      badop = false;
@@ -3051,6 +3223,24 @@ process_alt_operands (int only_alternative)
 		       [all_this_alternative][this_alternative]);
 		}
 	      this_alternative_win = true;
+	      /* If reg and memory is acceptable here (e.g. 'g') but no hard
+		 reg of the operand class can hold the operand mode, resolve
+		 the operand to memory.  Mark it so that an operand matching
+		 this one can also fall back to memory, otherwise the matched
+		 operand would try to reload into an impossible hard reg and
+		 LRA would cycle (e.g. TDmode "+g" asm on 32-bit x86).
+		 An operand which is already memory and won implies the
+		 constraint accepts memory too, even if nothing set
+		 OFFMEMOK for it.  */
+	      if ((offmemok || MEM_P (op)) && this_alternative != NO_REGS
+		  && hard_reg_set_subset_p (reg_class_contents[this_alternative],
+					    ira_prohibited_class_mode_regs
+					    [this_alternative][mode]
+					    | lra_no_alloc_regs))
+		{
+		  this_alternative = NO_REGS;
+		  this_alternative_offmemok = true;
+		}
 	      if (class_change_p)
 		{
 		  curr_alt_class_change_p = true;
@@ -3202,6 +3392,19 @@ process_alt_operands (int only_alternative)
 				     " a bad mode: reject+=2\n",
 				     nop);
 			  reject += 2;
+			}
+		      else if (!prefer_memory_p)
+			{
+			  /* No hard reg of the operand class can hold the
+			     operand mode, but the constraint may still permit
+			     memory (e.g. 'g').  Prefer memory for the operands
+			     before refusing.  */
+			  prefer_memory_p = true;
+			  if (lra_dump_file != NULL)
+			    fprintf (lra_dump_file,
+				     "            Trying now memory for"
+				     " operands\n");
+			  goto repeat;
 			}
 		      else
 			{
@@ -3862,7 +4065,7 @@ base_to_reg (struct address_info *ad)
 
   lra_assert (ad->disp == ad->disp_term);
   cl = base_reg_class (ad->mode, ad->as, ad->base_outer_code,
-                       get_index_code (ad));
+                       get_index_code (ad), ad->mem, curr_insn);
   new_reg = lra_create_new_reg (GET_MODE (*ad->base), NULL_RTX, cl, NULL,
 				"base");
   new_inner = simplify_gen_binary (PLUS, GET_MODE (new_reg), new_reg,
@@ -3891,7 +4094,7 @@ base_plus_disp_to_reg (struct address_info *ad, rtx disp)
 
   lra_assert (ad->base == ad->base_term);
   cl = base_reg_class (ad->mode, ad->as, ad->base_outer_code,
-		       get_index_code (ad));
+		       get_index_code (ad), ad->mem, curr_insn);
   new_reg = lra_create_new_reg (GET_MODE (*ad->base_term), NULL_RTX, cl, NULL,
 				"base + disp");
   lra_emit_add (new_reg, *ad->base_term, disp);
@@ -4184,7 +4387,7 @@ process_address_1 (int nop, bool check_only_p,
 				     REGNO (*ad.base_term)) != NULL_RTX)
 	    ? after : NULL),
 	   base_reg_class (ad.mode, ad.as, ad.base_outer_code,
-			   get_index_code (&ad), curr_insn))))
+			   get_index_code (&ad), ad.mem, curr_insn))))
     {
       change_p = true;
       if (ad.base_term2 != NULL)
@@ -4235,7 +4438,7 @@ process_address_1 (int nop, bool check_only_p,
 	  int code = -1;
 	  enum reg_class cl = base_reg_class (ad.mode, ad.as,
 					      SCRATCH, SCRATCH,
-					      curr_insn);
+					      ad.mem, curr_insn);
 	  rtx addr = *ad.inner;
 
 	  new_reg = lra_create_new_reg (Pmode, NULL_RTX, cl, NULL, "addr");
@@ -4299,7 +4502,7 @@ process_address_1 (int nop, bool check_only_p,
 	     case (1) above.  */
 	  enum reg_class cl = base_reg_class (ad.mode, ad.as, PLUS,
 					      GET_CODE (*ad.index),
-					      curr_insn);
+					      ad.mem, curr_insn);
 
 	  lra_assert (index_cl != NO_REGS);
 	  new_reg = lra_create_new_reg (Pmode, NULL_RTX, cl, NULL, "disp");
@@ -4316,7 +4519,7 @@ process_address_1 (int nop, bool check_only_p,
       rtx_insn *insns, *last_insn;
 
       cl = base_reg_class (ad.mode, ad.as, ad.base_outer_code,
-			   get_index_code (&ad), curr_insn);
+			   get_index_code (&ad), ad.mem, curr_insn);
 
       if (REG_P (*ad.base_term)
 	  && ira_class_subset_p[get_reg_class (REGNO (*ad.base_term))][cl])
@@ -4360,9 +4563,7 @@ process_address_1 (int nop, bool check_only_p,
       if (REG_P (new_reg)
 	  && last_insn != insns
 	  && (set = single_set (last_insn)) != NULL_RTX
-	  && GET_CODE (SET_SRC (set)) == PLUS
-	  && REG_P (XEXP (SET_SRC (set), 0))
-	  && CONSTANT_P (XEXP (SET_SRC (set), 1)))
+	  && reg_plus_const_p (SET_SRC (set)))
 	{
 	  *ad.inner = SET_SRC (set);
 	  if (valid_address_p (op, &ad, cn))
@@ -4414,7 +4615,8 @@ process_address_1 (int nop, bool check_only_p,
       enum reg_class cl;
       rtx addr;
     reload_inner_addr:
-      cl = base_reg_class (ad.mode, ad.as, SCRATCH, SCRATCH, curr_insn);
+      cl = base_reg_class (ad.mode, ad.as, SCRATCH, SCRATCH, ad.mem,
+			   curr_insn);
       addr = *ad.inner;
       new_reg = lra_create_new_reg (Pmode, NULL_RTX, cl, NULL, "addr");
       /* addr => new_base.  */
@@ -5186,7 +5388,7 @@ curr_insn_transform (bool check_only_p)
 
 	  push_to_sequence (before);
 	  rclass = base_reg_class (GET_MODE (op), MEM_ADDR_SPACE (op),
-				   MEM, SCRATCH, curr_insn);
+				   MEM, SCRATCH, op, curr_insn);
 	  if (GET_RTX_CLASS (code) == RTX_AUTOINC)
 	    new_reg = emit_inc (rclass, *loc,
 				/* This value does not matter for MODIFY.  */
@@ -5231,10 +5433,34 @@ curr_insn_transform (bool check_only_p)
 
 	      lra_emit_move (new_reg, addr);
 	      if (align_p)
-		emit_move_insn (new_reg, gen_rtx_AND (GET_MODE (new_reg), new_reg, XEXP (*loc, 1)));
+		emit_move_insn (new_reg, gen_rtx_AND (GET_MODE (new_reg),
+						      new_reg, XEXP (*loc, 1)));
 	    }
 	  before = end_sequence ();
 	  *loc = new_reg;
+	  lra_update_dup (curr_id, i);
+	}
+      else if (goal_alt_matched[i][0] == -1 && goal_alt[i] == NO_REGS
+	       && goal_alt_offmemok[i] && reg_plus_const_p (op))
+	{
+	  /* Materialize the sum probably produced by elimination of a register
+	     and then spill it into memory to satisfy the memory constraint.  */
+	  machine_mode mode = curr_operand_mode[i];
+	  enum reg_class rclass
+	    = base_reg_class (mode, ADDR_SPACE_GENERIC, PLUS, SCRATCH, op,
+			      curr_insn);
+	  rtx mem_pseudo;
+
+	  push_to_sequence (before);
+	  if (get_reload_reg (curr_static_id->operand[i].type, mode, op,
+			      rclass, NULL, false, false, "elimination sum",
+			      &new_reg))
+	    lra_emit_move (new_reg, op);
+	  mem_pseudo = lra_create_new_reg (mode, NULL_RTX, NO_REGS,
+					   NULL, "elimination sum mem");
+	  emit_insn (emit_spill_move (true, mem_pseudo, new_reg));
+	  before = end_sequence ();
+	  *curr_id->operand_loc[i] = mem_pseudo;
 	  lra_update_dup (curr_id, i);
 	}
       else if (goal_alt_matched[i][0] == -1)
@@ -6375,17 +6601,17 @@ struct usage_insns
      to use the original reg value again in the next insns we can try
      to use the value in a hard register from a reload insn of the
      current insn.  */
-  rtx insns;
+  rtx_insn_list *insns;
 };
 
 /* Map: regno -> corresponding pseudo usage insns.  */
 static struct usage_insns *usage_insns;
 
 static void
-setup_next_usage_insn (int regno, rtx insn, int reloads_num, bool after_p)
+setup_next_usage_insn (int regno, rtx_insn *insn, int reloads_num, bool after_p)
 {
   usage_insns[regno].check = curr_usage_insns_check;
-  usage_insns[regno].insns = insn;
+  usage_insns[regno].insns = gen_rtx_INSN_LIST (VOIDmode, insn, nullptr);
   usage_insns[regno].reloads_num = reloads_num;
   usage_insns[regno].calls_num = calls_num;
   usage_insns[regno].after_p = after_p;
@@ -6401,16 +6627,14 @@ setup_next_usage_insn (int regno, rtx insn, int reloads_num, bool after_p)
 static void
 add_next_usage_insn (int regno, rtx_insn *insn, int reloads_num)
 {
-  rtx next_usage_insns;
+  rtx_insn_list *next_usage_insns;
 
   if (usage_insns[regno].check == curr_usage_insns_check
       && (next_usage_insns = usage_insns[regno].insns) != NULL_RTX
       && DEBUG_INSN_P (insn))
     {
       /* Check that we did not add the debug insn yet.	*/
-      if (next_usage_insns != insn
-	  && (GET_CODE (next_usage_insns) != INSN_LIST
-	      || XEXP (next_usage_insns, 0) != insn))
+      if (next_usage_insns->insn () != insn)
 	usage_insns[regno].insns = gen_rtx_INSN_LIST (VOIDmode, insn,
 						      next_usage_insns);
     }
@@ -6422,16 +6646,21 @@ add_next_usage_insn (int regno, rtx_insn *insn, int reloads_num)
 
 /* Return first non-debug insn in list USAGE_INSNS.  */
 static rtx_insn *
-skip_usage_debug_insns (rtx usage_insns)
+skip_usage_debug_insns (rtx_insn_list *usage_insns)
 {
-  rtx insn;
+  rtx_insn_list *next;
 
-  /* Skip debug insns.  */
-  for (insn = usage_insns;
-       insn != NULL_RTX && GET_CODE (insn) == INSN_LIST;
-       insn = XEXP (insn, 1))
-    ;
-  return safe_as_a <rtx_insn *> (insn);
+  /* All but the last insn are debug insns.  Skip them.  */
+  while (usage_insns)
+    {
+      next = usage_insns->next ();
+      if (next)
+	usage_insns = next;
+      else
+	return usage_insns->insn ();
+    }
+
+  return nullptr;
 }
 
 /* Return true if we need secondary memory moves for insn in
@@ -6439,7 +6668,7 @@ skip_usage_debug_insns (rtx usage_insns)
    into the insn.  */
 static bool
 check_secondary_memory_needed_p (enum reg_class inher_cl ATTRIBUTE_UNUSED,
-				 rtx usage_insns ATTRIBUTE_UNUSED)
+				 rtx_insn_list *usage_insns)
 {
   rtx_insn *insn;
   rtx set, dest;
@@ -6492,14 +6721,15 @@ static bitmap_head invalid_invariant_regs;
    class of ORIGINAL REGNO.  */
 static bool
 inherit_reload_reg (bool def_p, int original_regno,
-		    enum reg_class cl, rtx_insn *insn, rtx next_usage_insns)
+		    enum reg_class cl, rtx_insn *insn,
+		    rtx_insn_list *next_usage_insns)
 {
   if (optimize_function_for_size_p (cfun))
     return false;
 
   enum reg_class rclass = lra_get_allocno_class (original_regno);
   rtx original_reg = regno_reg_rtx[original_regno];
-  rtx new_reg, usage_insn;
+  rtx new_reg;
   rtx_insn *new_insns;
 
   lra_assert (! usage_insns[original_regno].after_p);
@@ -6612,23 +6842,24 @@ inherit_reload_reg (bool def_p, int original_regno,
   else
     lra_process_new_insns (insn, new_insns, NULL,
 			   "Add inheritance<-original");
+  rtx_insn *usage_insn;
   while (next_usage_insns != NULL_RTX)
     {
-      if (GET_CODE (next_usage_insns) != INSN_LIST)
+      usage_insn = next_usage_insns->insn ();
+      if (!next_usage_insns->next ())
 	{
-	  usage_insn = next_usage_insns;
 	  lra_assert (NONDEBUG_INSN_P (usage_insn));
 	  next_usage_insns = NULL;
 	}
       else
 	{
-	  usage_insn = XEXP (next_usage_insns, 0);
 	  lra_assert (DEBUG_INSN_P (usage_insn));
-	  next_usage_insns = XEXP (next_usage_insns, 1);
+	  next_usage_insns = next_usage_insns->next ();
 	}
-      lra_substitute_pseudo (&usage_insn, original_regno, new_reg, false,
+      rtx temp = usage_insn;
+      lra_substitute_pseudo (&temp, original_regno, new_reg, false,
 			     DEBUG_INSN_P (usage_insn));
-      lra_update_insn_regno_info (as_a <rtx_insn *> (usage_insn));
+      lra_update_insn_regno_info (usage_insn);
       if (lra_dump_file != NULL)
 	{
 	  basic_block bb = BLOCK_FOR_INSN (usage_insn);
@@ -6636,7 +6867,7 @@ inherit_reload_reg (bool def_p, int original_regno,
 		   "    Inheritance reuse change %d->%d (bb%d):\n",
 		   original_regno, REGNO (new_reg),
 		   bb ? bb->index : -1);
-	  dump_insn_slim (lra_dump_file, as_a <rtx_insn *> (usage_insn));
+	  dump_insn_slim (lra_dump_file, usage_insn);
 	}
     }
   if (lra_dump_file != NULL)
@@ -6809,12 +7040,12 @@ lra_copy_reg_equiv (unsigned int new_regno, unsigned int original_regno,
    transformation.  */
 static bool
 split_reg (bool before_p, int original_regno, rtx_insn *insn,
-	   rtx next_usage_insns, rtx_insn *to)
+	   rtx_insn_list *next_usage_insns, rtx_insn *to)
 {
   enum reg_class rclass;
   rtx original_reg;
   int hard_regno, nregs;
-  rtx new_reg, usage_insn;
+  rtx new_reg;
   rtx_insn *restore, *save;
   bool after_p;
   bool call_save_p;
@@ -6948,6 +7179,7 @@ split_reg (bool before_p, int original_regno, rtx_insn *insn,
     lra_copy_reg_equiv (new_regno, original_regno, call_save_p);
   lra_reg_info[new_regno].restore_rtx = regno_reg_rtx[original_regno];
   bitmap_set_bit (&lra_split_regs, new_regno);
+  rtx_insn *usage_insn;
   if (to != NULL)
     {
       lra_assert (next_usage_insns == NULL);
@@ -6962,28 +7194,27 @@ split_reg (bool before_p, int original_regno, rtx_insn *insn,
       after_p = usage_insns[original_regno].after_p;
       for (;;)
 	{
-	  if (GET_CODE (next_usage_insns) != INSN_LIST)
-	    {
-	      usage_insn = next_usage_insns;
-	      break;
-	    }
-	  usage_insn = XEXP (next_usage_insns, 0);
+	  usage_insn = next_usage_insns->insn ();
+	  if (!next_usage_insns->next ())
+	    break;
+
 	  lra_assert (DEBUG_INSN_P (usage_insn));
-	  next_usage_insns = XEXP (next_usage_insns, 1);
-	  lra_substitute_pseudo (&usage_insn, original_regno, new_reg, false,
+	  next_usage_insns = next_usage_insns->next ();
+	  rtx temp = usage_insn;
+	  lra_substitute_pseudo (&temp, original_regno, new_reg, false,
 				 true);
-	  lra_update_insn_regno_info (as_a <rtx_insn *> (usage_insn));
+	  lra_update_insn_regno_info (usage_insn);
 	  if (lra_dump_file != NULL)
 	    {
 	      fprintf (lra_dump_file, "    Split reuse change %d->%d:\n",
 		       original_regno, new_regno);
-	      dump_insn_slim (lra_dump_file, as_a <rtx_insn *> (usage_insn));
+	      dump_insn_slim (lra_dump_file, usage_insn);
 	    }
 	}
     }
   lra_assert (NOTE_P (usage_insn) || NONDEBUG_INSN_P (usage_insn));
   lra_assert (usage_insn != insn || (after_p && before_p));
-  lra_process_new_insns (as_a <rtx_insn *> (usage_insn),
+  lra_process_new_insns (usage_insn,
 			 after_p ? NULL : restore,
 			 after_p ? restore : NULL,
 			 call_save_p ? "Add reg<-save" : "Add reg<-split");
@@ -7097,7 +7328,7 @@ split_if_necessary (int regno, machine_mode mode,
 {
   bool res = false;
   int i, nregs = 1;
-  rtx next_usage_insns;
+  rtx_insn_list *next_usage_insns;
 
   if (regno < FIRST_PSEUDO_REGISTER)
     nregs = hard_regno_nregs (regno, mode);
@@ -7105,10 +7336,7 @@ split_if_necessary (int regno, machine_mode mode,
     if (usage_insns[regno + i].check == curr_usage_insns_check
 	&& (next_usage_insns = usage_insns[regno + i].insns) != NULL_RTX
 	/* To avoid processing the register twice or more.  */
-	&& ((GET_CODE (next_usage_insns) != INSN_LIST
-	     && INSN_UID (next_usage_insns) < max_uid)
-	    || (GET_CODE (next_usage_insns) == INSN_LIST
-		&& (INSN_UID (XEXP (next_usage_insns, 0)) < max_uid)))
+	&& INSN_UID (next_usage_insns->insn ()) < max_uid
 	&& need_for_split_p (potential_reload_hard_regs, regno + i)
 	&& split_reg (before_p, regno + i, insn, next_usage_insns, NULL))
       res = true;
@@ -7215,6 +7443,7 @@ process_invariant_for_inheritance (rtx dst_reg, rtx invariant_rtx)
 					"invariant inheritance");
 	  bitmap_set_bit (&lra_inheritance_pseudos, REGNO (new_reg));
 	  bitmap_set_bit (&check_only_regs, REGNO (new_reg));
+	  add_invariant (new_reg, invariant_rtx);
 	  lra_reg_info[REGNO (new_reg)].restore_rtx = PATTERN (insn);
 	  start_sequence ();
 	  lra_emit_move (new_reg, dst_reg);
@@ -7373,7 +7602,7 @@ struct to_inherit
   /* Original regno.  */
   int regno;
   /* Subsequent insns which can inherit original reg value.  */
-  rtx insns;
+  rtx_insn_list *insns;
 };
 
 /* Array containing all info for doing inheritance from the current
@@ -7386,7 +7615,7 @@ static int to_inherit_num;
 /* Add inheritance info REGNO and INSNS. Their meaning is described in
    structure to_inherit.  */
 static void
-add_to_inherit (int regno, rtx insns)
+add_to_inherit (int regno, rtx_insn_list *insns)
 {
   int i;
 
@@ -7465,7 +7694,8 @@ inherit_in_ebb (rtx_insn *head, rtx_insn *tail)
   int i, src_regno, dst_regno, nregs;
   bool change_p, succ_p, update_reloads_num_p;
   rtx_insn *prev_insn, *last_insn;
-  rtx next_usage_insns, curr_set;
+  rtx_insn_list *next_usage_insns;
+  rtx curr_set;
   enum reg_class cl;
   struct lra_insn_reg *reg;
   basic_block last_processed_bb, curr_bb = NULL;
@@ -7507,11 +7737,12 @@ inherit_in_ebb (rtx_insn *head, rtx_insn *tail)
 	    }
 	  last_processed_bb = curr_bb;
 	  last_insn = get_last_insertion_point (curr_bb);
+	  auto call = dyn_cast<rtx_call_insn *> (last_insn);
 	  after_p = (! JUMP_P (last_insn)
-		     && (! CALL_P (last_insn)
-			 || (find_reg_note (last_insn,
+		     && (! call
+			 || (find_reg_note (call,
 					   REG_NORETURN, NULL_RTX) == NULL_RTX
-			     && ! SIBLING_CALL_P (last_insn))));
+			     && ! SIBLING_CALL_P (call))));
 	  CLEAR_HARD_REG_SET (potential_reload_hard_regs);
 	  EXECUTE_IF_SET_IN_BITMAP (to_process, 0, j, bi)
 	    {
@@ -7688,19 +7919,19 @@ inherit_in_ebb (rtx_insn *head, rtx_insn *tail)
 				      ALL_REGS, curr_insn,
 				      to_inherit[i].insns))
 	      change_p = true;
-	  if (CALL_P (curr_insn))
+	  if (auto call = dyn_cast<rtx_call_insn *> (curr_insn))
 	    {
 	      rtx cheap, pat, dest;
 	      rtx_insn *restore;
 	      int regno, hard_regno;
 
 	      calls_num++;
-	      function_abi callee_abi = insn_callee_abi (curr_insn);
+	      function_abi callee_abi = insn_callee_abi (call);
 	      last_call_for_abi[callee_abi.id ()] = calls_num;
 	      full_and_partial_call_clobbers
 		|= callee_abi.full_and_partial_reg_clobbers ();
-	      first_call_insn = curr_insn;
-	      if ((cheap = find_reg_note (curr_insn,
+	      first_call_insn = call;
+	      if ((cheap = find_reg_note (call,
 					  REG_RETURNED, NULL_RTX)) != NULL_RTX
 		  && ((cheap = XEXP (cheap, 0)), true)
 		  && (regno = REGNO (cheap)) >= FIRST_PSEUDO_REGISTER
@@ -7715,7 +7946,7 @@ inherit_in_ebb (rtx_insn *head, rtx_insn *tail)
 		     REG_RETURNED note says that the pseudo value is
 		     in the call result and the pseudo is an argument
 		     of the call.  */
-		  pat = PATTERN (curr_insn);
+		  pat = PATTERN (call);
 		  if (GET_CODE (pat) == PARALLEL)
 		    pat = XVECEXP (pat, 0, 0);
 		  dest = SET_DEST (pat);
@@ -7726,7 +7957,7 @@ inherit_in_ebb (rtx_insn *head, rtx_insn *tail)
 		      start_sequence ();
 		      emit_move_insn (cheap, copy_rtx (dest));
 		      restore = end_sequence ();
-		      lra_process_new_insns (curr_insn, NULL, restore,
+		      lra_process_new_insns (call, NULL, restore,
 					     "Inserting call parameter restore");
 		      /* We don't need to save/restore of the pseudo from
 			 this call.	 */
@@ -8259,6 +8490,14 @@ remove_inheritance_pseudos (bitmap remove_pseudos)
   return change_p;
 }
 
+/* Return true if REGNO is an inheritance pseudo.  */
+static bool
+inheritance_pseudo_p (int regno)
+{
+  return (regno >= new_regno_start
+	  && bitmap_bit_p (&lra_inheritance_pseudos, regno));
+}
+
 /* If optional reload pseudos failed to get a hard register or was not
    inherited, it is better to remove optional reloads.  We do this
    transformation after undoing inheritance to figure out necessity to
@@ -8291,19 +8530,22 @@ undo_optional_reloads (void)
 	    insn = lra_insn_recog_data[uid]->insn;
 	    if ((set = single_set (insn)) == NULL_RTX)
 	      continue;
-	    src = SET_SRC (set);
-	    dest = SET_DEST (set);
-	    if ((! REG_P (src) && ! SUBREG_P (src))
-		|| (! REG_P (dest) && ! SUBREG_P (dest)))
+	    int src_regno = get_regno (SET_SRC (set));
+	    int dest_regno = get_regno (SET_DEST (set));
+	    if (src_regno < 0 || dest_regno < 0)
 	      continue;
-	    if (get_regno (dest) == (int) regno
-		/* Ignore insn for optional reloads itself.  */
-		&& (get_regno (lra_reg_info[regno].restore_rtx)
-		    != get_regno (src))
-		/* Check only inheritance on last inheritance pass.  */
-		&& get_regno (src) >= new_regno_start
-		/* Check that the optional reload was inherited.  */
-		&& bitmap_bit_p (&lra_inheritance_pseudos, get_regno (src)))
+	    int restore_regno = get_regno (lra_reg_info[regno].restore_rtx);
+	    if (restore_regno < 0)
+	      continue;
+	    if (((dest_regno == (int) regno
+		  /* Ignore insn for optional reloads itself.  */
+		  && restore_regno != src_regno
+		  /* Check that the optional reload was inherited.  */
+		  && inheritance_pseudo_p (src_regno))
+		 || (src_regno == (int) regno
+		     && restore_regno != dest_regno
+		     /* The optional reload is an inheritance source.  */
+		     && inheritance_pseudo_p (dest_regno))))
 	      {
 		keep_p = true;
 		break;

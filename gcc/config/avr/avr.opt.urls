@@ -48,6 +48,9 @@ UrlSuffix(gcc/AVR-Options.html#index-mtiny-stack)
 mrelax
 UrlSuffix(gcc/AVR-Options.html#index-mrelax)
 
+mprune-vectab
+UrlSuffix(gcc/AVR-Options.html#index-mprune-vectab)
+
 mpmem-wrap-around
 UrlSuffix(gcc/AVR-Options.html#index-mpmem-wrap-around)
 
@@ -74,6 +77,9 @@ UrlSuffix(gcc/AVR-Options.html#index-mrodata-in-ram)
 
 msp8
 UrlSuffix(gcc/AVR-Options.html#index-msp8)
+
+mdemote-switch
+UrlSuffix(gcc/AVR-Options.html#index-mdemote-switch)
 
 mfuse-add
 UrlSuffix(gcc/AVR-Options.html#index-mfuse-add)
@@ -108,6 +114,9 @@ UrlSuffix(gcc/AVR-Options.html#index-mfuse-move)
 mfuse-move2
 UrlSuffix(gcc/AVR-Options.html#index-mfuse-move2)
 
+moptimize
+UrlSuffix(gcc/AVR-Options.html#index-moptimize)
+
 mabsdata
 UrlSuffix(gcc/AVR-Options.html#index-mabsdata)
 
@@ -116,6 +125,9 @@ UrlSuffix(gcc/AVR-Options.html#index-mdouble)
 
 mlong-double=
 UrlSuffix(gcc/AVR-Options.html#index-mlong-double)
+
+mfp64lib
+UrlSuffix(gcc/AVR-Options.html#index-mfp64lib)
 
 nodevicelib
 UrlSuffix(gcc/AVR-Options.html#index-nodevicelib)

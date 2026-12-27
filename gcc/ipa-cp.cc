@@ -126,6 +126,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "ipa-fnsummary.h"
 #include "ipa-utils.h"
 #include "tree-ssa-ccp.h"
+#include "tree-dfa.h"
 #include "stringpool.h"
 #include "attribs.h"
 #include "dbgcnt.h"
@@ -152,6 +153,12 @@ object_allocator<ipcp_agg_lattice> ipcp_agg_lattice_pool
 /* Original overall size of the program.  */
 
 static long overall_size, orig_overall_size;
+
+/* Overall run-time of the part of the program or the compilation unit for
+   which profile information is available, scaled by
+   param_ipa_cp_min_recursive_probability.  */
+
+static sreal overall_scaled_runtime;
 
 /* The maximum number of IPA-CP decision sweeps that any node requested in its
    param.  */
@@ -928,7 +935,8 @@ ipcp_bits_lattice::set_to_bottom ()
    when switching state from TOP.  */
 
 bool
-ipcp_bits_lattice::set_to_constant (widest_int value, widest_int mask)
+ipcp_bits_lattice::set_to_constant (const widest_int &value,
+				    const widest_int &mask)
 {
   gcc_assert (top_p ());
   m_lattice_val = IPA_BITS_CONSTANT;
@@ -964,8 +972,6 @@ ipcp_bits_lattice::set_recipient_only ()
 void
 ipcp_bits_lattice::get_value_and_mask (tree operand, widest_int *valuep, widest_int *maskp)
 {
-  wide_int get_nonzero_bits (const_tree);
-
   if (TREE_CODE (operand) == INTEGER_CST)
     {
       *valuep = wi::to_widest (operand);
@@ -985,7 +991,8 @@ ipcp_bits_lattice::get_value_and_mask (tree operand, widest_int *valuep, widest_
    DROP_ALL_ONES, mask out any known bits with value one afterwards.  */
 
 bool
-ipcp_bits_lattice::meet_with_1 (widest_int value, widest_int mask,
+ipcp_bits_lattice::meet_with_1 (const widest_int &value,
+				const widest_int &mask,
 				unsigned precision, bool drop_all_ones)
 {
   gcc_assert (constant_p ());
@@ -1008,7 +1015,8 @@ ipcp_bits_lattice::meet_with_1 (widest_int value, widest_int mask,
    described by <value, mask, sgn, precision.  */
 
 bool
-ipcp_bits_lattice::meet_with (widest_int value, widest_int mask,
+ipcp_bits_lattice::meet_with (const widest_int &value,
+			      const widest_int &mask,
 			      unsigned precision)
 {
   if (bottom_p ())
@@ -1041,6 +1049,9 @@ ipcp_bits_lattice::meet_with (ipcp_bits_lattice& other, unsigned precision,
     return false;
 
   widest_int adjusted_value, adjusted_mask;
+  /* The lattice may mark bits above PRECISION as unknown.  */
+  widest_int value = wi::ext (other.get_value (), precision, sgn);
+  widest_int mask = wi::ext (other.get_mask (), precision, sgn);
 
   if (TREE_CODE_CLASS (code) == tcc_binary)
     {
@@ -1049,7 +1060,7 @@ ipcp_bits_lattice::meet_with (ipcp_bits_lattice& other, unsigned precision,
       get_value_and_mask (operand, &o_value, &o_mask);
 
       bit_value_binop (code, sgn, precision, &adjusted_value, &adjusted_mask,
-		       sgn, precision, other.get_value (), other.get_mask (),
+		       sgn, precision, value, mask,
 		       TYPE_SIGN (type), TYPE_PRECISION (type), o_value, o_mask);
 
       if (wi::sext (adjusted_mask, precision) == -1)
@@ -1059,8 +1070,7 @@ ipcp_bits_lattice::meet_with (ipcp_bits_lattice& other, unsigned precision,
   else if (TREE_CODE_CLASS (code) == tcc_unary)
     {
       bit_value_unop (code, sgn, precision, &adjusted_value,
-		      &adjusted_mask, sgn, precision, other.get_value (),
-		      other.get_mask ());
+		      &adjusted_mask, sgn, precision, value, mask);
 
       if (wi::sext (adjusted_mask, precision) == -1)
 	return set_to_bottom ();
@@ -1100,6 +1110,8 @@ ipa_argagg_value_list::dump (FILE *f)
       print_generic_expr (f, av.value);
       if (av.by_ref)
 	fprintf (f, "(by_ref)");
+      if (av.unknown_offset)
+	fprintf (f, "(unknown_offset)");
       if (av.killed)
 	fprintf (f, "(killed)");
       comma = true;
@@ -1193,21 +1205,49 @@ tree
 ipa_argagg_value_list::get_value (int index, unsigned unit_offset) const
 {
   const ipa_argagg_value *av = get_elt (index, unit_offset);
-  return av ? av->value : NULL_TREE;
+  if (!av || av->unknown_offset)
+    return NULL_TREE;
+  return av->value;
 }
 
 /* Return the aggregate constant stored for INDEX at UNIT_OFFSET, if it is
-   passed by reference or not according to BY_REF, or NULL_TREE if there is
-   no such constant.  */
+   passed by reference or not according to BY_REF (and if MAYBE_MODIFIED is
+   true, only when the memory passed by reference is read-only), or
+   NULL_TREE if there is no such constant.  */
 
 tree
 ipa_argagg_value_list::get_value (int index, unsigned unit_offset,
-				    bool by_ref) const
+				  bool by_ref, bool maybe_modified) const
 {
   const ipa_argagg_value *av = get_elt (index, unit_offset);
-  if (av && av->by_ref == by_ref)
-    return av->value;
-  return NULL_TREE;
+  if (!av || av->by_ref != by_ref || av->unknown_offset)
+    return NULL_TREE;
+  if (maybe_modified
+      && (!by_ref
+	  || (unsigned) index >= m_known_vals.size ()
+	  || !ipa_points_to_readonly_memory_p (m_known_vals[index])))
+    return NULL_TREE;
+  return av->value;
+}
+
+/* Return the base pointer constant stored for INDEX at UNIT_OFFSET if it is
+   passed by reference or not according to BY_REF (and if MAYBE_MODIFIED is
+   true, only when the memory passed by reference is read-only), regardless of
+   unknown_offset, or NULL_TREE otherwise.  */
+
+tree
+ipa_argagg_value_list::get_base_value (int index, unsigned unit_offset,
+				       bool by_ref, bool maybe_modified) const
+{
+  const ipa_argagg_value *av = get_elt (index, unit_offset);
+  if (!av || av->by_ref != by_ref || av->killed)
+    return NULL_TREE;
+  if (maybe_modified
+      && (!by_ref
+	  || (unsigned) index >= m_known_vals.size ()
+	  || !ipa_points_to_readonly_memory_p (m_known_vals[index])))
+    return NULL_TREE;
+  return av->value;
 }
 
 /* Return true if all elements present in OTHER are also present in this
@@ -1232,6 +1272,7 @@ ipa_argagg_value_list::superset_of_p (const ipa_argagg_value_list &other) const
 	  || m_elts[j].index != other_index
 	  || m_elts[j].unit_offset != other_offset
 	  || m_elts[j].by_ref != other.m_elts[i].by_ref
+	  || m_elts[j].unknown_offset != other.m_elts[i].unknown_offset
 	  || !m_elts[j].value
 	  || !values_equal_for_ipcp_p (m_elts[j].value, other.m_elts[i].value))
 	return false;
@@ -1270,6 +1311,7 @@ ipa_argagg_value_list::push_adjusted_values (unsigned src_index,
 	  new_av.by_ref = av->by_ref;
 	  gcc_assert (!av->killed);
 	  new_av.killed = false;
+	  new_av.unknown_offset = av->unknown_offset;
 
 	  /* Quick check that the offsets we push are indeed increasing.  */
 	  gcc_assert (first
@@ -1307,6 +1349,7 @@ push_agg_values_from_plats (ipcp_param_lattices *plats, int dest_index,
 	iav.index = dest_index;
 	iav.by_ref = plats->aggs_by_ref;
 	iav.killed = false;
+	iav.unknown_offset = false;
 
 	gcc_assert (first
 		    || iav.unit_offset > prev_unit_offset);
@@ -1351,6 +1394,7 @@ intersect_argaggs_with (vec<ipa_argagg_value> &elts,
       if (other[j].index == this_index
 	  && other[j].unit_offset == this_offset
 	  && other[j].by_ref == elts[i].by_ref
+	  && other[j].unknown_offset == elts[i].unknown_offset
 	  && other[j].value
 	  && values_equal_for_ipcp_p (other[j].value, elts[i].value))
 	valid_entries++;
@@ -1568,7 +1612,7 @@ ipacp_value_safe_for_type (tree param_type, tree value)
    NULL_TREE if that cannot be determined or be considered an interprocedural
    invariant.  */
 
-static tree
+tree
 ipa_get_jf_arith_result (enum tree_code opcode, tree input, tree operand,
 			 tree res_type)
 {
@@ -1589,6 +1633,11 @@ ipa_get_jf_arith_result (enum tree_code opcode, tree input, tree operand,
 
   if (TREE_CODE_CLASS (opcode) == tcc_unary)
     res = fold_unary (opcode, res_type, input);
+  else if (!operand)
+    {
+      gcc_checking_assert (opcode == POINTER_PLUS_EXPR);
+      return NULL_TREE;
+    }
   else
     res = fold_binary (opcode, res_type, input, operand);
 
@@ -1601,7 +1650,7 @@ ipa_get_jf_arith_result (enum tree_code opcode, tree input, tree operand,
 /* Return the result of an ancestor jump function JFUNC on the constant value
    INPUT.  Return NULL_TREE if that cannot be determined.  */
 
-static tree
+tree
 ipa_get_jf_ancestor_result (struct ipa_jump_func *jfunc, tree input)
 {
   gcc_checking_assert (TREE_CODE (input) != TREE_BINFO);
@@ -1683,6 +1732,77 @@ ipa_value_from_jfunc (class ipa_node_params *info, struct ipa_jump_func *jfunc,
     }
   else
     return NULL_TREE;
+}
+
+/* If JFUNC describes an address constant or pointer pass-through (possibly
+   with unknown offset) rooted at a constant address or variable declaration,
+   return the canonical base ADDR_EXPR converted to PARM_TYPE, or NULL_TREE
+   otherwise.  */
+
+tree
+ipa_base_value_from_jfunc (class ipa_node_params *info,
+			   struct ipa_jump_func *jfunc, tree parm_type)
+{
+  if (!parm_type || !POINTER_TYPE_P (parm_type))
+    return NULL_TREE;
+
+  tree val = NULL_TREE;
+  switch (jfunc->type)
+    {
+    case IPA_JF_CONST_UNKNOWN_OFFSET:
+      val = ipa_get_jf_constant_unknown_offset (jfunc);
+      break;
+    case IPA_JF_CONST:
+      val = ipa_get_jf_constant (jfunc);
+      break;
+    case IPA_JF_PASS_THROUGH:
+    case IPA_JF_ANCESTOR:
+      {
+	int idx;
+	if (jfunc->type == IPA_JF_PASS_THROUGH)
+	  {
+	    enum tree_code op = ipa_get_jf_pass_through_operation (jfunc);
+	    if (op != NOP_EXPR && op != POINTER_PLUS_EXPR)
+	      return NULL_TREE;
+	    idx = ipa_get_jf_pass_through_formal_id (jfunc);
+	  }
+	else
+	  idx = ipa_get_jf_ancestor_formal_id (jfunc);
+
+	if (info->ipcp_orig_node)
+	  {
+	    if ((unsigned) idx < info->known_csts.length ())
+	      val = info->known_csts[idx];
+	  }
+	else if (!info->lattices.is_empty ()
+		 && idx < ipa_get_param_count (info))
+	  {
+	    ipcp_lattice<tree> *lat = ipa_get_scalar_lat (info, idx);
+	    if (lat->is_single_const ())
+	      val = lat->values->value;
+	  }
+      }
+      break;
+    default:
+      return NULL_TREE;
+    }
+
+  if (!val)
+    return NULL_TREE;
+
+  STRIP_NOPS (val);
+  if (TREE_CODE (val) != ADDR_EXPR)
+    return NULL_TREE;
+
+  poly_int64 off;
+  tree base = get_addr_base_and_unit_offset (TREE_OPERAND (val, 0), &off);
+  if (!base || (!CONSTANT_CLASS_P (base) && !DECL_P (base)))
+    return NULL_TREE;
+
+  tree res = build_fold_addr_expr (base);
+  if (!is_gimple_ip_invariant (res))
+    return NULL_TREE;
+  return ipacp_value_safe_for_type (parm_type, res);
 }
 
 /* Determine whether JFUNC evaluates to single known polymorphic context, given
@@ -1840,6 +1960,11 @@ ipa_vr_intersect_with_arith_jfunc (vrange &vr,
     }
 
   tree operand = ipa_get_jf_pass_through_operand (jfunc);
+  if (!operand)
+    {
+      gcc_checking_assert (operation == POINTER_PLUS_EXPR);
+      return;
+    }
   range_op_handler handler (operation);
   if (!handler)
     return;
@@ -1914,6 +2039,7 @@ ipa_agg_value_from_jfunc (ipa_node_params *info, cgraph_node *node,
 
   if (item->offset < 0
       || item->jftype == IPA_JF_UNKNOWN
+      || item->jftype == IPA_JF_CONST_UNKNOWN_OFFSET
       || item->offset >= (HOST_WIDE_INT) UINT_MAX * BITS_PER_UNIT)
     return NULL_TREE;
 
@@ -1929,12 +2055,22 @@ ipa_agg_value_from_jfunc (ipa_node_params *info, cgraph_node *node,
     {
       if (item->jftype == IPA_JF_PASS_THROUGH)
 	value = info->known_csts[src_idx];
-      else if (ipcp_transformation *ts = ipcp_get_transformation_summary (node))
+      else
 	{
-	  ipa_argagg_value_list avl (ts);
-	  value = avl.get_value (src_idx,
-				 item->value.load_agg.offset / BITS_PER_UNIT,
-				 item->value.load_agg.by_ref);
+	  if (tree t = info->known_csts[src_idx])
+	    value = ipa_find_agg_cst_from_init (t, item->value.load_agg.offset,
+						item->value.load_agg.by_ref,
+						item->value.load_agg.type);
+	  if (!value)
+	    if (ipcp_transformation *ts
+		= ipcp_get_transformation_summary (node))
+	      {
+		ipa_argagg_value_list avl (ts);
+		value = avl.get_value (src_idx,
+				       item->value.load_agg.offset
+				       / BITS_PER_UNIT,
+				       item->value.load_agg.by_ref);
+	      }
 	}
     }
   else if (!info->lattices.is_empty ())
@@ -1951,23 +2087,72 @@ ipa_agg_value_from_jfunc (ipa_node_params *info, cgraph_node *node,
 
 	  value = lat->values->value;
 	}
-      else if (src_plats->aggs
-	       && !src_plats->aggs_bottom
-	       && !src_plats->aggs_contain_variable
-	       && src_plats->aggs_by_ref == item->value.load_agg.by_ref)
+      else
 	{
-	  struct ipcp_agg_lattice *aglat;
-
-	  for (aglat = src_plats->aggs; aglat; aglat = aglat->next)
+	  if (!src_plats->itself.bottom
+	      && !src_plats->itself.contains_variable
+	      && src_plats->itself.values)
 	    {
-	      if (aglat->offset > item->value.load_agg.offset)
-		break;
-
-	      if (aglat->offset == item->value.load_agg.offset)
+	      tree common = NULL_TREE;
+	      for (ipcp_value<tree> *v = src_plats->itself.values;
+		   v; v = v->next)
 		{
-		  if (aglat->is_single_const ())
-		    value = aglat->values->value;
-		  break;
+		  if (v->self_recursion_generated_p ())
+		    {
+		      common = NULL_TREE;
+		      break;
+		    }
+		  tree cst
+		    = ipa_find_agg_cst_from_init (v->value,
+						  item->value.load_agg.offset,
+						  item->value.load_agg.by_ref,
+						  item->value.load_agg.type);
+		  if (!cst
+		      || !useless_type_conversion_p (item->value.load_agg.type,
+						     TREE_TYPE (cst)))
+		    {
+		      common = NULL_TREE;
+		      break;
+		    }
+		  cst = ipa_get_jf_arith_result
+			  (item->value.load_agg.pass_through.operation, cst,
+			   item->value.load_agg.pass_through.operand,
+			   item->value.load_agg.pass_through.op_type);
+		  cst = ipacp_value_safe_for_type (item->type, cst);
+		  if (!cst)
+		    {
+		      common = NULL_TREE;
+		      break;
+		    }
+		  if (!common)
+		    common = cst;
+		  else if (!values_equal_for_ipcp_p (common, cst))
+		    {
+		      common = NULL_TREE;
+		      break;
+		    }
+		}
+	      if (common)
+		return common;
+	    }
+	  if (src_plats->aggs
+	      && !src_plats->aggs_bottom
+	      && !src_plats->aggs_contain_variable
+	      && src_plats->aggs_by_ref == item->value.load_agg.by_ref)
+	    {
+	      struct ipcp_agg_lattice *aglat;
+
+	      for (aglat = src_plats->aggs; aglat; aglat = aglat->next)
+		{
+		  if (aglat->offset > item->value.load_agg.offset)
+		    break;
+
+		  if (aglat->offset == item->value.load_agg.offset)
+		    {
+		      if (aglat->is_single_const ())
+			value = aglat->values->value;
+		      break;
+		    }
 		}
 	    }
 	}
@@ -1993,24 +2178,212 @@ ipa_agg_value_from_jfunc (ipa_node_params *info, cgraph_node *node,
   return ipacp_value_safe_for_type (item->type, cstval);
 }
 
+/* If ITEM, a jump function for an aggregate part, evaluates to an address
+   base constant (possibly with unknown offset), return its canonical base
+   ADDR_EXPR converted to ITEM->type, or NULL_TREE otherwise.  */
+
+static tree
+ipa_agg_base_value_from_jfunc (ipa_node_params *info, cgraph_node *node,
+			       const ipa_agg_jf_item *item)
+{
+  if (item->offset < 0
+      || item->jftype == IPA_JF_UNKNOWN
+      || item->offset >= (HOST_WIDE_INT) UINT_MAX * BITS_PER_UNIT
+      || !item->type
+      || !POINTER_TYPE_P (item->type))
+    return NULL_TREE;
+
+  tree val = NULL_TREE;
+  switch (item->jftype)
+    {
+    case IPA_JF_CONST_UNKNOWN_OFFSET:
+      val = item->value.constant_unknown_offset;
+      break;
+    case IPA_JF_CONST:
+      val = item->value.constant;
+      break;
+    case IPA_JF_PASS_THROUGH:
+      if (item->value.pass_through.operation != NOP_EXPR
+	  && item->value.pass_through.operation != POINTER_PLUS_EXPR)
+	return NULL_TREE;
+      else
+	{
+	  int src_idx = item->value.pass_through.formal_id;
+	  if (info->ipcp_orig_node)
+	    {
+	      if ((unsigned) src_idx < info->known_csts.length ())
+		val = info->known_csts[src_idx];
+	    }
+	  else if (!info->lattices.is_empty ()
+		   && src_idx < ipa_get_param_count (info))
+	    {
+	      ipcp_lattice<tree> *lat = ipa_get_scalar_lat (info, src_idx);
+	      if (lat->is_single_const ())
+		val = lat->values->value;
+	    }
+	}
+      break;
+    case IPA_JF_LOAD_AGG:
+      if (item->value.load_agg.pass_through.operation != NOP_EXPR
+	  && item->value.load_agg.pass_through.operation != POINTER_PLUS_EXPR)
+	return NULL_TREE;
+      else
+	{
+	  int src_idx = item->value.load_agg.pass_through.formal_id;
+	  if (info->ipcp_orig_node)
+	    {
+	      if ((unsigned) src_idx < info->known_csts.length ()
+		  && info->known_csts[src_idx])
+		val = ipa_find_agg_cst_from_init (info->known_csts[src_idx],
+						  item->value.load_agg.offset,
+						  item->value.load_agg.by_ref,
+						  item->value.load_agg.type);
+	      if (!val && (item->value.load_agg.offset % BITS_PER_UNIT) == 0)
+		if (ipcp_transformation *ts
+		    = ipcp_get_transformation_summary (node))
+		  {
+		    ipa_argagg_value_list avl (ts);
+		    val = avl.get_base_value (src_idx,
+					      item->value.load_agg.offset
+					      / BITS_PER_UNIT,
+					      item->value.load_agg.by_ref);
+		  }
+	    }
+	  else if (!info->lattices.is_empty ()
+		   && src_idx < ipa_get_param_count (info))
+	    {
+	      ipcp_param_lattices *src_plats
+		= ipa_get_parm_lattices (info, src_idx);
+	      if (!src_plats->itself.bottom
+		  && !src_plats->itself.contains_variable
+		  && src_plats->itself.values)
+		{
+		  tree common = NULL_TREE;
+		  for (ipcp_value<tree> *v = src_plats->itself.values;
+		       v; v = v->next)
+		    {
+		      if (v->self_recursion_generated_p ())
+			{
+			  common = NULL_TREE;
+			  break;
+			}
+		      tree cst = ipa_find_agg_cst_from_init
+			(v->value, item->value.load_agg.offset,
+			 item->value.load_agg.by_ref,
+			 item->value.load_agg.type);
+		      if (!cst)
+			{
+			  common = NULL_TREE;
+			  break;
+			}
+		      STRIP_NOPS (cst);
+		      if (TREE_CODE (cst) != ADDR_EXPR)
+			{
+			  common = NULL_TREE;
+			  break;
+			}
+		      poly_int64 off;
+		      tree b = get_addr_base_and_unit_offset
+			(TREE_OPERAND (cst, 0), &off);
+		      if (!b || (!CONSTANT_CLASS_P (b) && !DECL_P (b)))
+			{
+			  common = NULL_TREE;
+			  break;
+			}
+		      tree bcst = build_fold_addr_expr (b);
+		      if (!is_gimple_ip_invariant (bcst)
+			  || !(bcst = ipacp_value_safe_for_type (item->type,
+								 bcst)))
+			{
+			  common = NULL_TREE;
+			  break;
+			}
+		      if (!common)
+			common = bcst;
+		      else if (!values_equal_for_ipcp_p (common, bcst))
+			{
+			  common = NULL_TREE;
+			  break;
+			}
+		    }
+		  if (common)
+		    return common;
+		}
+	      if (src_plats->aggs
+		  && !src_plats->aggs_bottom
+		  && !src_plats->aggs_contain_variable
+		  && src_plats->aggs_by_ref == item->value.load_agg.by_ref)
+		for (ipcp_agg_lattice *aglat = src_plats->aggs;
+		     aglat; aglat = aglat->next)
+		  {
+		    if (aglat->offset > item->value.load_agg.offset)
+		      break;
+		    if (aglat->offset == item->value.load_agg.offset)
+		      {
+			if (aglat->is_single_const ())
+			  val = aglat->values->value;
+			break;
+		      }
+		  }
+	    }
+	}
+      break;
+    default:
+      return NULL_TREE;
+    }
+
+  if (!val)
+    return NULL_TREE;
+
+  STRIP_NOPS (val);
+  if (TREE_CODE (val) != ADDR_EXPR)
+    return NULL_TREE;
+
+  poly_int64 off;
+  tree base = get_addr_base_and_unit_offset (TREE_OPERAND (val, 0), &off);
+  if (!base || (!CONSTANT_CLASS_P (base) && !DECL_P (base)))
+    return NULL_TREE;
+
+  tree res = build_fold_addr_expr (base);
+  if (!is_gimple_ip_invariant (res))
+    return NULL_TREE;
+  return ipacp_value_safe_for_type (item->type, res);
+}
+
 /* Process all items in AGG_JFUNC relative to caller (or the node the original
   caller is inlined to) NODE which described by INFO and push the results to
-  RES as describing values passed in parameter DST_INDEX.  */
+  RES as describing values passed in parameter DST_INDEX.  If
+  ALLOW_UNKNOWN_OFFSET is true, also push base pointer values derived from
+  unknown-offset pointer pass-through items with the unknown_offset flag
+  set.  */
 
 void
 ipa_push_agg_values_from_jfunc (ipa_node_params *info, cgraph_node *node,
 				ipa_agg_jump_function *agg_jfunc,
 				unsigned dst_index,
-				vec<ipa_argagg_value> *res)
+				vec<ipa_argagg_value> *res,
+				bool allow_unknown_offset)
 {
   unsigned prev_unit_offset = 0;
   bool first = true;
 
   for (const ipa_agg_jf_item &item : agg_jfunc->items)
     {
+      bool unknown_off = false;
       tree value = ipa_agg_value_from_jfunc (info, node, &item);
+      if (!value && allow_unknown_offset)
+	{
+	  value = ipa_agg_base_value_from_jfunc (info, node, &item);
+	  unknown_off = true;
+	}
       if (!value)
 	continue;
+
+      /* Even when unknown_off is true, item.offset is the known non-negative
+	 field offset inside the aggregate (keeping iav.unit_offset strictly
+	 sorted), while unknown_offset flags the pointer value at that slot.  */
+      gcc_checking_assert (item.offset >= 0);
+      gcc_checking_assert (!unknown_off || POINTER_TYPE_P (TREE_TYPE (value)));
 
       ipa_argagg_value iav;
       iav.value = value;
@@ -2018,6 +2391,7 @@ ipa_push_agg_values_from_jfunc (ipa_node_params *info, cgraph_node *node,
       iav.index = dst_index;
       iav.by_ref = agg_jfunc->by_ref;
       iav.killed = 0;
+      iav.unknown_offset = unknown_off;
 
       gcc_assert (first
 		  || iav.unit_offset > prev_unit_offset);
@@ -2626,7 +3000,12 @@ propagate_bits_across_jump_function (cgraph_edge *cs, int idx,
 	 result of x & 0xff == 0xff, which gets computed during ccp1 pass
 	 and we store it in jump function during analysis stage.  */
 
-      if (!src_lats->bits_lattice.bottom_p ()
+      gcc_checking_assert (code == NOP_EXPR
+			   || TREE_CODE_CLASS (code) == tcc_unary
+			   || operand
+			   || code == POINTER_PLUS_EXPR);
+      if ((code == NOP_EXPR || TREE_CODE_CLASS (code) == tcc_unary || operand)
+	  && !src_lats->bits_lattice.bottom_p ()
 	  && !src_lats->bits_lattice.recipient_only_p ())
 	{
 	  if (!op_type)
@@ -2909,6 +3288,9 @@ propagate_aggregate_lattice (struct cgraph_edge *cs,
       return aglat->add_value (value, cs, NULL, 0);
     }
 
+  if (item->jftype == IPA_JF_CONST_UNKNOWN_OFFSET)
+    return aglat->set_contains_variable ();
+
   gcc_checking_assert (item->jftype == IPA_JF_PASS_THROUGH
 		       || item->jftype == IPA_JF_LOAD_AGG);
 
@@ -2932,9 +3314,51 @@ propagate_aggregate_lattice (struct cgraph_edge *cs,
 	  break;
 
       load_type = item->value.load_agg.type;
-      if (!src_aglat
-	  || src_aglat->offset > load_offset
-	  || src_aglat->size != tree_to_shwi (TYPE_SIZE (load_type))
+      if (!src_aglat || src_aglat->offset > load_offset)
+	{
+	  if (item->value.load_agg.by_ref
+	      && !src_plats->itself.bottom
+	      && !ipa_edge_within_scc (cs)
+	      && (ipcp_versionable_function_p (cs->caller)
+		  || src_plats->itself.is_single_const ()))
+	    {
+	      ret = false;
+	      for (ipcp_value<tree> *src_val = src_plats->itself.values;
+		   src_val;
+		   src_val = src_val->next)
+		{
+		  if (src_val->self_recursion_generated_p ())
+		    {
+		      ret |= aglat->set_contains_variable ();
+		      continue;
+		    }
+		  tree v = ipa_find_agg_cst_from_init (src_val->value,
+						       load_offset, true,
+						       load_type);
+		  if (v && useless_type_conversion_p (load_type,
+						      TREE_TYPE (v)))
+		    {
+		      v = ipa_get_jf_arith_result
+			    (item->value.load_agg.pass_through.operation, v,
+			     item->value.load_agg.pass_through.operand,
+			     item->value.load_agg.pass_through.op_type);
+		      v = ipacp_value_safe_for_type (item->type, v);
+		    }
+		  else
+		    v = NULL_TREE;
+		  if (v)
+		    ret |= aglat->add_value (v, cs, src_val, src_idx, -1);
+		  else
+		    ret |= aglat->set_contains_variable ();
+		}
+	      if (src_plats->itself.contains_variable
+		  || !src_plats->itself.values)
+		ret |= aglat->set_contains_variable ();
+	      return ret;
+	    }
+	  return aglat->set_contains_variable ();
+	}
+      if (src_aglat->size != tree_to_shwi (TYPE_SIZE (load_type))
 	  || src_plats->aggs_by_ref != item->value.load_agg.by_ref)
 	return aglat->set_contains_variable ();
 
@@ -3181,9 +3605,9 @@ ipa_get_indirect_edge_target_1 (struct cgraph_edge *ie,
 					    sii->offset,
 					    sii->by_ref);
 
-	  if (!t && sii->guaranteed_unmodified)
+	  if (!t)
 	    t = avs.get_value (param_index, sii->offset / BITS_PER_UNIT,
-			       sii->by_ref);
+			       sii->by_ref, !sii->guaranteed_unmodified);
 	}
       else if ((unsigned) param_index < known_csts.length ())
 	t = known_csts[param_index];
@@ -3278,8 +3702,14 @@ ipa_get_indirect_edge_target_1 (struct cgraph_edge *ie,
   vec <cgraph_node *>targets;
   bool final;
 
+  if (!opt_for_fn (ie->caller->decl, flag_devirtualize))
+    return NULL_TREE;
+  bool complete_hierarchy_p
+    = ((flag_wpa || flag_whole_program)
+       && opt_for_fn (ie->caller->decl, flag_complete_class_hierarchy));
   targets = possible_polymorphic_call_targets (pii->otr_type, pii->otr_token,
-					       context, &final);
+					       context, complete_hierarchy_p,
+					       &final);
   if (!final || targets.length () > 1)
     {
       struct cgraph_node *node;
@@ -3289,7 +3719,7 @@ ipa_get_indirect_edge_target_1 (struct cgraph_edge *ie,
 	  || ie->speculative || !ie->maybe_hot_p ())
 	return NULL;
       node = try_speculative_devirtualization (pii->otr_type, pii->otr_token,
-					       context);
+					       context, complete_hierarchy_p);
       if (node)
 	{
 	  *speculative = true;
@@ -3450,15 +3880,35 @@ good_cloning_opportunity_p (struct cgraph_node *node, sreal time_benefit,
   gcc_assert (count_sum.ipa () == count_sum);
   if (count_sum.quality () == AFDO)
     count_sum = count_sum.force_nonzero ();
+  if (!opt_for_fn (node->decl, flag_ipa_cp_clone))
+    {
+      if (dump_file && (dump_flags & TDF_DETAILS))
+	fprintf (dump_file,
+		 "     good_cloning_opportunity_p (time: %g, "
+		 "size: %i): Cloning is prohibited.\n",
+		 time_benefit.to_double (), size_cost);
+      return false;
+    }
+
+  /* Assume bodies don't make it into the final binary, so they have no real
+     size.  Special case them, as cloning them is always a good idea.  */
+  if (node->assume_function)
+    {
+      if (dump_file && (dump_flags & TDF_DETAILS))
+	fprintf (dump_file, "     good_cloning_opportunity_p: Always clone "
+			    "assume body functions.\n");
+      return true;
+    }
+
   if (time_benefit == 0
-      || !opt_for_fn (node->decl, flag_ipa_cp_clone)
       /* If there is no call which was executed in profiling or where
 	 profile is missing, we do not want to clone.  */
       || (!called_without_ipa_profile && !count_sum.nonzero_p ()))
     {
       if (dump_file && (dump_flags & TDF_DETAILS))
-	fprintf (dump_file, "     good_cloning_opportunity_p (time: %g, "
-		 "size: %i): Definitely not good or prohibited.\n",
+	fprintf (dump_file,
+		 "     good_cloning_opportunity_p (time: %g, "
+		 "size: %i): Definitely not good.\n",
 		 time_benefit.to_double (), size_cost);
       return false;
     }
@@ -3474,8 +3924,8 @@ good_cloning_opportunity_p (struct cgraph_node *node, sreal time_benefit,
   if (count_sum.nonzero_p ())
     {
       profile_count saved_time = count_sum * time_benefit;
-      sreal evaluation = saved_time.to_sreal_scale (profile_count::one ())
-			      / size_cost;
+      sreal evaluation = (saved_time.to_sreal_scale (profile_count::one ())
+                         / overall_scaled_runtime) / size_cost;
       evaluation = incorporate_penalties (node, info, evaluation);
 
       if (dump_file && (dump_flags & TDF_DETAILS))
@@ -3796,6 +4246,7 @@ estimate_local_effects (struct cgraph_node *node)
 	      avals.m_known_aggs[j].index = index;
 	      avals.m_known_aggs[j].by_ref = plats->aggs_by_ref;
 	      avals.m_known_aggs[j].killed = false;
+	      avals.m_known_aggs[j].unknown_offset = false;
 
 	      perform_estimation_of_a_value (node, &avals,
 					     removable_params_cost, 0, val);
@@ -4079,6 +4530,8 @@ static void
 ipcp_propagate_stage (class ipa_topo_info *topo)
 {
   struct cgraph_node *node;
+  sreal overall_runtime = 0;
+  overall_scaled_runtime = 0;
 
   if (dump_file)
     fprintf (dump_file, "\n Propagating constants:\n\n");
@@ -4100,15 +4553,34 @@ ipcp_propagate_stage (class ipa_topo_info *topo)
 	if (max_number_sweeps < num_sweeps)
 	  max_number_sweeps = num_sweeps;
       }
-    ipa_size_summary *s = ipa_size_summaries->get (node);
-    if (node->definition && !node->alias && s != NULL)
-      overall_size += s->self_size;
+
+    if (!node->alias)
+      {
+       ipa_size_summary *szs = ipa_size_summaries->get (node);
+       if (szs)
+         overall_size += szs->self_size;
+       ipa_fn_summary *fns = ipa_fn_summaries->get (node);
+       if (fns)
+         {
+           int shift = opt_for_fn (node->decl,
+                                   param_ipa_cp_profile_runtime_scaling);
+           sreal frt = fns->time;
+           overall_runtime += frt;
+           overall_scaled_runtime += frt.shift(-shift);
+         }
+      }
   }
 
   orig_overall_size = overall_size;
 
   if (dump_file)
-    fprintf (dump_file, "\noverall_size: %li\n", overall_size);
+    {
+      fprintf (dump_file, "\noverall_size: %li\n", overall_size);
+      fprintf (dump_file, "overall_runtime: %.2e\n",
+              overall_runtime.to_double ());
+      fprintf (dump_file, "overall_scaled_runtime: %.2e\n",
+              overall_scaled_runtime.to_double ());
+    }
 
   propagate_constants_topo (topo);
   if (flag_checking)
@@ -4142,7 +4614,7 @@ ipcp_discover_new_direct_edges (struct cgraph_node *node,
       bool speculative;
 
       next_ie = ie->next_callee;
-      ipa_argagg_value_list avs (aggvals);
+      ipa_argagg_value_list avs (aggvals, known_csts);
       target = ipa_get_indirect_edge_target_1 (ie, known_csts, known_contexts,
 					       avs, &speculative);
       if (target)
@@ -4815,7 +5287,7 @@ update_profiling_info (struct cgraph_node *orig_node,
 	 to global0adjusted or to local if we have partial training.  */
       if (opt_for_fn (orig_node->decl, flag_profile_partial_training))
 	orig_node->make_profile_local ();
-      if (new_sum.quality () == AFDO)
+      else if (new_sum.quality () == AFDO)
 	orig_node->make_profile_global0 (GUESSED_GLOBAL0_AFDO);
       else
 	orig_node->make_profile_global0 (GUESSED_GLOBAL0_ADJUSTED);
@@ -5609,6 +6081,7 @@ push_agg_values_for_index_from_edge (struct cgraph_edge *cs, int index,
 	  iav.index = index;
 	  iav.by_ref = jfunc->agg.by_ref;
 	  iav.killed = false;
+	  iav.unknown_offset = false;
 
 	  gcc_assert (first
 		      || iav.unit_offset > prev_unit_offset);
@@ -5803,6 +6276,44 @@ cgraph_edge_brings_all_agg_vals_for_node (struct cgraph_edge *cs,
   return avl.superset_of_p (existing);
 }
 
+/* Determine whether CS also brings all polymorphic contexts that NODE is
+   specialized for.  */
+
+static bool
+cgraph_edge_brings_all_contexts_for_node (struct cgraph_edge *cs,
+					  struct cgraph_node *node)
+{
+  ipa_node_params *dest_info = ipa_node_params_sum->get (node);
+  unsigned count = dest_info->known_contexts.length ();
+  if (!count)
+    return true;
+
+  ipa_node_params *caller_info = ipa_node_params_sum->get (cs->caller);
+  ipa_edge_args *args = ipa_edge_args_sum->get (cs);
+  for (unsigned i = 0; i < count; i++)
+    {
+      ipa_polymorphic_call_context ctx = dest_info->known_contexts[i];
+      if (ctx.useless_p ())
+	continue;
+
+      if (!args || i >= (unsigned) ipa_get_cs_argument_count (args))
+	return false;
+      ipa_jump_func *jump_func = ipa_get_ith_jump_func (args, i);
+      ipa_polymorphic_call_context edge_ctx
+	= ipa_context_from_jfunc (caller_info, cs, i, jump_func);
+      if (edge_ctx.useless_p ())
+	return false;
+      if (edge_ctx.equal_to (ctx))
+	continue;
+      /* Also accept a context that is more precise than the one NODE has been
+	 specialized for.  */
+      ctx.combine_with (edge_ctx);
+      if (!edge_ctx.equal_to (ctx))
+	return false;
+    }
+  return true;
+}
+
 /* Given an original NODE and a VAL for which we have already created a
    specialized clone, look whether there are incoming edges that still lead
    into the old node but now also bring the requested value and also conform to
@@ -5823,7 +6334,8 @@ perhaps_add_new_callers (cgraph_node *node, ipcp_value<valtype> *val)
 	{
 	  if (cgraph_edge_brings_value_p (cs, src, node, val)
 	      && cgraph_edge_brings_all_scalars_for_node (cs, val->spec_node)
-	      && cgraph_edge_brings_all_agg_vals_for_node (cs, val->spec_node))
+	      && cgraph_edge_brings_all_agg_vals_for_node (cs, val->spec_node)
+	      && cgraph_edge_brings_all_contexts_for_node (cs, val->spec_node))
 	    {
 	      if (dump_file)
 		fprintf (dump_file, " - adding an extra caller %s of %s\n",
@@ -6869,6 +7381,7 @@ ipa_cp_cc_finalize (void)
 {
   overall_size = 0;
   orig_overall_size = 0;
+  overall_scaled_runtime = 0;
   ipcp_free_transformation_sum ();
 }
 

@@ -9,7 +9,6 @@
  *   notice, this list of conditions and the following disclaimer.
  * * Redistributions in binary form must reproduce the above
  *   copyright notice, this list of conditions and the following disclaimer
- *   copyright notice, this list of conditions and the following disclaimer
  *   in the documentation and/or other materials provided with the
  *   distribution.
  * * Neither the name of the Symas Corporation nor the names of its
@@ -54,8 +53,11 @@
 
   class ast_op_t;
 
+  struct cbl_field_data_t;
+#include "semantic_token.h"
+
   struct coll_alphanat_t {
-    const char *alpha, *national; 
+    const char *alpha, *national;
   };
 
   struct label_pair_t {
@@ -69,7 +71,7 @@
       int token;
       cbl_refer_t *value;
   };
-  
+
 class locale_tgt_t {
   char user_system_default;
   std::vector<int> categories;
@@ -92,7 +94,7 @@ class locale_tgt_t {
     categories.push_back(token);
     return *this;
   }
-  
+
   bool is_default() const { return 0 < user_system_default; }
   char default_of() const {
     assert(categories.empty());
@@ -146,10 +148,10 @@ class locale_tgt_t {
     cbl_encoding_t encode_as() const {
       switch(prefix[0]) {
       case '\0':
-      case 'X': 
-      case 'Z': 
+      case 'X':
+      case 'Z':
         return current_encoding('A');
-      case 'N': 
+      case 'N':
         return current_encoding('N');
       default:
         dbgmsg("no such prefix '%s'", prefix);
@@ -336,7 +338,7 @@ class locale_tgt_t {
 %define api.location.type {cbl_loc_t}
 
 %{
-// yyssa never freed: 
+// yyssa never freed:
 // https://lists.nongnu.org/archive/html/help-bison/2021-01/msg00021.html
 #pragma GCC diagnostic ignored "-Wfree-nonheap-object"
 
@@ -398,10 +400,8 @@ class locale_tgt_t {
 			NAME
 			NAME88    "Level 88 NAME"
 			NUME      "Name"
-			NUMED     "NUMERIC-EDITED picture"
-			NUMED_CR  "NUMERIC-EDITED CR picture"
-			NUMED_DB  "NUMERIC-EDITED DB picture"
-%token  <number>        NINEDOT NINES NINEV PIC_P "PICTURE P symbol" ONES
+%token  <lex_picture>       PICTURE
+%token  <number>        NINES NINEV PIC_P "PICTURE P symbol" ONES
 %token  <string>        SPACES _EQ "EQUAL"
 %token  <literal>       LITERAL
 %token  <number>        END EOP
@@ -418,7 +418,7 @@ class locale_tgt_t {
 %token  <string>        PROCESS SECTION
 %token  <number>        STANDARD_ALPHABET "STANDARD ALPHABET"
 %token  <string>        SWITCH
-%token  <string>        UPSI 
+%token  <string>        UPSI
 %token  <number>        ZERO
 
                          /* environment names */
@@ -440,7 +440,7 @@ class locale_tgt_t {
 
 			/* tokens without semantic value */
                         /* CDF (COPY and >> defined here but used in cdf.y) */
-                        
+
 %token			// CDF Flag-02 operands
                         FLAG_02
                         MOVE_TO_SAME_NAME
@@ -460,10 +460,10 @@ class locale_tgt_t {
                         ZERO_LENGTH
 
                         // boolean operators
-			B_AND B_NOT B_OR 
+			B_AND B_NOT B_OR
                         B_SHIFT_L B_SHIFT_LC B_SHIFT_R B_SHIFT_RC
                         B_XOR
-                        
+
                         BASIS CBL CONSTANT COPY
 			DEFINED ENTER FEATURE INSERTT
 			LSUB "("
@@ -631,7 +631,7 @@ class locale_tgt_t {
 
 			PACKED_DECIMAL PADDING PAGE
 			PAGE_COUNTER "PAGE-COUNTER"
-			PF PH PI PIC PICTURE
+			PF PH PI PIC
 			PLUS PRESENT_VALUE PRINT_SWITCH
 			PROCEDURES PROCEED PROCESSING
 			PROGRAM_ID "PROGRAM-ID"
@@ -679,7 +679,7 @@ class locale_tgt_t {
 			TRY TURN TYPE TYPEDEF
 
 			ULENGTH UNBOUNDED UNIT UNITS UNIT_RECORD UNTIL
-			UP UPON UPOS UPPER_CASE USAGE USING 
+			UP UPON UPOS UPPER_CASE USAGE USING
 			USUBSTR USUPPLEMENTARY UTILITY UUID4 UVALID UWIDTH
 
 			VALIDATING VALUE VARIANCE VARYING VOLATILE
@@ -774,9 +774,9 @@ class locale_tgt_t {
 %type   <number>        true_false posneg eval_posneg
 %type   <number>        open_io alphabet_etc
 %type   <special_type>  device_name
-%type   <string>        numed  context_word ctx_name locale_spec selected_file
-%type   <char_class_locales> char_class_locales coll_alphanats 
-%type   <collating_name> coll_alphanat 
+%type   <string>        context_word ctx_name locale_spec selected_file
+%type   <char_class_locales> char_class_locales coll_alphanats
+%type   <collating_name> coll_alphanat
 %type   <literal>       namestr alphabet_lit program_as repo_as
 %type   <field>         perform_cond kind_of_name
 %type   <refer>         alloc_ret
@@ -814,7 +814,7 @@ class locale_tgt_t {
 %type   <file>          filename read_body write_body delete_body
 %type   <label>         delete_file_body
 %type   <error>         delete_error delete_except delete_excepts
-                                                
+
 %type   <file>		start_impl start_cond start_body
 %type   <rewrite_t>     rewrite_body
 %type   <min_max>       record_vary rec_contains from_to record_desc
@@ -833,7 +833,7 @@ class locale_tgt_t {
                         compute_expr
 
 %type   <accept_func>	accept_body
-%type   <refers>        subscript_exprs subscripts arg_list free_tgts 
+%type   <refers>        subscript_exprs subscripts arg_list free_tgts
 %type   <targets>       move_tgts set_tgts
 %type   <field>         search_varying
 %type   <field>         search_term search_terms
@@ -869,8 +869,8 @@ class locale_tgt_t {
 %type   <field>         intrinsic0
 %type   <number>        intrinsic_v intrinsic_I intrinsic_N intrinsic_X
 %type   <number>        intrinsic_I2 intrinsic_N2 intrinsic_X2
-%type   <number>        lopper_case 
-%type   <number>        return_body return_file trim_trailing 
+%type   <number>        lopper_case
+%type   <number>        return_body return_file trim_trailing
 %type   <field>         function_udf
 
 %type   <refer>         str_input str_size
@@ -942,7 +942,7 @@ class locale_tgt_t {
 %type   <data_category> init_categora init_category
 %type   <replacement>   init_by
 %type   <replacements>  init_bys init_replace
-%type   <refer>         init_data exit_with stop_status
+%type   <refer>         init_data exit_giving exit_with stop_status
 %type   <cce_type>      cce_expr cce_factor const_value
 %type   <prog_end>      end_program1
 %type   <substitution>  subst_input
@@ -964,7 +964,7 @@ class locale_tgt_t {
 %type	<opt_arith>	opt_arith_type
 %type	<module_type>	module_type
 
-%type   <nameloc>       repo_func_name                        
+%type   <nameloc>       repo_func_name
 %type   <namelocs>      repo_func_names literals
 %type   <tokens>        repo_intrinsics
 %type   <number>        repo_intrinsic
@@ -1007,6 +1007,7 @@ class locale_tgt_t {
     struct cbl_field_t *field;
     struct { bool tf; cbl_field_t *field; } bool_field;
     struct { int token; cbl_field_t *cond; } cond_field;
+           lex_picture_t lex_picture;
     struct cbl_refer_t *refer;
            ast_op_t *ast_op;
     struct rel_term_type { bool invert; cbl_refer_t *term; } rel_term_t;
@@ -1089,12 +1090,12 @@ class locale_tgt_t {
 
 %printer { fprintf(yyo, "%s", $$->field? name_of($$->field) : "[omitted]"); } alloc_ret
 %printer { fprintf(yyo, "clauses: 0x%04x", $$); } data_clauses
-                        
+
 %printer { fprintf(yyo, "%s{%u/%u} %c%s '%s' (%s)",
                         refer_type_str($$),
                         $$ && $$->field? $$->field->char_capacity() : 0,
                         $$ && $$->field? $$->field->data.capacity() : 0,
-                        $$ && $$->addr_of? '^' : ' ', 
+                        $$ && $$->addr_of? '^' : ' ',
                         $$? $$->name() : "<none>",
                         $$ && $$->field? $$->field->data.original()?
                                          $$->field->data.original() : "<nil>" : "",
@@ -1103,7 +1104,7 @@ class locale_tgt_t {
 %printer { fprintf(yyo, "%s{%u/%u} %s '%s' (%s)",
                         $$? cbl_field_type_str($$->type) : "<%empty>",
                         $$? $$->char_capacity() : 0,
-                        $$? $$->data.capacity() : 0, 
+                        $$? $$->data.capacity() : 0,
                         $$? name_of($$) : "",
                         $$? $$->data.original()?
                             $$->data.original() : "<nil>" : "",
@@ -1316,7 +1317,7 @@ class locale_tgt_t {
 			NATIONAL_EDITED
 			NATIONAL_OF
                         NATIVE NEGATIVE NESTED NEXT
-			NINEDOT NINES NINEV NO NOTE NO_CONDITION
+			NINES NINEV NO NOTE NO_CONDITION
 			NONNUMERIC NULLS NULLPTR NUMBER
                         NUME NUMED NUMED_CR NUMED_DB NUMERIC
                         NUMERIC_EDITED NUMSTR NUMVAL
@@ -1332,7 +1333,7 @@ class locale_tgt_t {
 			PAGE_COUNTER
                         PF PH PI PIC PICTURE PIC_P
                         PLUS POINTER POSITIVE PRESENT_VALUE PRINT_SWITCH
-                        PROCEDURE PROCEDURES PROCEED 
+                        PROCEDURE PROCEDURES PROCEED
                         PROGRAM_ID
 			PROGRAM_kw PROPERTY PROTOTYPE PSEUDOTEXT
 
@@ -1590,7 +1591,7 @@ class locale_tgt_t {
     tree_node *node = TREE_TYPE(cce);
     if( INTEGRAL_TYPE_P(node) ) {
                         return "integer";
-    } 
+    }
     return string_of (TREE_REAL_CST (cce));
   }
 
@@ -1623,7 +1624,7 @@ programs:       program
         |       programs end_program program
                 ;
                 /*
-                 * 10.6.2 Syntax rules 
+                 * 10.6.2 Syntax rules
                  * 4) The following restrictions apply to program prototypes,
                  *    function prototypes, and method prototypes:
                  *    a) The identification division shall not contain an
@@ -1676,7 +1677,7 @@ cobol_words1:	COBOL_WORDS EQUATE LITERAL[keyword] WITH LITERAL[name] {
 		    cdf_tokens.undefine(word.loc, word.name);
                   }
                 }
-	|	COBOL_WORDS SUBSTITUTE literal_pairs 
+	|	COBOL_WORDS SUBSTITUTE literal_pairs
 	|	COBOL_WORDS RESERVE literals[words]
                 {
                   const auto& words(*$words);
@@ -2080,14 +2081,14 @@ env_sections:   env_section
                 ;
 
 env_section:    INPUT_OUTPUT_SECT '.' {
-                  prototype_ok(@1, dspc_i_o_section_e); 
+                  prototype_ok(@1, dspc_i_o_section_e);
                 }
         |       INPUT_OUTPUT_SECT '.' io_sections {
-                  prototype_ok(@1, dspc_i_o_section_e); 
+                  prototype_ok(@1, dspc_i_o_section_e);
                 }
         |       INPUT_OUTPUT_SECT '.' selects {
-                  prototype_ok(@1, dspc_i_o_section_e); 
-                } /* IBM requires FILE CONTROL.  */ 
+                  prototype_ok(@1, dspc_i_o_section_e);
+                } /* IBM requires FILE CONTROL.  */
         |       CONFIGURATION_SECT '.'
         |       CONFIGURATION_SECT '.' config_paragraphs
         |       cdf
@@ -2363,7 +2364,7 @@ select_clauses: select_clause { $$.clauses = $1.clause; $$.file = $1.file; }
                       assert( 1 == $part.file->nkey );
                       $$.file->nkey = $part.file->nkey;
                       $$.file->keys = new cbl_file_key_t[1];
-                    } 
+                    }
                     $$.file->keys[0] = $part.file->keys[0];
                     break;
                   /* case password_clause_e: */
@@ -2445,21 +2446,21 @@ unique_key:     %empty          { $$ = true; }
 
                 /*
                  * IBM:  SELECT fd-name ASSIGN to filename
-                 * ISO:  SELECT fd-name ASSIGN to device USING data-item 
+                 * ISO:  SELECT fd-name ASSIGN to device USING data-item
                  * both: SELECT fd-name ASSIGN to literal
-                 * 
+                 *
                  * For ISO, device is implementation-defined. We use
                  * cbl_special_name_t, and whatever file is defined for it. The
                  * interpretation of data-item is likewise implemetation
                  * defined.  If both device and data-item are present, it seems
                  * logical to assign the device to the file described by the
                  * value of data-item.
-                 * 
+                 *
                  * For IBM, we interpret filename as a potential runtime
                  * environment variable. If libgcobol finds filename as an
                  * environment variable, the value of that variable is used as
                  * the filename, else filename itself is used verbatim.
-                 * 
+                 *
                  * If the argument to ASSIGN to is a literal, that exact name
                  * will be opened.  ASSIGN to literal cannot be used with USING.
                  */
@@ -2493,7 +2494,7 @@ assign_clause:  ASSIGN to selected_name[selected]  {
                   $$.file->filename = field_index(f);
                   if( $$.file->org == file_disorganized_e ) {
                     $$.file->org = file_sequential_e;
-                  } 
+                  }
                 }
         |       ASSIGN USING name {
                   $$.clause = assign_clause_e;
@@ -2577,7 +2578,7 @@ org_clause1:    org_is      SEQUENTIAL {
                   if( $1 ) error_msg(@2, "syntax error: invalid %<RECORD%>");
                   $$ = file_relative_e;
                 }
-        |       org_is      INDEXED    { 
+        |       org_is      INDEXED    {
                   if( $1 ) error_msg(@2, "syntax error: invalid %<RECORD%>");
                   $$ = file_indexed_e;
                 }
@@ -2683,10 +2684,10 @@ config_paragraph:
                     }
                   }
                 }
-        |       SOURCE_COMPUTER  '.' 
+        |       SOURCE_COMPUTER  '.'
         |       SOURCE_COMPUTER  '.' NAME '.'
         |       SOURCE_COMPUTER  '.' NAME with_debug '.'
-        |       OBJECT_COMPUTER  '.' 
+        |       OBJECT_COMPUTER  '.'
         |       OBJECT_COMPUTER  '.' NAME[computer] object_computer '.'
         |       REPOSITORY dot
         |       REPOSITORY dot repo_members '.'
@@ -2756,7 +2757,7 @@ repo_func:      FUNCTION repo_func_names[namelocs] INTRINSIC {
                     }
                     auto token = current.udf_in(nameloc.name);
                     if( !token ) {
-                      error_msg(nameloc.loc, 
+                      error_msg(nameloc.loc,
                                 "%s is not defined here as a user-defined function",
                                 nameloc.name);
                       continue;
@@ -2793,7 +2794,7 @@ repo_intrinsics:
                   $$->elems.push_back($repo_intrinsic);
                 }
                 ;
- 
+
 repo_intrinsic: ABS { $$ = ABS; }
         |       ACOS { $$ = ACOS; }
         |       ANNUITY { $$ = ANNUITY; }
@@ -3027,7 +3028,7 @@ coll_alphanat:  for alphanational is locale_phrase[locale] {
                                       locale_name);
                   }
                 }
-                ;             
+                ;
 
 locale_phrase:  NAME    { $$.name = $1;      $$.locale_type = '\0'; }
         |       LOCALE  { $$.name = nullptr; $$.locale_type = 'L'; }
@@ -3039,11 +3040,11 @@ special_names:  special_name
                 ;
 
 special_name:   dev_mnemonic {
-                  prototype_ok(@1, dspc_device_clause_e); 
+                  prototype_ok(@1, dspc_device_clause_e);
                 }
         |       ALPHABET NAME[name] is alphabet_name[abc]
                 {
-                  prototype_ok(@1, dspc_alphabet_name_clause_e);                     
+                  prototype_ok(@1, dspc_alphabet_name_clause_e);
                   if( !$abc ) YYERROR;
                   assert($abc); // already in symbol table
                   if( !namcpy(@name, $abc->name, $name) ) YYERROR;
@@ -3051,7 +3052,7 @@ special_name:   dev_mnemonic {
                 }
         |       ALPHABET NAME[name] for alphanational is alphabet_name[abc]
                 {
-                  prototype_ok(@1, dspc_alphabet_name_clause_e);                     
+                  prototype_ok(@1, dspc_alphabet_name_clause_e);
                   if( !$abc ) YYERROR;
                   assert($abc); // already in symbol table
                   if( !namcpy(@name, $abc->name, $name) ) YYERROR;
@@ -3069,7 +3070,7 @@ special_name:   dev_mnemonic {
                 }
         |       CLASS NAME is domains
                 {
-                  prototype_ok(@1, dspc_class_clause_e);                     
+                  prototype_ok(@1, dspc_class_clause_e);
                   struct cbl_field_t field = { FldClass, 0, {}, 0, $NAME };
                   if( !namcpy(@NAME, field.name, $2) ) YYERROR;
 
@@ -3086,9 +3087,9 @@ special_name:   dev_mnemonic {
                   if( p != domains.end() ) {
                     error_msg( @domains, "%qs has encoding %qs "
                                "but value %qs has encoding %qs",
-                               $NAME, 
+                               $NAME,
                                current_t::cbl_encoding_str(domains.front().encoding),
-                               p->first.name(), 
+                               p->first.name(),
                                current_t::cbl_encoding_str(p->encoding) );
                   }
                   std::copy(domains.begin(), domains.end(), domain);
@@ -3110,21 +3111,24 @@ special_name:   dev_mnemonic {
                 // symbol_currency_add (symbol, sign-string). 'symbol' is the
                 // character in the PICTURE string, and 'sign' is the substitution
                 // that gets made in memory.
-                  prototype_ok(@1, dspc_currency_sign_clause_e);                     
+                  prototype_ok(@1, dspc_currency_sign_clause_e);
                   if( ! string_of($lit) ) {
                     error_msg(@lit, "'%s' has embedded NUL", $lit.data);
                     YYERROR;
                   }
-                symbol_currency_add( $picture_sym, $lit.data );
+                  if( ! symbol_currency_add($picture_sym, $lit.data) ) {
+                    auto ch = $picture_sym[0];
+                    error_msg(@picture_sym, "invalid currency symbol: %qc", ch);
+                  }
                 }
         |       DECIMAL_POINT is COMMA
                 {
-                  prototype_ok(@1, dspc_decimal_point_is_comma_clause_e); 
+                  prototype_ok(@1, dspc_decimal_point_is_comma_clause_e);
                   symbol_decimal_point_set(',');
                 }
         |       LOCALE NAME is locale_spec[spec]
                 {
-                  prototype_ok(@1, dspc_locale_clause_e); 
+                  prototype_ok(@1, dspc_locale_clause_e);
                   cbl_locale_t locale($NAME, $spec);
                   if( locale.encoding == no_encoding_e ) {
                     error_msg(@NAME, "invalid iconv LOCALE name %qs", $spec);
@@ -3132,7 +3136,7 @@ special_name:   dev_mnemonic {
                   }
                   if( locale.encoding == UTF8_e ) {
                     cbl_unimplemented("UTF-8");
-                    YYERROR; 
+                    YYERROR;
                   }
                   if( ! current.locale_add(locale) ) {
                     error_msg(@NAME, "%qs already defined as LOCALE name", $NAME);
@@ -3140,11 +3144,11 @@ special_name:   dev_mnemonic {
                 }
                 ;
         |       upsi {
-                  prototype_ok(@1, dspc_switch_clause_e); 
+                  prototype_ok(@1, dspc_switch_clause_e);
                 }
         |       SYMBOLIC characters symbolic is_alphabet
                 {
-                  prototype_ok(@1, dspc_symbolic_characters_clause_e); 
+                  prototype_ok(@1, dspc_symbolic_characters_clause_e);
                   cbl_unimplemented("SYMBOLIC syntax");
                 }
                 ;
@@ -3224,12 +3228,12 @@ alphabet_name:  STANDARD_ALPHABET  { $$ = alphabet_add(@1, CP1252_e); }
         |       EBCDIC             { $$ = alphabet_add(@1, EBCDIC_e); }
         |       LOCALE locale_name[name]
                 {
-                  auto e = symbol_locale(PROGRAM, $name);                  
+                  auto e = symbol_locale(PROGRAM, $name);
                   if( !e ) {
                     dbgmsg("no such LOCALE yet %s", $name);
-                    cbl_locale_t locale($name); // locale is named but not defined 
-                    e = symbol_locale_add(PROGRAM, &locale); 
-                  } 
+                    cbl_locale_t locale($name); // locale is named but not defined
+                    e = symbol_locale_add(PROGRAM, &locale);
+                  }
                   cbl_alphabet_t alphabet( @name, symbol_index(e), $name);
                   $$ = alphabet_add(alphabet);
                 }
@@ -3523,28 +3527,32 @@ data_div:       %empty   { parser_division( data_div_e, NULL, 0, NULL ); }
         |       DATA_DIV { parser_division( data_div_e, NULL, 0, NULL ); }
         |       DATA_DIV {
                   current_division = data_div_e;
-                  parser_division( data_div_e, NULL, 0, NULL ); 
+                  parser_division( data_div_e, NULL, 0, NULL );
                 }
                 data_sections {
                   current_data_section = not_data_datasect_e;
                 }
                 ;
 
-data_sections:  data_section
-        |       data_sections data_section
+data_sections:  data_section {
+                  update_prior_invalid_field();
+                }
+        |       data_sections data_section {
+                  update_prior_invalid_field();
+                }
                 ;
 
 data_section:   FILE_SECT '.'
         |       FILE_SECT '.' {
-                  prototype_ok(@1, dspc_file_section_e); 
+                  prototype_ok(@1, dspc_file_section_e);
                   current_data_section_set(@1, file_datasect_e);
                 } file_descrs
         |       WORKING_STORAGE_SECT '.' {
-                  prototype_ok(@1, dspc_working_storage_section_e); 
+                  prototype_ok(@1, dspc_working_storage_section_e);
                   current_data_section_set(@1, working_storage_datasect_e);
                 } fields_maybe
         |       LOCAL_STORAGE_SECT '.' {
-                  prototype_ok(@1, dspc_local_storage_section_e); 
+                  prototype_ok(@1, dspc_local_storage_section_e);
                   current_data_section_set(@1, local_storage_datasect_e);
                 } fields_maybe
         |       LINKAGE_SECT '.' {
@@ -3552,7 +3560,7 @@ data_section:   FILE_SECT '.'
                   current_data_section_set(@1, linkage_datasect_e);
                 } fields_maybe
 	|	SCREEN SECTION '.' {
-                  prototype_ok(@1, dspc_screen_section_e); 
+                  prototype_ok(@1, dspc_screen_section_e);
 		  cbl_unimplemented("SCREEN SECTION");
 		}
                 ;
@@ -3663,7 +3671,7 @@ fd_clause:      record_desc
         |       fd_linage
                 {
                   cbl_unimplemented("LINAGE");
-                  
+
                 }
         |       fd_report {
                   cbl_unimplemented("REPORT WRITER");
@@ -3863,13 +3871,13 @@ depending:      %empty
 
 		/*
                  * All integers must be unsigned. All data-names must be
-                 * described as unsigned integer data items. 
-                 * 
+                 * described as unsigned integer data items.
+                 *
                  * data-name-5 , integer-8 The number of lines that can be
                  * written or spaced on this logical page. The area of the page
                  * that these lines represent is called the page body. The
                  * value must be greater than zero.
-                 * 
+                 *
                  * WITH FOOTING AT integer-9 or the value of the data item in
                  * data-name-6 specifies the first line number of the footing
                  * area within the page body. The footing line number must be
@@ -3895,7 +3903,7 @@ fd_linage:      LINAGE is num_value lines with_linage[with]
                   linage.footing = $with.footing;
                   linage.top     = $with.top;
                   linage.bottom  = $with.bottom;
-                } 
+                }
         ;
 with_linage:    %empty { $$ = linage_t(); }
         |       with_footings
@@ -4081,6 +4089,12 @@ level_name:     LEVEL ctx_name
                                          @ctx_name.first_line };
                   if( !namcpy(@ctx_name, field.name, $2) ) YYERROR;
 
+                  if( 0 == strcasecmp(field.name, "errno") ) {
+                      cbl_message(@ctx_name, ParErrno,
+                                  "%<errno%> does not refer to the C variable, "
+                                  "see posix-errno function");
+                  }
+
                   $$ = field_add(@$, &field);
                   if( !$$ ) {
                     YYERROR;
@@ -4102,7 +4116,7 @@ level_name:     LEVEL ctx_name
                     error_msg(@LEVEL, "LEVEL %d not supported", $LEVEL);
                     YYERROR;
                   }
-                  struct cbl_field_t field = { FldInvalid, 
+                  struct cbl_field_t field = { FldInvalid,
 		                               capacity_cast($LEVEL),
 		                               @LEVEL.first_line };
                   cbl_loc_t loc(@LEVEL);
@@ -4131,7 +4145,7 @@ level_constant: level_name CONSTANT is_global as {
                 }
         |       LEVEL78[level] NAME[name] VALUE is {
                   dialect_ok(@level, MfLevel78, "LEVEL 78");
-                  struct cbl_field_t field = { FldInvalid, 
+                  struct cbl_field_t field = { FldInvalid,
 		                               uint32_t($level),
 		                               @level.first_line };
                   namcpy(@name, field.name, $name);
@@ -4153,11 +4167,11 @@ const_value:    cce_expr
                   $$.s = nullptr;
                   set_real_from_capacity(@name, $name, &$$.r);
                 }
-        |       LENGTH      of name { 
+        |       LENGTH      of name {
                   $$.s = nullptr;
                   set_real_from_capacity(@name, $name, &$$.r);
                 }
-        |       LENGTH_OF   of name { 
+        |       LENGTH_OF   of name {
                   $$.s = nullptr;
                   set_real_from_capacity(@name, $name, &$$.r);
                 }
@@ -4270,7 +4284,7 @@ data_descr1:    level_name
                 }
         |       LEVEL88 NAME VALUE domains
                 {
-                  cbl_field_t field = { 
+                  cbl_field_t field = {
                     FldClass, 0, {}, 88, $NAME, @NAME.first_line};
                   cbl_domain_t *domain =
                     new cbl_domain_t[ domains.size() + 1];
@@ -4283,9 +4297,9 @@ data_descr1:    level_name
                   if( p != domains.end() ) {
                     error_msg( @domains, "%qs has encoding %qs "
                                "but value %qs has encoding %qs",
-                               $NAME, 
+                               $NAME,
                                current_t::cbl_encoding_str(domains.front().encoding),
-                               p->first.name(), 
+                               p->first.name(),
                                current_t::cbl_encoding_str(p->encoding) );
                   }
                   std::copy(domains.begin(), domains.end(), domain);
@@ -4304,10 +4318,10 @@ data_descr1:    level_name
                       enc != parent->codeset.encoding ) {
                     error_msg( @NAME, "%qs has encoding %qs "
                                "but values have encoding %qs",
-                               $NAME, 
+                               $NAME,
                                current_t::cbl_encoding_str(parent->codeset.encoding),
                                current_t::cbl_encoding_str(enc) );
-                  } 
+                  }
                 }
 
         |       name66[alias] RENAMES name[orig]
@@ -4452,7 +4466,9 @@ data_descr1:    level_name
                                 "NUMERIC DISPLAY or NUMERIC-EDITED, not %s",
                                 $field->name, cbl_field_type_str($field->type) );
                     }
-                    $field->data.picture = original_picture();
+                    if( ! $field->data.picture ) // began as numeric
+                      $field->data.picture = original_picture();
+                    gcc_assert($field->data.picture);
                   }
 
                   // SIGN clause valid only with "S" in picture
@@ -4483,6 +4499,10 @@ data_descr1:    level_name
 
                   // Set Packed-Decimal capacity
                   if( $field->type == FldPacked ) {
+                    if( ! ($data_clauses & picture_clause_e) ) {
+                      error_msg(@field, "%qs requires PICTURE clause",
+                                cbl_field_type_name($field->type));
+                    }
                     // COMP-6 is like COMP-3 but with no sign nybble.  The
                     // code in type_capacity assumes a sign nybble.
                     auto one_less = $field->has_attr(separate_e) ? 1 : 0;
@@ -4531,7 +4551,7 @@ data_descr1:    level_name
                   if( parent && $field->level == parent->level ) {
                     valid_redefine(@field, $field, parent); // calls yyerror
                   }
-                  
+
                   // verify VALUE for Numeric Edited
                   if( $field->type == FldNumericEdited ) {
                     if( !validate_numeric_edited ($field) ) {
@@ -4549,7 +4569,7 @@ data_descr1:    level_name
                         if( zero_value_e == cbl_figconst_of($field->data.original()) ) {
                           $field->blank_initial($field->char_capacity());
                         }
-                        $field->encode_numeric($field->data.original(), 
+                        $field->encode_numeric($field->data.original(),
                                                data_clause_locations[value_clause_e]);
                       }
                     }
@@ -4557,7 +4577,7 @@ data_descr1:    level_name
                     if( false && $field->data.initial ) {
                       free(const_cast<char*>($field->data.initial));
                       $field->data.initial = nullptr;
-                    }                      
+                    }
                   }
 
                   // Any field may become a group, so may have VALUE with no PICTURE
@@ -4619,10 +4639,8 @@ data_clauses:   data_clause
                       YYERROR;
                     }
                     if( parent->occurs.ntimes() > 0 ) {
-                      error_msg(@1, "%s cannot REDEFINE table %s",
-                               current_field()->name,
-                               parent->name);
-                      YYERROR;
+                      if( ! dialect_ok(@1, MfRedefinesTable,
+                                       "REDEFINE table") ) YYERROR;
                     }
                   }
                 data_clause_t clause = data_clause_t($1);
@@ -4809,7 +4827,7 @@ picture_clause: PIC signed PIC_P[fore] nines
                   assert($fore);
                   field->attr |= scaled_e;
                   field->data.rdigits = $fore;
-                  
+
                   if( ! field->reasonable_capacity() ) {
                     error_msg(@2, "%s limited to capacity of %d (would need %u)",
 			     field->name, MAX_FIXED_POINT_DIGITS, field->char_capacity());
@@ -4878,7 +4896,7 @@ picture_clause: PIC signed PIC_P[fore] nines
                     field->data.rdigits = $rdigits;
                   }
                   // data.initial has blanks for character-encoded data
-		  // data.capacity may reflect the binary size, if any. 
+		  // data.capacity may reflect the binary size, if any.
                   field->blank_initial(field->data.digits);
 
                   if( ! field->reasonable_capacity() ) {
@@ -4886,35 +4904,26 @@ picture_clause: PIC signed PIC_P[fore] nines
 			     field->name, MAX_FIXED_POINT_DIGITS, field->char_capacity());
                   }
                 }
-        |       PIC signed NINEDOT[left] nine[rdigits]
+
+                /* FldNumericEdited and FldAlphaEdited */
+        |       PICTURE
                 {
                   cbl_field_t *field = current_field();
-                  if( ! field->codeset.set() ) {
-                    error_msg(@$, "PICTURE inconsistent with encoding %s",
-                              cbl_alphabet_t::encoding_str(field->codeset.encoding));
-                  }
-
-                  uint32_t size = $left + $rdigits;
-
-                  if( !field_type_update(field, FldNumericEdited, @$) ) {
+                  const lex_picture_t& picture($1);
+                  field->codeset.set( picture.encoding );
+                  if( !field_type_update(field, picture.type, @PICTURE) ) {
+		    dbgmsg("new picture: %s", field_str(field));
                     YYERROR;
                   }
-                  ERROR_IF_CAPACITY(@PIC, field);
-                  field->attr |= $signed;
-                  if( $signed ) {
-                    gcc_assert(field->has_attr(blank_zero_e));
-                    error_msg(@signed, "%<S%> in PICTURE invalid with BLANK WHEN ZERO");
-                  }
-                  field->data.digits = size;
-                  field->set_capacity(++size);
-                  field->data.rdigits = $rdigits;
-                  field->blank_initial(size);
-
-                  if( ! field->reasonable_capacity() ) {
-                    error_msg(@2, "%s limited to capacity of %d (would need %u)",
-			     field->name, MAX_FIXED_POINT_DIGITS, field->char_capacity());
-                  }
-                } 
+                  field->set_attr(cbl_field_attr_t($PICTURE.attr));
+                  field->data.apply_picture(*picture.data);
+                  /* The following odd construction effectively multiplies the
+                     current capacity, which doesn't take stride() into
+                     account, by stride().  */
+                  field->set_capacity( field->data.capacity());
+                  field->blank_initial(field->data.capacity());
+                }
+        |       NO_CONDITION { YYERROR; }
 
         |       PIC alphanum_pic[nchar]
                 {
@@ -4948,65 +4957,6 @@ picture_clause: PIC signed PIC_P[fore] nines
                   field->set_initial(nchar, @nchar);
                 }
 
-        |       PIC numed[picture]
-                {
-                  cbl_field_t *field = current_field();
-                  if( ! field->codeset.set() ) {
-                    error_msg(@picture, "PICTURE inconsistent with encoding %s",
-                              cbl_alphabet_t::encoding_str(field->codeset.encoding));
-                  }
-                  if( !field_type_update(field, FldNumericEdited, @$) ) {
-                    YYERROR;
-                  }
-                  ERROR_IF_CAPACITY(@PIC, field);
-                  if( !is_numeric_edited($picture) ) {
-                    error_msg(@picture, "%s", numed_message);
-                    YYERROR;
-                  }
-                  field->data.picture = $picture;
-                  field->data.digits   =  digits_of_picture($picture, false);
-                  field->data.rdigits  = rdigits_of_picture($picture);
-                  if( is_picture_scaled($picture) ) field->attr |= scaled_e;
-                  field->set_signable();
-                  auto nchar = length_of_picture($picture);
-                  field->set_capacity(nchar);
-                  field->blank_initial(nchar);
-                }
-
-        |       PIC ALPHED[picture]
-                {
-                  cbl_field_t *field = current_field();
-                  ERROR_IF_CAPACITY(@PIC, field);
-                  // In case the lexer guesses wrong.
-                  cbl_field_type_t type = is_numeric_edited($picture)?
-                                          FldNumericEdited : FldAlphaEdited;
-                  if( !field_type_update(field, type, @$) ) {
-                    YYERROR;
-                  }
-                  field->data.picture = $picture;
-                  field->data.capacity(length_of_picture($picture));
-
-                  switch( type ) {
-                  case FldNumericEdited:
-                    field->data.digits   =  digits_of_picture($picture, false);
-                    field->data.rdigits  = rdigits_of_picture($picture);
-                    if( is_picture_scaled($picture) ) field->attr |= scaled_e;
-                    break;
-                  case FldAlphaEdited:
-                    if( ! field->data.is_alpha_edited() ) {
-                      error_msg(@picture, "invalid picture for Alphanumeric-edited");
-                      YYERROR;
-                    }
-                    break;
-                  default:
-                    gcc_unreachable();
-                  }
-                  if( ! field->codeset.set() ) {
-                    error_msg(@picture, "PICTURE inconsistent with encoding %s",
-                              cbl_alphabet_t::encoding_str(field->codeset.encoding));
-                  }
-                  field->set_initial(@picture);
-                }
 	|	PIC ones
                 ;
 ones:		ONES
@@ -5127,11 +5077,6 @@ count:          %empty           { $$ = 0; }
                 }
                 ;
 
-numed:          NUMED
-        |       NUMED_CR
-        |       NUMED_DB
-                ;
-
 usage_clause:   usage_clause1[type]
                 {
                   cbl_field_t *field = current_field();
@@ -5151,7 +5096,7 @@ usage_clause1:  usage BIT
                   if( proto_field.has_clause(picture_clause_e) ) {
                     error_msg(@comp, "USAGE is incompatible with PICTURE" );
                   }
-                  $$ = field_binary_usage( @comp, current_field(), 
+                  $$ = field_binary_usage( @comp, current_field(),
                                            $comp.type, $comp.capacity,
                                            signable );
                 }
@@ -5162,10 +5107,10 @@ usage_clause1:  usage BIT
                   if( proto_field.has_clause(picture_clause_e) && field->type == FldFloat ) {
                     error_msg(@comp, "USAGE is incompatible with PICTURE" );
                   }
-                  $$ = field_binary_usage( @comp, field, 
+                  $$ = field_binary_usage( @comp, field,
                                            $comp.type, $comp.capacity,
                                            $comp.signable );
-                } 
+                }
         |       usage DISPLAY         native {
                   auto field = current_field();
                   if( ! field->codeset.set() ) {
@@ -5210,7 +5155,7 @@ usage_clause1:  usage BIT
                     error_msg(@2, "USAGE NATIONAL conflicts with PICTURE");
                   }
                   $$ = FldDisplay;
-                } 
+                }
                 // We should enforce data/code pointers with a different type.
         |       usage POINTER
                 {
@@ -5278,9 +5223,9 @@ value_clause:   VALUE all LITERAL[lit] {
                 }
         |       VALUE all const_value[cce] {
 		  /*
-                   * cce has two parts: 
+                   * cce has two parts:
 		   * cce.r) Host binary value
-		   * cce.s) string value, if supplied as numeric literal 
+		   * cce.s) string value, if supplied as numeric literal
                    */
                   cbl_field_t *field = current_field();
                   if( $cce.s ) {
@@ -5456,7 +5401,7 @@ blank_zero_clause: BLANK when ZERO
                     } else {
                       assert(is_numeric(field));
                       error_msg(@$, "NUMERIC type cannot have BLANK WHEN ZERO");
-                    }                      
+                    }
                   }
                   field->set_attr(attr);
                 }
@@ -5621,7 +5566,7 @@ procedure_div:  %empty {
                 }
         |       PROCEDURE_DIV procedure_args[args] '.'  {
                   static const std::list<cbl_ffi_arg_t> empty;
-                  prototype_ok(@1, dspc_procedure_body_e); 
+                  prototype_ok(@1, dspc_procedure_body_e);
                   prototype_add( @2, $args? $args->elems : empty );
                   // if there is a prior incarnation, check, against that
                   auto L = cbl_label_of(symbol_at(PROGRAM));
@@ -5872,7 +5817,7 @@ statement:      error {
         |       unstring        { $$ =  UNSTRING; }
         |       write           { $$ =  WRITE; }
         |       xmlgenerate     { $$ =  XMLGENERATE; }
-        |       xmlparse        { $$ =  XMLPARSE; } 
+        |       xmlparse        { $$ =  XMLPARSE; }
                ;
 
 		/*
@@ -6115,11 +6060,11 @@ acceptable:     device_name
                       error_msg(@NAME, "no such special name '%s'", $NAME);
                       YYERROR;
 		    }
-                    if( ENV_NAME_e == *special_type ) { 
+                    if( ENV_NAME_e == *special_type ) {
                       error_msg(@NAME, "cannot ACCEPT FROM %qs", $NAME);
                       YYERROR;
                     }
-		    // Add the name now, as a convenience. 
+		    // Add the name now, as a convenience.
                     int token = 0;
                     switch(*special_type) {
                     case ARG_NUM_e:    token = ARGUMENT_NUMBER; break;
@@ -6143,21 +6088,21 @@ acceptable:     device_name
 		  assert($$);
                 }
         |       ENVIRONMENT_VALUE {
-		    // Add the name now, as a convenience. 
+		    // Add the name now, as a convenience.
 		    cbl_special_name_t special =
                       { ENVIRONMENT_VALUE, ENV_VALUE_e, "ENVIRONMENT-VALUE" };
 		    symbol_elem_t *e = symbol_special_add(PROGRAM, &special);
 		    $$ = cbl_special_name_of(e);
                 }
         |       ARGUMENT_NUMBER {
-		    // Add the name now, as a convenience. 
+		    // Add the name now, as a convenience.
 		    cbl_special_name_t special =
                       { ARGUMENT_NUMBER, ARG_NUM_e, "ARGUMENT-NUMBER" };
 		    symbol_elem_t *e = symbol_special_add(PROGRAM, &special);
 		    $$ = cbl_special_name_of(e);
                 }
         |       ARGUMENT_VALUE {
-		    // Add the name now, as a convenience. 
+		    // Add the name now, as a convenience.
 		    cbl_special_name_t special =
                       { ARGUMENT_VALUE, ARG_VALUE_e, "ARGUMENT-VALUE" };
 		    symbol_elem_t *e = symbol_special_add(PROGRAM, &special);
@@ -6188,7 +6133,7 @@ end_add:        %empty %prec ADD
 
 add_body:       sum TO rnames
                 {
-                  $$ = new arith_t(@sum, no_giving_e, $sum);
+                  $$ = new arith_t(@sum, no_giving_e, *$sum);
                   std::copy( rhs.begin(),
                              rhs.end(), back_inserter($$->tgts) );
                   $$->locs.tgts = @rnames;
@@ -6196,7 +6141,7 @@ add_body:       sum TO rnames
                 }
         |       sum TO num_operand[value] GIVING rnames
                 {
-                  $$ = new arith_t(@$, giving_e, $sum);
+                  $$ = new arith_t(@$, giving_e, *$sum);
                   $$->A.push_back(*$value);
                   std::copy( rhs.begin(),
                              rhs.end(), back_inserter($$->tgts) );
@@ -6205,7 +6150,7 @@ add_body:       sum TO rnames
                 }
         |       sum GIVING rnames
                 { // implicit TO
-                  $$ = new arith_t(@sum, giving_e, $sum);
+                  $$ = new arith_t(@sum, giving_e, *$sum);
                   std::copy( rhs.begin(),
                              rhs.end(), back_inserter($$->tgts) );
                   $$->locs.tgts = @rnames;
@@ -6213,9 +6158,26 @@ add_body:       sum TO rnames
                 }
         |       CORRESPONDING sum TO rnames
                 {
+                  bool valid = true;
+                  const auto& src = $sum->refers.front();
+                  const auto& tgt = rhs.front().refer;
+                  if( is_literal(src.field) ) {
+                    error_msg(src.loc, "syntax error, unexpected numeric literal");
+                    valid = false;
+                  } else if( src.field->type != FldGroup ) {
+                    error_msg(src.loc, "%s does not name a group", src.name());
+                    valid = false;
+                  }
+                  if( tgt.field->type != FldGroup ) {
+                    error_msg(tgt.loc, "%s does not name a group", tgt.name());
+                    valid = false;
+                  }
+                  if( !valid ) {
+                    rhs.clear();
+                    YYERROR;
+                  }
                   corresponding_fields_t pairs =
-                    corresponding_arith_fields( $sum->refers.front().field,
-                                                rhs.front().refer.field );
+                    corresponding_arith_fields( src.field, tgt.field );
                     if( pairs.empty() ) {
                       cbl_message( @$, ParNoCorrespondingW,
                                    "%s and %s have no corresponding fields",
@@ -6224,13 +6186,27 @@ add_body:       sum TO rnames
                     }
                   // First src/tgt elements are templates.
                   // Their subscripts apply to the correspondents.
-                  $$ = new arith_t(@sum, corresponding_e, $sum);
+                  $$ = new arith_t(@sum, corresponding_e, *$sum);
                   $$->tgts.push_front(rhs.front());
                   $$->locs.tgts = @rnames;
+                  if( !pairs.empty() ) {
+                    save_subscripts($$->A.front());
+                    save_subscripts($$->tgts.front().refer);
+                  }
                   // use arith_t functor to populate A and tgts
                   *$$ = std::for_each( pairs.begin(), pairs.end(), *$$ );
                   $$->A.pop_front();
                   $$->tgts.pop_front();
+                  if( 1 < $sum->size() ) {
+                    unsigned long n = $sum->size();
+                    error_msg(@sum, "ADD CORRESPONDING accepts only 1 sending operand, "
+                              "%lu provided", n);
+                  }
+                  if( 1 < rhs.size() ) {
+                    unsigned long n = rhs.size();
+                    error_msg(@rnames, "ADD CORRESPONDING accepts only 1 TO operand, "
+                              "%lu provided", n);
+                  }
                   rhs.clear();
                 }
                 ;
@@ -6270,10 +6246,11 @@ name88:		NAME88 {
                   name_queue.qualify(@1, $1);
 		  auto namelocs( name_queue.pop() );
 		  auto names( name_queue.namelist_of(namelocs) );
+                  auto inner = namelocs.back();
                   if( ($$ = field_find(@1, names)) == NULL ) {
                     if( procedure_div_e == current_division  ) {
 		      error_msg(namelocs.back().loc,
-				"DATA-ITEM '%s' not found", names.back() );
+				"DATA-ITEM %qs not found", inner.name );
                       YYERROR;
                     }
 		  }
@@ -6361,8 +6338,8 @@ compute_impl:   COMPUTE compute_body[body]
                                                         $body.tgts + $body.ntgt);
                   $body.ast_op->show(results); // always a good idea to show results
                   $body.ast_op->rpn_sanity_check();
-                  parser_compute( results, $body.ast_op->as_deque(), 
-                                  nullptr, nullptr, 
+                  parser_compute( results, $body.ast_op->as_deque(),
+                                  nullptr, nullptr,
                                   current.compute_label() );
                   $body.ast_op->reset();
                   current.declaratives_evaluate();
@@ -6373,7 +6350,7 @@ compute_cond:   COMPUTE compute_body[body] arith_errs[err]
                 {
                   std::vector<cbl_num_result_t> results($body.tgts,
                                                         $body.tgts + $body.ntgt);
-                  parser_compute( results, $body.ast_op->as_deque(), 
+                  parser_compute( results, $body.ast_op->as_deque(),
                                   $err.on_error, $err.not_error,
                                   current.compute_label() );
                   $body.ast_op->reset();
@@ -6396,6 +6373,20 @@ compute_expr:   _EQ expr {
                   if( $1[0] == 'E' ) { // lexer found EQUALS keyword
                     dialect_ok(@1, IbmEqualAssignE,
                                "EQUAL as assignment operator" );
+                  }
+                  bool valid = true;
+                  for( const auto& op : $expr->as_deque() ) {
+                    if( op.term.field && !is_numeric(op.term.field) ) {
+                      error_msg(op.term.loc, "%qs (%s) is not numeric",
+                                nice_name_of(op.term.field),
+                                cbl_field_type_name(op.term.field->type));
+                      valid = false;
+                    }
+                  }
+                  if( !valid ) {
+                    $expr->reset();
+                    rhs.clear();
+                    YYERROR;
                   }
                   current.compute_begin();
                   $$ = $expr;
@@ -6487,7 +6478,7 @@ disp_upon:    	device_name {
                       YYERROR;
 		    }
 		    // Add the name now, as a convenience.
-                    // These may come through as a NAME, depending on how scanned. 
+                    // These may come through as a NAME, depending on how scanned.
                     int token = 0;
                     switch(*special_type) {
                     case ARG_NUM_e:    token = ARGUMENT_NUMBER; break;
@@ -6508,21 +6499,21 @@ disp_upon:    	device_name {
 		  $$ = cbl_special_name_of(e);
                 }
         |       ARGUMENT_NUMBER {
-		    // Add the name now, as a convenience. 
+		    // Add the name now, as a convenience.
 		    cbl_special_name_t special =
                       { ARGUMENT_NUMBER, ARG_NUM_e, "ARGUMENT-NUMBER" };
 		    symbol_elem_t *e = symbol_special_add(PROGRAM, &special);
 		    $$ = cbl_special_name_of(e);
                 }
         |       ENVIRONMENT_NAME {
-		    // Add the name now, as a convenience. 
+		    // Add the name now, as a convenience.
 		    cbl_special_name_t special =
                       { ENVIRONMENT_NAME, ENV_NAME_e, "ENVIRONMENT-NAME" };
 		    symbol_elem_t *e = symbol_special_add(PROGRAM, &special);
 		    $$ = cbl_special_name_of(e);
                 }
         |       ENVIRONMENT_VALUE {
-		    // Add the name now, as a convenience. 
+		    // Add the name now, as a convenience.
 		    cbl_special_name_t special =
                       { ENVIRONMENT_VALUE, ENV_VALUE_e, "ENVIRONMENT-VALUE" };
 		    symbol_elem_t *e = symbol_special_add(PROGRAM, &special);
@@ -6699,6 +6690,18 @@ end_program1:   END_PROGRAM  namestr[name]
                   $$.token = END_FUNCTION;
                   $$.name = $name;
                 }
+        |       END_FUNCTION FUNCTION_UDF[name]
+                {
+                  $$.loc = @name;
+                  $$.token = END_FUNCTION;
+                  $$.name = literal_of(cbl_label_of(symbol_at($name))->name);
+                }
+        |       END_FUNCTION FUNCTION_UDF_0[name]
+                {
+                  $$.loc = @name;
+                  $$.token = END_FUNCTION;
+                  $$.name = literal_of(cbl_label_of(symbol_at($name))->name);
+                }
 	|	END_PROGRAM  '.' // error
                 {
                   $$.loc = @1;
@@ -6776,6 +6779,7 @@ exit_with:      %empty
                 }
                 ;
 exit_what:      PROGRAM_kw                  { parser_exit_program(); }
+        |       PROGRAM_kw exit_giving      { parser_exit(*$2); }
         |       PROGRAM_kw exit_raising[ec] { parser_exit_program(); }
 	|	SECTION			    { parser_exit_section(); }
 	|	PARAGRAPH		    { parser_exit_paragraph(); }
@@ -6788,7 +6792,11 @@ exit_what:      PROGRAM_kw                  { parser_exit_program(); }
                   parser_exit_perform(&perform_current()->tgt, $1);
                 }
                 ;
-
+exit_giving:    retgiv num_value { $$ = $num_value; }
+                ;
+retgiv:         GIVING
+        |       RETURNING
+                ;
 exit_raising:   RAISING EXCEPTION EXCEPTION_NAME[ec]
 		{
 		  $$ = $ec;
@@ -6849,13 +6857,13 @@ simple_cond:    kind_of_name
                   $$ = new_reference(new_temporary(FldConditional));
                   // symbol_find does not find FldClass symbols
                   struct symbol_elem_t *e = symbol_field(PROGRAM, 0, $domain);
-                  parser_setop($$->cond(), $1->field, is_op, cbl_field_of(e));
+                  parser_setop($$->cond(), *$1, is_op, cbl_field_of(e));
                 }
         |       cexpr NOT CLASS_NAME[domain] {
                   $$ = new_reference(new_temporary(FldConditional));
                   // symbol_find does not find FldClass symbols
                   struct symbol_elem_t *e = symbol_field(PROGRAM, 0, $domain);
-                  parser_setop($$->cond(), $1->field, is_op, cbl_field_of(e));
+                  parser_setop($$->cond(), *$1, is_op, cbl_field_of(e));
                   parser_logop($$->cond(), NULL, not_op, $$->cond());
                 }
         |       cexpr is OMITTED
@@ -6878,10 +6886,7 @@ simple_cond:    kind_of_name
                   $$ = new_reference(new_temporary(FldConditional));
                   relop_t op = static_cast<relop_t>($op);
                   cbl_field_t *zero = constant_of(constant_index(ZERO));
-                  if( $1->field->type == FldPointer ) {
-                    error_msg(@cexpr, "cannot compare %qs (%s) to zero",
-                              nice_name_of($1->field),
-                              cbl_field_type_name($1->field->type));
+                  if( !valid_sign_condition(@cexpr, *$cexpr) ) {
                     YYERROR;
                   }
                   ast_relop(@$, $$->cond(), *$1, op, zero);
@@ -6906,7 +6911,12 @@ kind_of_name:   cexpr might_be variable_type
                   enum classify_t type = classify_of($3);
                   assert(type != ClassInvalidType );
 
-                  parser_classify( $$, *$1, type );
+                  auto operand = $1;
+                  if( !valid_class_condition(@1, *operand, type) ) {
+                    YYERROR;
+                  }
+
+                  parser_classify( $$, *operand, type );
                   if( $2 == NOT ) {
                     parser_logop($$, NULL, not_op, $$);
                   }
@@ -7145,7 +7155,10 @@ value:          value POW factor
                   $$ = &$1->push_op('^', *$3);
                 }
         |       '-' value[operand]  %prec NEG { $$ = &$operand->push_op('!'); }
-        |       '+' factor          %prec NEG { $$ = $2;}
+        |       '+' factor          %prec NEG {
+                  $$ = $2;
+                  $$->mark_arithmetic_expression();
+                }
         |       factor
                 ;
 
@@ -7323,6 +7336,9 @@ eval_obj_col:    ANY {
 			     relop_str(op), ev.subject_count());
 		    YYERROR;
 		  }
+                  if( !valid_sign_condition(@1, *ev.subject_reference()) ) {
+                    YYERROR;
+                  }
 		  ev.decide(op, zero, false);
                 }
 	|	bool_expr {
@@ -7423,7 +7439,7 @@ eval_abbrs:	rel_term[a] {
 			     obj->name,	 3 + cbl_field_type_str(obj->type) );
 		  }
                   cbl_refer_t lhs( ev.subject() );
-                  // on pointer error, emit message and continue parsing 
+                  // on pointer error, emit message and continue parsing
                   valid_pointer_relop(@1, @1, @2, &lhs, relop_of($relop), $a.term);
 		  auto result = ev.compare(@$, relop, *$a.term);
 		  if( ! result ) YYERROR;
@@ -7460,7 +7476,7 @@ eval_abbr:	rel_term[a] {
 		  auto subj( ev.subject() );
 		  assert( subj );
                   cbl_refer_t lhs(subj);
-                  // on pointer error, emit message and continue parsing 
+                  // on pointer error, emit message and continue parsing
                   valid_pointer_relop(@1, @1, @1, &lhs, relop, $a.term);
 		  $$ = ev.compare(@$, relop, *$a.term);
 		  if( $a.invert ) {
@@ -7473,7 +7489,7 @@ eval_abbr:	rel_term[a] {
 		  ev.object_relop(relop);
 
                   cbl_refer_t lhs( ev.subject() );
-                  // on pointer error, emit message and continue parsing 
+                  // on pointer error, emit message and continue parsing
                   valid_pointer_relop(@1, @1, @2, &lhs, relop_of($relop), $a.term);
 		  $$ = ev.compare(@$, relop, *$a.term);
 		  if( $a.invert ) {
@@ -8075,7 +8091,10 @@ sum:                num_operand     { $$ = new refer_list_t($num_operand); }
                 ;
 
 num_operand:    scalar
-        |       signed_literal { $$ = new_reference($1); }
+        |       signed_literal {
+                  $$ = new_reference($1);
+                  $$->loc = @1;
+                }
         |       function_call
                 ;
 
@@ -8209,7 +8228,7 @@ section_kw:     SECTION
                      if( ! (0 <= sectno && sectno <= 99) ) {
                        cbl_message(@1, IbmSectionRangeE,
                                     "SECTION segment %qs must be 0-99", $1);
-		      } 
+		      }
                    }
 		  }
                }
@@ -8247,6 +8266,7 @@ stop_status:    status         { $$ = NULL; }
         |       status NUMSTR {
                   $$ = new_reference(new_literal(@2, $2.string, $2.radix));
                 }
+        |       OMITTED        { $$ = NULL; }
                 ;
 
 subscripts:     LPAREN subscript_exprs ')' {
@@ -8851,7 +8871,7 @@ end_subtract:   %empty %prec SUBTRACT
 
 subtract_body:  sum FROM rnames
                 {
-                  $$ = new arith_t(@sum, no_giving_e, $sum);
+                  $$ = new arith_t(@sum, no_giving_e, *$sum);
                   std::copy( rhs.begin(),
                              rhs.end(), back_inserter($$->tgts) );
                   $$->locs.tgts = @rnames;
@@ -8859,7 +8879,7 @@ subtract_body:  sum FROM rnames
                 }
         |       sum FROM num_operand[input] GIVING rnames
                 {
-                  $$ = new arith_t(@sum, giving_e, $sum);
+                  $$ = new arith_t(@sum, giving_e, *$sum);
                   $$->B.push_back(*$input);
                   $$->locs.B = @input;
                   std::copy( rhs.begin(),
@@ -8869,9 +8889,26 @@ subtract_body:  sum FROM rnames
                 }
         |       CORRESPONDING sum FROM rnames
                 {
+                  bool valid = true;
+                  const auto& src = $sum->refers.front();
+                  const auto& tgt = rhs.front().refer;
+                  if( is_literal(src.field) ) {
+                    error_msg(src.loc, "syntax error, unexpected numeric literal");
+                    valid = false;
+                  } else if( src.field->type != FldGroup ) {
+                    error_msg(src.loc, "%s does not name a group", src.name());
+                    valid = false;
+                  }
+                  if( tgt.field->type != FldGroup ) {
+                    error_msg(tgt.loc, "%s does not name a group", tgt.name());
+                    valid = false;
+                  }
+                  if( !valid ) {
+                    rhs.clear();
+                    YYERROR;
+                  }
                   corresponding_fields_t pairs =
-                    corresponding_arith_fields( $sum->refers.front().field,
-                                                rhs.front().refer.field );
+                    corresponding_arith_fields( src.field, tgt.field );
                     if( pairs.empty() ) {
                       cbl_message(@$, ParNoCorrespondingW,
                                   "%qs and %qs have no corresponding fields",
@@ -8880,9 +8917,13 @@ subtract_body:  sum FROM rnames
                     }
                   // First src/tgt elements are templates.
                   // Their subscripts apply to the correspondents.
-                  $$ = new arith_t(@sum, corresponding_e, $sum);
+                  $$ = new arith_t(@sum, corresponding_e, *$sum);
                   $$->tgts.push_front(rhs.front());
                   $$->locs.tgts = @rnames;
+                  if( !pairs.empty() ) {
+                    save_subscripts($$->A.front());
+                    save_subscripts($$->tgts.front().refer);
+                  }
                   // use arith_t functor to populate A and tgts
                   *$$ = std::for_each( pairs.begin(), pairs.end(), *$$ );
                   $$->A.pop_front();
@@ -9210,7 +9251,7 @@ write_body:     write_what[field] advance_when[when] advancing
                   statement_begin(@$, WRITE);
                   cbl_file_t *file = symbol_record_file($field);
                   if( !file ) {
-                    error_msg(@1, "no FD record found for %s", $field->name);
+                    error_msg(@1, "no FD record found for %qs", $field->name);
                     YYERROR;
                   }
                   $$ = file_write_args.init( file, $field, $when==AFTER, $advancing );
@@ -9221,12 +9262,15 @@ write_body:     write_what[field] advance_when[when] advancing
                   statement_begin(@$, WRITE);
                   cbl_file_t *file = symbol_record_file($field);
                   if( !file ) {
-                    error_msg(@1, "no FD record found for %s", $field->name);
+                    error_msg(@1, "no FD record found for %qs", $field->name);
                     YYERROR;
                   }
 		  cbl_refer_t lines;
+                  bool after = false;
                   switch(file->org) {
                   case file_sequential_e:
+                    after = true;
+                    lines.field = literally_zero;
                     break;
                   case file_line_sequential_e:
                     lines.field = literally_one;
@@ -9236,7 +9280,7 @@ write_body:     write_what[field] advance_when[when] advancing
                   case file_relative_e:
                     break;
                   }
-                  $$ = file_write_args.init( file, $field, false, &lines );
+                  $$ = file_write_args.init( file, $field, after, &lines );
                 }
                 ;
 write_what:     file_record FROM alpha_val[input]
@@ -9253,7 +9297,7 @@ file_record:    NAME
 		  auto names( name_queue.namelist_of(namelocs) );
 		  auto inner = namelocs.back();
                   if( ($$ = field_find(@1, names)) == NULL ) {
-                    error_msg(inner.loc, "no record name '%s'", inner.name);
+                    error_msg(inner.loc, "no record name %qs", inner.name);
                     YYERROR;
                   }
                 }
@@ -9281,8 +9325,8 @@ file_record:    NAME
                   if( ! e ) {
                     error_msg(@dev, "no FD selected for device %qs", dev->name);
                     YYERROR;
-                  } 
-                  $$ = cbl_field_of(symbol_at(cbl_file_of(e)->default_record)); 
+                  }
+                  $$ = cbl_field_of(symbol_at(cbl_file_of(e)->default_record));
                 }
                 ;
 advance_when:   BEFORE { $$ = BEFORE; }
@@ -9457,7 +9501,7 @@ delete_excepts:     delete_except[a] statements %prec DELETE
 delete_except:  EXCEPTION
                 {
                   auto xml_stmt = xml_statements.top();
-                  // The value of the pointer no longer matters, only NULL or not. 
+                  // The value of the pointer no longer matters, only NULL or not.
                   $$.on_error = $$.not_error = nullptr;
                   switch($1) {
                   case EXCEPTION:
@@ -9510,10 +9554,15 @@ rewrite1:       REWRITE rewrite_body end_rewrite {
 rewrite_body:   write_what record
                 {
                   statement_begin(@$, REWRITE);
-                  symbol_elem_t *e = symbol_file(PROGRAM, $1->name);
-                  file_rewrite_args.init(cbl_file_of(e), $1);
-                  $$.file = cbl_file_of(e);
-                  $$.buffer = $1;
+                  cbl_field_t *field = $write_what;
+                  cbl_file_t *file = symbol_record_file(field);
+                  if( !file ) {
+                    error_msg(@1, "no FD record found for %qs", field->name);
+                    YYERROR;
+                  }
+                  file_rewrite_args.init(file, field);
+                  $$.file = file;
+                  $$.buffer = field;
                 }
                 ;
 end_rewrite:    %empty %prec REWRITE
@@ -9605,7 +9654,7 @@ merge:          MERGE { statement_begin(@1, MERGE); }
                     out_proc = &$sort_output->tgt;
                   }
 
-                  parser_file_merge( $file, $sort_seq, keys, 
+                  parser_file_merge( $file, $sort_seq, keys,
                                      ninput, inputs,
                                      noutput, outputs,
                                      out_proc );
@@ -9751,9 +9800,7 @@ set:            SET set_tgts[tgts] TO set_operand[src]
                   statement_begin(@1, SET);
                   list<cbl_num_result_t>& tgts = $tgts->targets;
 
-                  for( auto p = tgts.begin(); p != tgts.end(); p++ ) {
-                    parser_add2( *p, *$src );
-                  }
+                  parser_adjust_indices(tgts, *$src, false);
                   delete $tgts;
                 }
         |       SET set_tgts[tgts] DOWN BY num_operand[src]
@@ -9761,9 +9808,7 @@ set:            SET set_tgts[tgts] TO set_operand[src]
                   statement_begin(@1, SET);
                   list<cbl_num_result_t>& tgts = $tgts->targets;
 
-                  for( auto p = tgts.begin(); p != tgts.end(); p++ ) {
-                    parser_subtract2( *p, *$src );
-                  }
+                  parser_adjust_indices(tgts, *$src, true);
                   delete $tgts;
                 }
         |       SET ENVIRONMENT envar TO alpha_val[scalar]
@@ -9913,7 +9958,18 @@ search_1_body:  name[table] search_varying[varying]
                   cbl_label_t *name = label_add( LblSearch,
                                                  label_name, @1.first_line );
 		  auto varying($varying);
-                  if( index == varying ) varying = NULL;
+                  // An associated VARYING index selects the search index.
+                  // Other VARYING items advance alongside the primary index.
+                  if( varying ) {
+                    const auto& indexes = $table->occurs.indexes;
+                    for( size_t i = 0; i < indexes.nfield; ++i ) {
+                      if( varying == cbl_field_of(symbol_at(indexes.fields[i])) ) {
+                        index = varying;
+                        varying = NULL;
+                        break;
+                      }
+                    }
+                  }
                   parser_lsearch_start( name, $table, index, varying );
                   search_alloc(name);
                 }
@@ -10098,7 +10154,7 @@ sort_file:      SORT _FILENAME[file] sort_keys  sort_dup    sort_seq
                   parser_file_sort( file,
                                     $sort_dup,
                                     $sort_seq,
-                                    keys, 
+                                    keys,
                                     ninput, inputs,
                                     noutput, outputs,
                                     in_proc, out_proc );
@@ -10265,12 +10321,23 @@ filenames:      filename { $$ = new file_list_t($1); }
                 ;
 filename:       NAME
                 {
-                  struct symbol_elem_t *e = symbol_file(PROGRAM, $1);
-                  if( !(e && e->type == SymFile) ) {
-                    error_msg(@NAME, "invalid file name");
+                  struct symbol_elem_t *e = symbol_file(PROGRAM, $NAME);
+                  if(  e ) {
+                    $$ = cbl_file_of(e);
+                  } else  {
+                    $$ = nullptr;
+                    name_queue.qualify(@NAME, $NAME);
+                    auto namelocs( name_queue.pop() );
+                    auto names( name_queue.namelist_of(namelocs) );
+                    cbl_field_t *field = field_find(@NAME, names);
+                    if( field ) {
+                      $$ = symbol_record_file(field);
+                    }
+                  }
+                  if( ! $$ ) {
+                    error_msg(@NAME, "invalid file name %qs", $NAME);
                     YYERROR;
                   }
-                  $$ = cbl_file_of(e);
                 }
         |       device_name[dev]
                 {
@@ -10279,9 +10346,9 @@ filename:       NAME
                   YYERROR;
                   auto e = symbol_file(PROGRAM, dev->name);
                   if( ! e ) {
-                    error_msg(@dev, "no FD selected for device '%s'", dev->name);
+                    error_msg(@dev, "no FD selected for device %qs", dev->name);
                     YYERROR;
-                  } 
+                  }
                   $$ = cbl_file_of(e);
                 }
                 ;
@@ -10358,7 +10425,7 @@ inspect:        INSPECT backward inspected TALLYING tallies
 			  // Make a copy of replace, because nice_name returns a static
 			  char *replace_name = xstrdup(nice_name_of(replace));
 			  error_msg(@match, "%qs, size %u NOT EQUAL %qs, size %u",
-				    nice_name_of(match), match->char_capacity(), 
+				    nice_name_of(match), match->char_capacity(),
 				    replace_name, replace->char_capacity());
 				    free(replace_name);
 			  YYERROR;
@@ -10422,7 +10489,7 @@ tallies:        { need_nume_set(); } tally
                  * intended.
                  */
 tally:          numeref[total] FOR tally_fors[fors]
-                { 
+                {
                   if( yydebug && !$total ) {
                     dbgmsg("tally: caution: missing summation field before FOR");
                   }
@@ -10752,6 +10819,7 @@ end_call:       %empty %prec CALL
 
 call_body:      ffi_name
                 { statement_begin(@1, CALL);
+                  $$.loc = @1;
                   $$.ffi_name = $ffi_name;
                   $$.using_params = NULL;
                   $$.ffi_returning = cbl_refer_t::empty();
@@ -10759,6 +10827,7 @@ call_body:      ffi_name
 
         |       ffi_name USING parameters
                 { statement_begin(@1, CALL);
+                  $$.loc = @1;
                   $$.ffi_name = $ffi_name;
                   $$.using_params = $parameters;
                   $$.ffi_returning = cbl_refer_t::empty();
@@ -10766,12 +10835,14 @@ call_body:      ffi_name
                 }
         |       ffi_name call_returning scalar[ret]
                 { statement_begin(@1, CALL);
+                  $$.loc = @1;
                   $$.ffi_name = $ffi_name;
                   $$.using_params = NULL;
                   $$.ffi_returning = $ret;
                 }
         |       ffi_name USING parameters call_returning scalar[ret]
                 { statement_begin(@1, CALL);
+                  $$.loc = @1;
                   $$.ffi_name = $ffi_name;
                   $$.using_params = $parameters;
                   $$.ffi_returning = $ret;
@@ -10857,8 +10928,10 @@ ffi_by_ref:     scalar_arg[refer]
         |       num_literal
                 {
                   cbl_message(@1, MfCallLiteral,
-                              "cannot pass %qs BY REFERENCE", $1->data.initial);
+                              "cannot pass %qs BY REFERENCE",
+                              $1->data.original());
                   cbl_refer_t *r = new_reference($1);
+                  r->loc = @1;
                   $$ = new cbl_ffi_arg_t(by_content_e, r);
                 }
         |       ADDRESS OF scalar_arg[refer]
@@ -10897,6 +10970,7 @@ ffi_by_val:     by_value_arg
                 {
                   const char *s = $1.s? $1.s : string_of($1.r);
                   auto r = new_reference(new_literal(@1, s));
+                  r->loc = @1;
                   $$ = new cbl_ffi_arg_t(by_value_e, r);
                 }
         |       ADDRESS OF scalar
@@ -11108,15 +11182,23 @@ string:         string_impl end_string
                 ;
 string_impl:    STRING_kw string_body[body]
                 {
-                  stringify($body.inputs, *$body.into.first, *$body.into.second);
+                  bool ok = stringify($body.inputs,
+                                      *$body.into.first, *$body.into.second);
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 string_cond:    STRING_kw string_body[body] on_overflows[over]
                 {
-                  stringify($body.inputs, *$body.into.first, *$body.into.second,
-                            $over.on_error, $over.not_error);
+                  bool ok = stringify($body.inputs,
+                                      *$body.into.first, *$body.into.second,
+                                      $over.on_error, $over.not_error);
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 end_string:     %empty %prec LITERAL
@@ -11126,8 +11208,25 @@ end_string:     %empty %prec LITERAL
 string_body:    str_delimiteds[inputs] str_into[into]
                 {
                   statement_begin(@$, STRING_kw);
+                  if( $into.first->is_refmod_reference() ) {
+                    dialect_ok($into.first->loc, IbmRefmod,
+                               "reference-modified target");
+                  }
                   $$.inputs = $inputs;
                   $$.into = $into;
+                  const cbl_field_t *field = $into.first->field;
+                  if( ! is_stringworthy(field, false) ) {
+                    error_msg(@into, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
+                  // 14.9.43.3 Syntax rules
+                  if( $into.first->is_refmod_reference() ) {
+                    error_msg(@into, "%qs must not be reference-modified",
+                              nice_name_of(field));
+                  }
+                  if( field->has_attr(ljust_e) || field->has_attr(rjust_e) ) {
+                    error_msg(@into, "%qs must not be JUSTIFIED",
+                              nice_name_of(field));
+                  }
                 }
                 ;
 
@@ -11153,11 +11252,19 @@ str_delimited:  str_input DELIMITED by str_size
                 {
                   $$.input = $str_input;
                   $$.delimiter = $str_size;
+                  const cbl_field_t *field = $1->field;
+                  if( ! is_stringworthy(field, true) ) {
+                    error_msg(@1, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
                 }
         |       str_input
                 {
                   $$.input = $str_input;
                   $$.delimiter = NULL;
+                  const cbl_field_t *field = $1->field;
+                  if( ! is_stringworthy(field, true) ) {
+                    error_msg(@1, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
                 }
                 ;
 
@@ -11254,21 +11361,30 @@ end_unstring:   %empty %prec UNSTRING
 
 unstring_impl:  UNSTRING unstring_body[body]
                 {
-                  unstringify( *$body.input, $body.delimited, $body.into );
+                  bool ok = unstringify( *$body.input, $body.delimited, $body.into );
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 unstring_cond:  UNSTRING unstring_body[body] on_overflows[over]
                 {
-                  unstringify( *$body.input, $body.delimited, $body.into,
-                               $over.on_error, $over.not_error );
+                  bool ok = unstringify( *$body.input, $body.delimited, $body.into,
+                                         $over.on_error, $over.not_error );
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 
 unstring_body:  unstring_src[src] uns_delimited INTO uns_into[into]
                 {
                   statement_begin(@$, UNSTRING);
+                  if( ! is_stringworthy($src->field, true) ) {
+                    error_msg(@src, "%qs must be USAGE DISPLAY", $src->name());
+                  }
                   $$.input = $src;
                   $$.delimited = $uns_delimited;
                   $$.into = $into;
@@ -11309,6 +11425,11 @@ uns_into:       uns_tgts %prec NAME
                 }
         |       uns_tgts                          TALLYING in scalar[tally]
                 {
+                  // 14.9.43.3 Syntax rules
+                  auto field = $tally->field;
+                  if( field->has_attr(scaled_e) ) {
+                    error_msg(@tally, "%qs must not be P-scaled", nice_name_of(field));
+                  }
                   $$ = new unstring_into_t($1, NULL, $tally);
                 }
         |       uns_tgts with POINTER scalar[ptr] TALLYING in scalar[tally]
@@ -11317,8 +11438,21 @@ uns_into:       uns_tgts %prec NAME
                 }
                 ;
 
-uns_tgts:       uns_tgt          { $$ = new unstring_tgt_list_t($1); }
-        |       uns_tgts uns_tgt { $$ = $1; $$->push_back($2); }
+uns_tgts:       uns_tgt {
+                  const cbl_field_t *field = $1->tgt->field;
+                  if( ! is_stringworthy(field, false) ) {
+                    error_msg(@1, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
+                  $$ = new unstring_tgt_list_t($1);
+                }
+        |       uns_tgts uns_tgt
+                {
+                  const cbl_field_t *field = $2->tgt->field;
+                  if( ! is_stringworthy(field, false) ) {
+                    error_msg(@2, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
+                  $$ = $1; $$->push_back($2);
+                }
                 ;
 uns_tgt:        scalar[tgt]
                 {
@@ -11515,7 +11649,12 @@ intrinsic:      function_udf
                   $$ = new_alphanumeric("CHAR");
                   if( ! intrinsic_call_1($$, CHAR, $r1, @r1)) YYERROR;
                 }
-                /* convert formulations: 
+        |       CHAR_NATIONAL  '(' cexpr[r1] ')' {
+                  location_set(@1);
+                  $$ = new_alphanumeric("CHAR_NATIONAL", current_encoding('N'));
+                  if( ! intrinsic_call_1($$, CHAR, $r1, @r1)) YYERROR;
+                }
+                /* convert formulations:
                  *  1. ANY to ALNUM HEX, or NAT HEX
                  *  2. HEX to BYTE
                  *  3. ALNUM to NAT, ALNUM HEX, or NAT HEX
@@ -11582,7 +11721,7 @@ intrinsic:      function_udf
                   parser_exception_file( $$, $filename );
                 }
 
-                /* FIND-STRING argument-1 argument-2 
+                /* FIND-STRING argument-1 argument-2
                  * [LAST] [[START AFTER] argument-3] [ANYCASE] */
         |       FIND_STRING '(' varg[r1] varg[r2] last start_after[after] anycase ')' {
                   location_set(@1);
@@ -11814,7 +11953,7 @@ intrinsic:      function_udf
                   YYERROR;
                 }
                 /*
-                 * TRIM (arg-1 arg-2a arg-2b) is the same as 
+                 * TRIM (arg-1 arg-2a arg-2b) is the same as
                  * TRIM (TRIM (arg-1 arg-2a) arg-2b).
                  */
         |       TRIM '(' cexpr[r1] trim_trailing[how] trim_expr[args2] ')'
@@ -11842,7 +11981,7 @@ intrinsic:      function_udf
                   std::vector<cbl_refer_t> args($args2->args.begin(),
                                                 $args2->args.end());
                   parser_trim($$, *$r1, $how, args);
-                }  
+                }
 
         |       USUBSTR '(' alpha_val[r1] cexpr[r2] cexpr[r3]  ')' {
                   location_set(@1);
@@ -11881,10 +12020,9 @@ intrinsic:      function_udf
 		    }
                   }
                   if( $1 == NUMVAL_F ) {
-		    if( is_literal($r1->field) && ! is_numeric($r1->field->type) ) {
-		      // The parameter might be literal, but could be "hello".
-                      auto input = $r1->field->data.initial;
-		      error_msg(@r1, "'%s' is not a numeric literal", input);
+		    if(    $r1->field->type != FldAlphanumeric
+			&& $r1->field->type != FldLiteralA ) {
+		      error_msg(@r1, "The parameter is not alphanumeric");
                     }
                   }
                   if( ! intrinsic_call_1($$, $1, $r1, @r1)) YYERROR;
@@ -12175,7 +12313,7 @@ trim_expr:      %empty {
                   $$ = new vargs_t;
                   std::copy_if( $vargs->args.begin(),
                                 $vargs->args.end(),
-                                std::back_inserter($$->args), 
+                                std::back_inserter($$->args),
                                 []( const auto& arg ) {
                      bool is_alpha =
                        arg.field->type == FldAlphanumeric ||
@@ -12254,7 +12392,7 @@ intrinsic0:     CURRENT_DATE {
         |       WHEN_COMPILED {
                   location_set(@1);
 		  // Returns YYYYMMDDhhmmssss-0500)
-                  $$ = new_alphanumeric("WHEN-COMPILED"); 
+                  $$ = new_alphanumeric("WHEN-COMPILED");
                   parser_intrinsic_call_0( $$, "__gg__when_compiled" );
                 }
                 ;
@@ -12262,7 +12400,7 @@ intrinsic0:     CURRENT_DATE {
 intrinsic_I:    BOOLEAN_OF_INTEGER     { $$ = BOOLEAN_OF_INTEGER;
 		  cbl_unimplemented("BOOLEAN-OF-INTEGER");
 		}
-        |       CHAR_NATIONAL          { $$ = CHAR_NATIONAL; }
+//        |       CHAR_NATIONAL          { $$ = CHAR_NATIONAL; }
         |       DATE_OF_INTEGER        { $$ = DATE_OF_INTEGER; }
         |       DAY_OF_INTEGER         { $$ = DAY_OF_INTEGER; }
         |       FACTORIAL              { $$ = FACTORIAL; }
@@ -12511,7 +12649,7 @@ user_default:   DEFAULT
                   case 'S':
                     error_msg(@1, "invalid syntax: SYSTEM-DEFAULT");
                     break;
-                  default: 
+                  default:
                     error_msg(@1, "invalid syntax: DEFAULT");
                     gcc_unreachable();
                   }
@@ -12694,7 +12832,7 @@ xmlgenerate:    xmlgen_impl end_xml {
                 }
                 ;
 xmlgen_impl:
-                XMLGENERATE xmlgen_body 
+                XMLGENERATE xmlgen_body
                 ;
 xmlgen_cond:    XMLGENERATE xmlgen_body[body] xmlexcepts[err]
                 ;
@@ -12713,13 +12851,13 @@ xmlgen_decl:    %empty { $$ = {}; }
         |                            with ATTRIBUTES { $$ = {false, true}; }
                 ;
 xmlgen_namespace:
-                %empty 
+                %empty
         |       NAMESPACE is name[id4] namespace_prefix
                 ;
 namespace_prefix:
-                %empty 
-        |       NAMESPACE_PREFIX is name[id5] 
-        |       NAMESPACE_PREFIX is LITERAL[id5] 
+                %empty
+        |       NAMESPACE_PREFIX is name[id5]
+        |       NAMESPACE_PREFIX is LITERAL[id5]
                 ;
 xmlgen_nameof:  %empty
         |       NAME of xmlgen_ids
@@ -12814,7 +12952,7 @@ xmlparse_body:  scalar xmlencoding xmlreturning xmlvalidating
                                     $xmlencoding,
                                     $xmlvalidating,
                                     $xmlreturning == NATIONAL,
-                                    $procs.from, 
+                                    $procs.from,
                                     $procs.to );
                 }
                 ;
@@ -12872,7 +13010,7 @@ xmlexcepts:     xmlexcept[a] statements %prec XMLPARSE
 xmlexcept:      EXCEPTION
                 {
                   auto xml_stmt = xml_statements.top();
-                  // The value of the pointer no longer matters, only NULL or not. 
+                  // The value of the pointer no longer matters, only NULL or not.
                   $$.on_error = $$.not_error = nullptr;
                   switch($1) {
                   case EXCEPTION:
@@ -12929,26 +13067,22 @@ cbl_ffi_arg_t::matches( const cbl_ffi_arg_t& that ) const {
   case by_reference_e:
     if( crv == by_reference_e ) {
       if( (formal->attr & mask) == (actual->attr & mask) ) {
-        if( capacity_ok(formal, actual) ) {
+        if( formal->data.capacity() == actual->data.capacity() ) {
           if( formal->type == actual->type ) { // captures USAGE except COMP-X
             return true;
           }
         }
-        else if (actual->attr & any_length_e)
+        else if (actual->attr & any_length_e || formal->attr & any_length_e)
           return true;
       }
     }
     // If actual is by reference, so must the formal be.
-    dbgmsg("%s:%d: failed, reference feature mismatch", __func__, __LINE__);
     return false;
     break;
   case by_content_e:
     break;
   case by_value_e:
-    if( crv != by_value_e ) {
-      dbgmsg("%s:%d: failed, actual %s not by value", __func__, __LINE__, actual->name);
-      return false;
-    }
+    if( crv != by_value_e ) return false;
     if( formal->type == FldPointer && that.refer.is_pointer() ) return true;
     break;
   }
@@ -12961,18 +13095,17 @@ cbl_ffi_arg_t::matches( const cbl_ffi_arg_t& that ) const {
     }
     // The actual parameter size must match.  If the caller is bigger, some
     // input may not reach the called.  If the called updates a smaller actual,
-    // it will write beyond the end of the By Content copy.  
+    // it will write beyond the end of the By Content copy.
     return actual->data.capacity() == formal->data.capacity()
         && actual->codeset.encoding == formal->codeset.encoding;
-  }          
-  dbgmsg("%s:%d: failed, for some reason", __func__, __LINE__);
+  }
   return false;
 }
 
 // Return the formal mismatched argument and its position.
 static const std::pair<cbl_ffi_arg_t *, size_t>
 bad_arg( const char name[],
-         size_t narg, const cbl_ffi_arg_t args[] ) 
+         size_t narg, const cbl_ffi_arg_t args[] )
 {
   static cbl_ffi_arg_t output;
   static const std::pair<cbl_ffi_arg_t *, size_t> ok(nullptr, 0);
@@ -12981,7 +13114,7 @@ bad_arg( const char name[],
   if( proto.second ) {
     const auto& formals = proto.first;
     auto earg = args + std::min(narg, formals.size());
-    auto p = std::mismatch( formals.begin(), formals.end(), args, earg, 
+    auto p = std::mismatch( formals.begin(), formals.end(), args, earg,
                             []( const cbl_ffi_arg_t& formal,
                                 const cbl_ffi_arg_t& actual ) {
                               return formal.matches(actual);
@@ -12997,7 +13130,7 @@ bad_arg( const char name[],
       return std::make_pair(&output, ord); // too many actuals
     }
     if( narg < formals.size() ) { // missing actuals might be optional
-      auto p = std::find_if( formals.begin() + narg, 
+      auto p = std::find_if( formals.begin() + narg,
                              formals.end(),
                              [] ( auto& arg ) {
                                return ! arg.optional;
@@ -13012,15 +13145,15 @@ bad_arg( const char name[],
     dbgmsg("%s: no prototype for %s", __func__, name);
   }
   return ok;
-}  
+}
 
 // Verify provided actual parameters against formals.
 static void
-verify_args( const YYLTYPE& loc, 
+verify_args( const YYLTYPE& loc,
              const char name[], size_t narg,
              const cbl_ffi_arg_t args[] ) {
   auto parg_pair = bad_arg(name, narg, args);
-  
+
   if( parg_pair.first ) {
     auto parg = parg_pair.first;
     auto ord =  parg_pair.second;
@@ -13034,14 +13167,16 @@ verify_args( const YYLTYPE& loc,
      */
     if( ord < narg ) {
       if( ord < formals.size() ) {
-        error_msg( loc, "parameter %zu %qs (%s, capacity %u, %s) "
-                   "invalid for %qs parameter %qs (%s, capacity %u, %s)",
+        error_msg( parg->refer.loc, "parameter %zu BY %s %qs (%s, capacity %u, %s) "
+                   "invalid for %qs parameter BY %s %qs (%s, capacity %u, %s)",
                    1 + ord,
+                   cbl_ffi_crv_str(parg->crv),
                    nice_name_of(parg->field()),
                     cbl_field_type_name(parg->field()->type),
                     parg->field()->data.capacity(),
                     parg->field()->attr & signable_e ? "signed" : "unsigned",
-                   name, 
+                   name,
+                   cbl_ffi_crv_str(formals[ord].crv),
                    nice_name_of(formals[ord].refer.field),
                    cbl_field_type_name(formals[ord].refer.field->type),
                    formals[ord].refer.field->data.capacity(),
@@ -13059,9 +13194,9 @@ verify_args( const YYLTYPE& loc,
                  "but only %zu were passed, "
                  "parameter %zu (%qs) is required",
                  name,
-                 formals.size(), narg, 1 + ord, 
+                 formals.size(), narg, 1 + ord,
                  nice_name_of(formals[ord].refer.field) );
-    } 
+    }
   }
 }
 
@@ -13099,17 +13234,17 @@ static bool
 possible_ec() {
   cbl_enabled_exceptions_t& enabled_exceptions( cdf_enabled_exceptions() );
   bool format_1 = current.declaratives.has_format_1();
-      
+
   bool enabled = 0xFF < (current.declaratives.status()
 			 &
 			 enabled_exceptions.status());
   bool epilog = enabled || format_1;
-  
+
   dbgmsg("%sEC handling for DCL %08x && EC %08x with %s Format 1",
-	 epilog? "" : "no ", 
+	 epilog? "" : "no ",
 	 current.declaratives.status(),
 	 enabled_exceptions.status(), format_1? "a" : "no");
-  
+
   return epilog;
 }
 
@@ -13120,13 +13255,11 @@ possible_ec() {
  */
 static void
 statement_epilog( int token ) {
-  cbl_enabled_exceptions_t& enabled_exceptions( cdf_enabled_exceptions() );
-  if( possible_ec() && token != CONTINUE ) { 
-    if( enabled_exceptions.size() ) {
-      current.declaratives_evaluate();
-    }
+  if( possible_ec() && token != CONTINUE ) {
+    current.declaratives_evaluate();
+  } else {
+    parser_check_fatal_exception();
   }
-  parser_check_fatal_exception();
 }
 
 static inline void
@@ -13176,7 +13309,7 @@ keyword_str( int token ) {
   case 256:     return "YYerror";
   case 257:     return "invalid token"; // YYUNDEF
   }
-  
+
   if( token < 256 ) {
     static char ascii[2];
     ascii[0] = token;
@@ -13231,7 +13364,7 @@ current_tokens_t::tokenset_t::find( const cbl_name_t name, bool include_intrinsi
    *  1. an intrinsic function name (OK if include_intrinsics)
    *  2. an ISO/GCC reserved word or context-sensitive word (OK)
    *  3. a token in our token list for convenience, such as _BINARY_INTEGER (bzzt)
-   */  
+   */
   cbl_name_t lname;
   std::transform(name, name + strlen(name) + 1, lname, ftolower);
   auto p = tokens.find(lname);
@@ -13245,9 +13378,33 @@ current_tokens_t::tokenset_t::find( const cbl_name_t name, bool include_intrinsi
   return token;
 }
 
+/*
+ * Search the token strings, possibly including intrinsic functions.  Normally
+ * we're not interested in CDF names, unless the CDF is active.
+ */
 int
-keyword_tok( const char * text, bool include_intrinsics ) {
-  return cdf_tokens.find(text, include_intrinsics);
+keyword_tok( const char * name, bool include_intrinsics ) {
+  static const std::vector<tok_name_t> cdf_words
+#include "words/cdf.h"
+  static const std::vector<tok_name_t> intrinsic_words
+#include "words/intrinsic.h"
+  static std::vector<tok_name_t> cdf_only;
+  if( cdf_only.empty() ) {
+    std::set_difference(
+        cdf_words.begin(), cdf_words.end(),
+        intrinsic_words.begin(), intrinsic_words.end(),
+        std::back_inserter(cdf_only)
+    );
+  }
+
+  std::array<char, 64> uname{};
+  std::transform(name, name + strlen(name) + 1, uname.begin(), ftoupper);
+
+  if( std::binary_search(cdf_only.begin(), cdf_only.end(), uname) ) {
+    return 0;
+  }
+
+  return cdf_tokens.find(name, include_intrinsics);
 }
 
 static inline size_t
@@ -13477,7 +13634,7 @@ label_add_once( cbl_label_type_t type, const char name[] ) {
 
   cbl_label_t label = { type, 0, 0 }; // no parent, line 0
   strcpy(label.name, name);
-  
+
   return symbol_label_add(PROGRAM, &label);
 }
 
@@ -13493,7 +13650,7 @@ label_add( enum cbl_label_type_t type, const char name[], int line ) {
 }
 
 // When a Section or Paragraph is defined, first see if a LblNone exists for
-// it.  If so, imbue it as now defined. Else create one.  
+// it.  If so, imbue it as now defined. Else create one.
 static cbl_label_t *
 label_instantiate( const cbl_loc_t& loc, size_t program,
                           cbl_label_type_t type, size_t section,
@@ -13510,11 +13667,11 @@ label_instantiate( const cbl_loc_t& loc, size_t program,
       if( para->type == LblNone ) {
         if( 0 == strcasecmp(para->name, name) ) {
           assert(para->parent);
-          auto sect = cbl_label_of(symbol_at(para->parent));            
+          auto sect = cbl_label_of(symbol_at(para->parent));
           if( 0 == strcasecmp(sect->name, current.section()->name) ) {
             // The current section has the same name as a prior one, and that
             // prior one was parsed without instantiating a forward reference
-            // that was attached to it.  So, use it.  
+            // that was attached to it.  So, use it.
             label = para;
             forwards.erase(isym);
             break;
@@ -13533,7 +13690,7 @@ label_instantiate( const cbl_loc_t& loc, size_t program,
 
   label = label_add(loc, type, name);
   dbgmsg("%s:%d: add %s", __func__, __LINE__, label->str());
-  
+
   return label;
 }
 
@@ -13597,14 +13754,14 @@ paragraph_reference( const cbl_loc_t& loc, const char name[], size_t section )
              (unsigned long)isym, (unsigned long)p->parent);
     }
   }
-  
+
   const char *para_name = p->name;
   const char *sect_name = section? cbl_label_of(symbol_at(section))->name : NULL;
-  
+
   match_proc::statement_compose( loc.first_line,
                                  current.program_section(),
                                  para_name, sect_name );
-                   
+
   procedure_reference_add(sect_name, p->name, yylineno, current.program_section());
 
   return p;
@@ -13760,16 +13917,16 @@ function_descr_t::init( int isym, bool prototype ) {
 static bool
 valid_pointer_relop( const cbl_loc_t& lloc,
                      const cbl_loc_t& oloc,
-                     const cbl_loc_t& rloc, 
+                     const cbl_loc_t& rloc,
                      cbl_refer_t *lhs, relop_t op, cbl_refer_t *rhs )
 {
   static const char reference[] = "ISO 2023, 8.8.4.2.16 Comparison of pointer operands";
-  
+
   if( lhs->is_pointer() || rhs->is_pointer() ) {
     dbgmsg( "comparing %s%s (%s) to %s%s (%s)",
-            lhs->addr_of? "addr of " : "", 
+            lhs->addr_of? "addr of " : "",
             nice_name_of(lhs->field), cbl_field_type_name(lhs->field->type),
-            rhs->addr_of? "addr of " : "", 
+            rhs->addr_of? "addr of " : "",
             nice_name_of(rhs->field), cbl_field_type_name(rhs->field->type) );
     if( lhs->is_pointer() ) {
       if( rhs->is_pointer() ) {
@@ -13785,12 +13942,12 @@ valid_pointer_relop( const cbl_loc_t& lloc,
         case eq_op:
         case ne_op:
           break;
-        } 
+        }
         return true; // end 2 pointers
       } else {
         // rhs not a pointer
         error_msg(rloc, "cannot compare %s%qs (%s) to non-pointer %qs (%s) [%s]",
-                  lhs->addr_of? "addr of " : "", 
+                  lhs->addr_of? "addr of " : "",
                   nice_name_of(lhs->field), cbl_field_type_name(lhs->field->type),
                   nice_name_of(rhs->field), cbl_field_type_name(rhs->field->type),
                   reference);
@@ -13800,7 +13957,7 @@ valid_pointer_relop( const cbl_loc_t& lloc,
       // lhs not a pointer
       error_msg(lloc, "cannot compare non-pointer %qs (%s) to %s%qs (%s) [%s]",
                 nice_name_of(lhs->field), cbl_field_type_name(lhs->field->type),
-                rhs->addr_of? "addr of " : "", 
+                rhs->addr_of? "addr of " : "",
                 nice_name_of(rhs->field), cbl_field_type_name(rhs->field->type),
                 reference);
       return false;
@@ -13812,13 +13969,13 @@ valid_pointer_relop( const cbl_loc_t& lloc,
 }
 
 arith_t::arith_t( const cbl_loc_t& loc,
-                  cbl_arith_format_t format, refer_list_t * refers )
-  : format(format), on_error(NULL), not_error(NULL)
+                  cbl_arith_format_t format, const refer_list_t& refers )
+  : format(format)
+  , A(refers.refers.begin(), refers.refers.end())
+  , on_error(NULL)
+  , not_error(NULL)
 {
-  std::copy( refers->refers.begin(), refers->refers.end(), back_inserter(A) );
-  refers->refers.clear();
   locs.A = loc;
-  delete refers;
 }
 
 cbl_key_t::cbl_key_t( sort_key_t that )
@@ -13833,11 +13990,11 @@ cbl_key_t::operator=( const sort_key_t& that ) {
   return *this;
 }
 
-ast_op_t::choose_intermediate_type& 
+ast_op_t::choose_intermediate_type&
 ast_op_t::choose_intermediate_type::select_highest( const rpn_t& rpn ) {
   const cbl_field_t *field = rpn.term.field;
 
-  if( field ) {  
+  if( field ) {
     if( ! is_numeric(field) ) { output = *field; return *this; }
     if( output.type == FldFloat ) return *this;
 
@@ -13849,7 +14006,7 @@ ast_op_t::choose_intermediate_type::select_highest( const rpn_t& rpn ) {
     this->operand = field;
     return *this;
   }
-  
+
   if( rpn.op == '*' ) {
     if( operand ) {
       output.data.digits += operand->data.digits;
@@ -13867,7 +14024,7 @@ bool
 ast_op_t:: op_ok( const cbl_loc_t& loc, char op, const ast_op_t *rhstack )
 {
   assert(rhstack);
-  
+
   const rpn_t& rpn(rhstack->top());
   const cbl_refer_t& rhs(rpn.term);
   gcc_assert( rhs.field || rpn.op );
@@ -13883,7 +14040,8 @@ ast_op_t:: op_ok( const cbl_loc_t& loc, char op, const ast_op_t *rhstack )
       }
     }
 
-    error_msg(loc, "%qs is not numeric", rhs.field->name);
+    error_msg(loc, "%qs (%s) is not numeric",
+              nice_name_of(rhs.field), cbl_field_type_name(rhs.field->type));
     return false;
   }
   return true;
@@ -13917,7 +14075,7 @@ ast_relop( const cbl_loc_t& loc, cbl_field_t *tgt,
 
 static void
 ast_add( arith_t *arith ) {
-  arith->numeric_ok();
+  if( !arith->numeric_ok(true) ) return;
   size_t nC = arith->tgts.size(), nA = arith->A.size();
   std::vector <cbl_num_result_t> C(nC);
   cbl_num_result_t *pC;
@@ -13935,7 +14093,7 @@ ast_add( arith_t *arith ) {
 
 static bool
 ast_subtract( arith_t *arith ) {
-  arith->numeric_ok();
+  if( !arith->numeric_ok(true) ) return false;
   size_t nC = arith->tgts.size(), nA = arith->A.size(), nB = arith->B.size();
   std::vector <cbl_refer_t> A(nA);
   std::vector <cbl_refer_t> B(nB);
@@ -13954,7 +14112,7 @@ ast_subtract( arith_t *arith ) {
 
 static bool
 ast_multiply( arith_t *arith ) {
-  arith->numeric_ok();
+  if( !arith->numeric_ok() ) return false;
   size_t nC = arith->tgts.size(), nA = arith->A.size(), nB = arith->B.size();
   std::vector <cbl_refer_t> A(nA);
   std::vector <cbl_refer_t> B(nB);
@@ -13973,7 +14131,7 @@ ast_multiply( arith_t *arith ) {
 
 static bool
 ast_divide( arith_t *arith ) {
-  arith->numeric_ok();
+  if( !arith->numeric_ok() ) return false;
   size_t nC = arith->tgts.size(), nA = arith->A.size(), nB = arith->B.size();
   std::vector <cbl_refer_t> A(nA);
   std::vector <cbl_refer_t> B(nB);
@@ -13983,7 +14141,6 @@ ast_divide( arith_t *arith ) {
   cbl_refer_t *pB = use_any(arith->B, B);
   cbl_num_result_t *pC = use_any(arith->tgts, C);
 
-  arith->numeric_ok();
   parser_divide( nC, pC, nA, pA, nB, pB, arith->remainder,
                  arith->on_error, arith->not_error );
 
@@ -14017,12 +14174,29 @@ struct stringify_src_t : public cbl_string_src_t {
   }
 };
 
-void
+static bool
+uniform_encoding( cbl_encoding_t encoding, const refer_list_t& inputs ) {
+  const auto& refers = inputs.refers;
+  return std::all_of( refers.begin(), refers.end(),
+                      [encoding]( const auto& refer ) {
+                        if( is_figconst(refer.field) ) return true;
+                        return refer.field->codeset.encoding == encoding;
+                      } );
+}
+
+bool
 stringify( refer_collection_t *inputs,
            const cbl_refer_t& into, const cbl_refer_t& pointer,
            cbl_label_t  *on_error,
            cbl_label_t *not_error )
 {
+  const auto& marked = inputs->lists;
+  bool ok = std::all_of( marked.begin(), marked.end(),
+                         [encoding = into.field->codeset.encoding]( const auto& inputs ) {
+                           return uniform_encoding(encoding, inputs);
+                         } );
+  if( ! ok ) return ok;
+
   if( inputs->lists.back().marker == NULL ) {
     inputs->lists.back().marker = cbl_refer_t::empty();
   }
@@ -14031,15 +14205,26 @@ stringify( refer_collection_t *inputs,
   std::vector <stringify_src_t> sources(inputs->lists.begin(), inputs->lists.end());
 
   parser_string( into, pointer, sources.size(), sources.data(), on_error, not_error );
+  return true;
 }
 
-void
+bool
 unstringify( const cbl_refer_t& src,
              refer_list_t *delimited,
              unstring_into_t * into,
              cbl_label_t  *on_error,
              cbl_label_t *not_error )
 {
+  const auto& refers = into->unstring_tgts;
+  bool ok = std::all_of( refers.begin(), refers.end(),
+                         [encoding = src.field->codeset.encoding]( const auto& elem ) {
+                           const cbl_refer_t *refer = elem.tgt;
+                           gcc_assert(refer != nullptr);
+                           if( is_figconst(refer->field) ) return true;
+                           return refer->field->codeset.encoding == encoding;
+                         } );
+  if( ! ok ) return ok;
+
   size_t ndelimited = delimited? delimited->size() : 0;
   cbl_refer_t *pdelimited = NULL;
   // cppcheck-suppress [variableScope] pdelimited points to delimiteds.data()
@@ -14065,6 +14250,7 @@ unstringify( const cbl_refer_t& src,
                    into->pointer, into->tally,
                    on_error, not_error );
   delete into;
+  return ok;
 }
 
 static const char *
@@ -14741,7 +14927,7 @@ dump_inspect_oper( const cbl_inspect_oper_t& op ) {
   dbgmsg("\t%s: " HOST_SIZE_T_PRINT_UNSIGNED
          " \"matches\", " HOST_SIZE_T_PRINT_UNSIGNED " \"replaces\"",
          bound_str(op.bound),
-         (fmt_size_t)op.matches.size(), 
+         (fmt_size_t)op.matches.size(),
          (fmt_size_t)op.replaces.size());
   std::for_each(op.matches.begin(), op.matches.end(), dump_inspect_match);
   std::for_each(op.replaces.begin(), op.replaces.end(), dump_inspect_replace);
@@ -14989,7 +15175,7 @@ literal_attr( const char prefix[] ) {
   case 1:
     switch(prefix[0]) {
     case 'B': return bool_encoded_e;
-    case 'N': 
+    case 'N':
     case 'U': return none_e; // nothing to say yet
     case 'X': return hex_encoded_e;
     case 'Z': return quoted_e;
@@ -15029,23 +15215,54 @@ cbl_field_t::value_str() const {
     return data.etc_type_str();
 }
 
+/*
+ * Default keyword adjustments for -dialect {mf,gnu}
+ */
+static void
+dialect_words_set( cbl_dialect_t dialect ) {
+  const static auto dialect_mf_gnu = cbl_dialect_t(dialect_mf_e | dialect_gnu_e);
+  static unsigned int done;
+
+  typedef bool (current_tokens_t::*wordop_func_t)(const cbl_loc_t& loc,
+                          const cbl_name_t keyword,
+                          const cbl_name_t alias);
+
+  struct wordop_t {
+    cbl_dialect_t dialect;
+    wordop_func_t op;
+    cbl_name_t keyword, alias;
+
+    bool match(cbl_dialect_t dialect) const { return this->dialect & dialect; }
+  };
+  const static std::vector<wordop_t> wordops {
+    wordop_t{ dialect_mf_gnu, &current_tokens_t::equate, "BINARY-DOUBLE", "BINARY-C-LONG" },
+    wordop_t{ dialect_gnu_e,  &current_tokens_t::substitute, "CONCAT", "CONCATENATE" },
+  };
+
+  if( dialect != (done & dialect) ) { // if any part of dialect not done
+    for( const auto& w : wordops ) {
+      if( w.match(dialect) ) {
+        (cdf_tokens.*w.op)(cbl_loc_t(), w.keyword, w.alias);
+      }
+    }
+  }
+  done |= dialect;
+}
+
 void
 cobol_dialect_set( cbl_dialect_t dialect ) {
   switch(dialect) {
-  case dialect_iso_e: 
+  case dialect_iso_e:
   case dialect_gcc_e:
     break;
   case dialect_ibm_e:
     cobol_gcobol_feature_set(feature_embiggen_e);
     break;
   case dialect_mf_e:
-    break;
   case dialect_gnu_e:
-    if( 0 == (cbl_dialects & dialect) ) { // first time
-      cdf_tokens.equate(cbl_loc_t(), "BINARY-DOUBLE", "BINARY-C-LONG");
-    }
+    dialect_words_set(dialect);
     break;
-  }    
+  }
   cbl_dialects |= dialect;
 }
 
@@ -15152,11 +15369,11 @@ static bool
 literal_subscripts_valid( cbl_loc_t loc, const cbl_refer_t& name ) {
   size_t isub;
 
-  // Report any out-of-bound subscript. 
+  // Report any out-of-bound subscript.
   const cbl_field_t *oob = literal_subscript_oob(name, isub);
   if( oob ) {
     std::string sep("");
-    std::string subscript_names = 
+    std::string subscript_names =
       std::accumulate( name.subscripts.begin(),
                        name.subscripts.end(),
                        std::string(),
@@ -15165,7 +15382,7 @@ literal_subscripts_valid( cbl_loc_t loc, const cbl_refer_t& name ) {
                          sep = " ";
                          return acc + nice_name_of(sub.field);
                        } );
-    
+
     const char *upper_phrase = "";
     if( ! oob->occurs.bounds.fixed_size() ) {
       static char ub[32] = "boo";
@@ -15297,7 +15514,7 @@ eval_subject_t::compare( int token ) {
 }
 
 cbl_field_t *
-eval_subject_t::compare( const cbl_loc_t& loc, 
+eval_subject_t::compare( const cbl_loc_t& loc,
                          relop_t op, const cbl_refer_t& object, bool deciding ) {
   auto subject(*pcol);
   if( compatible(object.field) ) {
@@ -15364,8 +15581,8 @@ eval_subject_t::compare( const cbl_refer_t& object,
 }
 
 /*
- * Define a binary field according to USAGE: attr, type, and capacity. 
- * Return type. 
+ * Define a binary field according to USAGE: attr, type, and capacity.
+ * Return type.
  * Do not set initial value; that is up to PICTURE and VALUE.
  */
 static cbl_field_type_t
@@ -15374,7 +15591,7 @@ field_binary_usage( cbl_loc_t loc, cbl_field_t *field,
                     bool signable )
 {
   bool infer = true;
-  
+
   // Some binary types have defined capacity;
   switch(type) {
     // COMPUTATIONAL and COMP-5 rely on PICTURE.
@@ -15391,7 +15608,7 @@ field_binary_usage( cbl_loc_t loc, cbl_field_t *field,
     if( field->data.capacity() > 0 ) { // PICTURE before USAGE
       infer = false;
       auto true_capacity = field->data.capacity();
-      
+
       switch( field->type ) {
       case FldAlphanumeric:   // PIC X COMP-5 or COMP-X
         assert( field->data.digits == 0 );

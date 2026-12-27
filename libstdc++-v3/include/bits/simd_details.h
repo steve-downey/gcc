@@ -422,12 +422,14 @@ namespace simd
   // math_errhandling may expand to an extern symbol, in which case we must assume fp exceptions
   // need to be considered. A conforming C library must define math_errhandling, but in case it
   // isn't defined we simply use the fallback.
+  // The macro is used as default template argument (rather than in a requires-clause) so that a
+  // non-constant math_errhandling is a substitution failure in the immediate context instead of a
+  // hard error at the point of definition.
 #ifdef math_errhandling
-  template <int = 0>
-    requires requires { typename bool_constant<0 != (math_errhandling & MATH_ERREXCEPT)>; }
+  template <int _ErrHandling = math_errhandling>
     consteval bool
     __handle_fpexcept_impl(int)
-    { return 0 != (math_errhandling & MATH_ERREXCEPT); }
+    { return 0 != (_ErrHandling & MATH_ERREXCEPT); }
 #endif
 
   // Fallback if math_errhandling doesn't work: implement correct exception behavior.
@@ -530,8 +532,13 @@ namespace simd
 
 	// C Annex G defines the behavior of complex<T> where T is IEC60559 floating-point. If
 	// __STDC_IEC_60559_COMPLEX__ is defined then Annex G is implemented - and simd<complex>
-	// will do so as well. However, Clang never defines the macro.
-#if defined __STDC_IEC_60559_COMPLEX__ || defined __STDC_IEC_559_COMPLEX__ || defined _GLIBCXX_CLANG
+	// will do so as well. However, __STDC_IEC_60559_COMPLEX__ is defined (if at all)
+	// by the C library and will typically be absent on non-glibc targets.
+	// GCC nevertheless implements Annex G and std::complex relies on it; the compiler
+	// emits __GCC_IEC_559_COMPLEX with value > 0 where it is enabled/valid.
+	// Clang is flagged to support it unconditionally.
+#if defined __STDC_IEC_60559_COMPLEX__ || defined __STDC_IEC_559_COMPLEX__ \
+      || (defined __GCC_IEC_559_COMPLEX && __GCC_IEC_559_COMPLEX > 0) || defined _GLIBCXX_CLANG
 	  + (1 << 10)
 #endif
 #if __SUPPORT_SNAN__
@@ -1316,7 +1323,9 @@ namespace simd
       static_assert(is_arithmetic_v<_From>);
       if constexpr (!__value_preserving_convertible_to<_From, _To>)
 	{
-	  using _Up = typename __make_unsigned<_From>::__type;
+	  using _Up = typename __conditional_t<integral<_From>,
+					       make_unsigned<_From>,
+					       type_identity<_From>>::type;
 	  if (static_cast<_Up>(static_cast<_To>(__x)) != static_cast<_Up>(__x))
 	    __glibcxx_on_bad_value_preserving_cast();
 	  else if constexpr (is_signed_v<_From> && is_unsigned_v<_To>)

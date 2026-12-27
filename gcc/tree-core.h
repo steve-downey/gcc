@@ -1,4 +1,4 @@
-/* Core data structures for the 'tree' type.
+/* Core data structures for the 'tree' type.  -*- C++ -*-
    Copyright (C) 1989-2026 Free Software Foundation, Inc.
 
 This file is part of GCC.
@@ -20,6 +20,7 @@ along with GCC; see the file COPYING3.  If not see
 #ifndef GCC_TREE_CORE_H
 #define GCC_TREE_CORE_H
 
+#include "coretypes.h"
 #include "symtab.h"
 
 /* This file contains all the data structures that define the 'tree' type.
@@ -32,7 +33,6 @@ along with GCC; see the file COPYING3.  If not see
 struct function;
 struct real_value;
 struct fixed_value;
-struct ptr_info_def;
 struct die_struct;
 class irange;
 
@@ -130,6 +130,10 @@ class irange;
 /* Nonzero if the argument is not read.  */
 #define EAF_NO_DIRECT_READ	(1 << 8)
 #define EAF_NO_INDIRECT_READ	(1 << 9)
+
+/* Nonzero if direct stores through the argument only store NULL or pointers
+   derived from *arg via pointer adjustments.  */
+#define EAF_POINTER_ADJUST	(1 << 10)
 
 /* Call return flags.  */
 /* Mask for the argument number that is returned.  Lower two bits of
@@ -330,6 +334,9 @@ enum omp_clause_code {
   /* OpenMP clause: link (variable-list).  */
   OMP_CLAUSE_LINK,
 
+  /* OpenMP clause: local (variable-list).  */
+  OMP_CLAUSE_LOCAL,
+
   /* OpenMP clause: detach (event-handle).  */
   OMP_CLAUSE_DETACH,
 
@@ -492,6 +499,8 @@ enum omp_clause_code {
   OMP_CLAUSE_SAFELEN,
 
   /* OpenMP clause: simdlen (constant-integer-expression).  */
+  /* OpenMP clause: simdlen ([scaled-mod:] constant-integer-expression)
+     with scaled-modifier: scaled(type [, const-integer-expression]).  */
   OMP_CLAUSE_SIMDLEN,
 
   /* OpenMP clause: device_type ({host,nohost,any}).  */
@@ -607,7 +616,9 @@ enum omp_clause_code {
      If the string expr is not null terminated, the length needs to be
      stored in OMP_CLAUSE_MESSAGE_LEN.
      Note that the 'severity' clause is handled as flag to 'message':
-     OMP_CLAUSE_MESSAGE_SEVERITY_WARN.  */
+     OMP_CLAUSE_MESSAGE_SEVERITY_WARN; however, not all directives accepting the
+     message clause also accept the severity clause.  Without severity clause
+     (not permitted or not specified) the error action is error termination.  */
   OMP_CLAUSE_MESSAGE
 };
 
@@ -696,16 +707,75 @@ enum omp_memory_order {
 };
 #define OMP_FAIL_MEMORY_ORDER_SHIFT 3
 
-/* There is a TYPE_QUAL value for each type qualifier.  They can be
-   combined by bitwise-or to form the complete set of qualifiers for a
-   type.  */
-enum cv_qualifier {
+/* The cv_qualifier enum represents a set of the CV-style qualifiers (const,
+   volatile, restrict and atomic).  These are either present or absent on a
+   given type.  This set can be manipulated using the "usual" bit operations.
+
+   Note that this type does *not* represent all possible qualifiers.  Address
+   space qualification in particular is carried by addr_space_t.  The set of
+   all qualifiers a given type may carry is represented by qualifier_set.  */
+enum cv_qualifier : unsigned char {
   TYPE_UNQUALIFIED   = 0x0,
   TYPE_QUAL_CONST    = 0x1,
   TYPE_QUAL_VOLATILE = 0x2,
   TYPE_QUAL_RESTRICT = 0x4,
-  TYPE_QUAL_ATOMIC   = 0x8
+  TYPE_QUAL_ATOMIC   = 0x8,
+
+  /* Useful as a mask.  */
+  TYPE_QUAL_ALL = (TYPE_QUAL_CONST
+		   | TYPE_QUAL_VOLATILE
+		   | TYPE_QUAL_RESTRICT
+		   | TYPE_QUAL_ATOMIC)
 };
+
+/* Convenience operator, making it so that the bit-ops of two CV-qualifiers is
+   also of type cv_qualifier, rather than 'int'.  This is sound for
+   CV-qualifiers as they act like sets (unlike general qualifier sets, which
+   are slightly more complex).  */
+
+constexpr cv_qualifier
+operator| (cv_qualifier l, cv_qualifier r)
+{
+  return (cv_qualifier) ((static_cast<unsigned char> (l)
+			  | static_cast<unsigned char> (r))
+			 & TYPE_QUAL_ALL);
+}
+constexpr cv_qualifier &
+operator|= (cv_qualifier &l, cv_qualifier r)
+{
+  return l = l | r;
+}
+
+constexpr cv_qualifier
+operator& (cv_qualifier l, cv_qualifier r)
+{
+  return (cv_qualifier) (static_cast<unsigned char> (l)
+			 & static_cast<unsigned char> (r)
+			 & TYPE_QUAL_ALL);
+}
+constexpr cv_qualifier &
+operator&= (cv_qualifier &l, cv_qualifier r)
+{
+  return l = l & r;
+}
+
+constexpr cv_qualifier
+operator^ (cv_qualifier l, cv_qualifier r)
+{
+  return (cv_qualifier) ((static_cast<unsigned char> (l)
+			  ^ static_cast<unsigned char> (r))
+			 & TYPE_QUAL_ALL);
+}
+constexpr cv_qualifier &
+operator^= (cv_qualifier &l, cv_qualifier r)
+{
+  return l = l ^ r;
+}
+
+
+constexpr cv_qualifier
+operator~ (cv_qualifier x)
+{ return (cv_qualifier) (~static_cast<unsigned char> (x) & TYPE_QUAL_ALL); }
 
 /* Standard named or nameless data types of the C compiler.  */
 enum tree_index : unsigned {
@@ -1193,7 +1263,7 @@ struct GTY(()) tree_base {
 	 For CONSTRUCTOR nodes this holds the clobber_kind enum.
 	 The C++ front-end uses this in IDENTIFIER_NODE, REFLECT_EXPR, and
 	 NAMESPACE_DECL.  */
-      unsigned address_space : 8;
+      addr_space_t address_space : 8;
     } bits;
 
     /* The following fields are present in tree_base to save space.  The
@@ -1730,14 +1800,10 @@ struct GTY(()) tree_ssa_name {
   /* Statement that defines this SSA name.  */
   gimple *def_stmt;
 
-  /* Value range information.  */
-  union ssa_name_info_type {
-    /* Range and aliasing info for pointers.  */
-    struct GTY ((tag ("0"))) ptr_info_def *ptr_info;
-    /* Range info for everything else.  */
-    struct GTY ((tag ("1"))) vrange_storage * range_info;
-  } GTY ((desc ("%1.typed.type ?" \
-		"!POINTER_TYPE_P (TREE_TYPE ((tree)&%1)) : 2"))) info;
+  /* Value range information for every type of SSA name.
+     The aliasing information for a prange is stored in prange_storage.
+     See ssa_name_pt_solution in tree-ssanames.h.  */
+  struct GTY (()) vrange_storage *range_info;
   /* Immediate uses list for this SSA_NAME.  */
   struct ssa_use_operand_t imm_uses;
 #if defined ENABLE_GIMPLE_CHECKING
@@ -1965,7 +2031,10 @@ struct GTY(()) tree_decl_common {
   /* In FIELD_DECL, this is DECL_NOT_FLEXARRAY.  */
   unsigned int decl_not_flexarray : 1;
 
-  /* 5 bits unused.  */
+  /* In FIELD_DECL, this is DECL_FIELD_IS_BASE.  */
+  unsigned int decl_field_is_base : 1;
+
+  /* 4 bits unused.  */
 
   /* UID for points-to sets, stable over copying from inlining.  */
   unsigned int pt_uid;

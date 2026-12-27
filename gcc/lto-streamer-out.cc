@@ -727,13 +727,31 @@ lto_write_tree_1 (struct output_block *ob, tree expr, bool ref_p)
       const char *sym;
       unsigned HOST_WIDE_INT off;
       if (debug_info_level > DINFO_LEVEL_NONE
-	  && debug_hooks->die_ref_for_decl (expr, &sym, &off))
+	  && debug_hooks->die_ref_for_decl (expr, DEBUG_DIE_REF, &sym, &off))
 	{
 	  streamer_write_string (ob, ob->main_stream, sym, true);
 	  streamer_write_uhwi (ob, off);
 	}
       else
 	streamer_write_string (ob, ob->main_stream, NULL, true);
+    }
+
+  if (lto_origin_ref_node_p (expr))
+    {
+      const char *sym;
+      unsigned HOST_WIDE_INT off;
+      if (debug_info_level > DINFO_LEVEL_NONE
+	  && debug_hooks->die_ref_for_decl (expr, DEBUG_ABSTRACT_ORIGIN_REF,
+					    &sym, &off))
+	{
+	  streamer_write_uhwi (ob, LTO_ORIGIN_REF_DIE);
+	  streamer_write_string (ob, ob->main_stream, sym, true);
+	  streamer_write_uhwi (ob, off);
+	}
+      else if (flag_wpa || flag_incremental_link == INCREMENTAL_LINK_LTO)
+	streamer_write_uhwi (ob, LTO_ORIGIN_REF_NONE);
+      else
+	streamer_write_uhwi (ob, LTO_ORIGIN_REF_TREE);
     }
 }
 
@@ -1483,6 +1501,7 @@ hash_tree (struct streamer_tree_cache_d *cache, hash_map<tree, hashval_t> *map, 
 	  else
 	    hstate.add_flag (DECL_FIELD_ABI_IGNORED (t));
 	  hstate.add_int (DECL_OFFSET_ALIGN (t));
+	  hstate.add_flag (DECL_FIELD_IS_BASE (t));
 	}
       else if (code == VAR_DECL)
 	{
@@ -2334,12 +2353,15 @@ output_cfg (struct output_block *ob, struct function *fn)
 
       streamer_write_hwi (ob, bb->index);
 
-      /* Output the successors and the edge flags.  */
-      streamer_write_uhwi (ob, EDGE_COUNT (bb->succs));
-      FOR_EACH_EDGE (e, ei, bb->succs)
+      /* Output the predecessors and the edge flags.  We output
+	 predecessors instead of successors so PHI argument order
+	 is preserved when we reconstruct the CFG greedily in
+	 input_cfg.  */
+      streamer_write_uhwi (ob, EDGE_COUNT (bb->preds));
+      FOR_EACH_EDGE (e, ei, bb->preds)
 	{
 	  bitpack_d bp = bitpack_create (ob->main_stream);
-	  bp_pack_var_len_unsigned (&bp, e->dest->index);
+	  bp_pack_var_len_unsigned (&bp, e->src->index);
 	  bp_pack_var_len_unsigned (&bp, e->flags);
 	  stream_output_location_and_block (ob, &bp, e->goto_locus);
 	  e->probability.stream_out (ob);
@@ -2835,6 +2857,10 @@ copy_function_or_variable (struct symtab_node *node, int output_order)
   out_state->compressed = in_state->compressed;
   gcc_assert (in_state);
 
+  unsigned nrefs = vec_safe_length (in_state->origin_refs);
+  out_state->origin_refs.reserve_exact (nrefs);
+  for (unsigned k = 0; k < nrefs; ++k)
+    out_state->origin_refs.quick_push ((*in_state->origin_refs)[k]);
   for (i = 0; i < LTO_N_DECL_STREAMS; i++)
     {
       size_t n = vec_safe_length (in_state->streams[i]);
@@ -3299,6 +3325,26 @@ lto_output_decl_state_refs (struct output_block *ob,
     write_global_references (ob, &state->streams[i]);
 }
 
+/* Only LGEN output may derive slot origins.  All subsequent outputs carry
+   explicit lists, including empty ones, since their trees may be shared.  */
+
+static void
+lto_output_decl_origin_refs (output_block *ob, lto_output_stream *stream,
+			     lto_out_decl_state *state)
+{
+  bool explicit_p = (flag_wpa
+		     || flag_incremental_link == INCREMENTAL_LINK_LTO);
+  streamer_write_uhwi_stream (stream, explicit_p
+			     ? state->origin_refs.length () + 1 : 0);
+  if (explicit_p)
+    for (const auto &entry : state->origin_refs)
+      {
+	streamer_write_uhwi_stream (stream, entry.index);
+	streamer_write_string (ob, stream, entry.ref.sym, true);
+	streamer_write_uhwi_stream (stream, entry.ref.off);
+      }
+}
+
 
 /* Return the written size of STATE. */
 
@@ -3705,6 +3751,13 @@ produce_asm_for_decls (void)
      the globals vector, so that it need not be resized as it is extended.  */
   header.num_nodes = -1;
 
+  lto_output_stream debug_refs = {};
+  lto_output_decl_origin_refs (ob, &debug_refs, out_state);
+  for (idx = 0; idx < num_fns; idx++)
+    lto_output_decl_origin_refs (ob, &debug_refs,
+				 lto_function_decl_states[idx]);
+  header.debug_ref_size = debug_refs.total_size;
+
   /* Compute the total size of all decl out states. */
   decl_state_size = sizeof (int32_t);
   decl_state_size += lto_out_decl_state_written_size (out_state);
@@ -3733,6 +3786,7 @@ produce_asm_for_decls (void)
     }
 
   lto_write_stream (ob->main_stream);
+  lto_write_stream (&debug_refs);
   lto_write_stream (ob->string_stream);
 
   lto_end_section ();

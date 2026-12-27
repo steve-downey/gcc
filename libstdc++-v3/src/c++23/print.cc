@@ -22,8 +22,6 @@
 // see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
 // <http://www.gnu.org/licenses/>.
 
-// We want to emit symbols for the inline functions in bits/print.h here.
-#define _GLIBCXX_NO_INLINE_PRINT 1
 #include <ostream>
 #include <bits/ostream_print.h>
 #include <print>
@@ -44,6 +42,7 @@
 # include <stdio.h>   // _fileno
 # include <io.h>      // _get_osfhandle, _open_osfhandle, _write
 # include <fcntl.h>   // _O_APPEND
+# define WIN32_LEAN_AND_MEAN
 # include <windows.h> // GetLastError, WriteConsoleW
 #elifdef _GLIBCXX_HAVE_UNISTD_H
 # include <stdio.h>   // fileno

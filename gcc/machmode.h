@@ -26,7 +26,7 @@ extern CONST_MODE_SIZE poly_uint16 mode_size[NUM_MACHINE_MODES];
 extern CONST_MODE_PRECISION poly_uint16 mode_precision[NUM_MACHINE_MODES];
 extern const unsigned short mode_inner[NUM_MACHINE_MODES];
 extern CONST_MODE_NUNITS poly_uint16 mode_nunits[NUM_MACHINE_MODES];
-extern CONST_MODE_UNIT_SIZE unsigned char mode_unit_size[NUM_MACHINE_MODES];
+extern CONST_MODE_UNIT_SIZE MODE_UNIT_SIZE_TYPE mode_unit_size[NUM_MACHINE_MODES];
 extern const unsigned short mode_unit_precision[NUM_MACHINE_MODES];
 extern const unsigned short mode_next[NUM_MACHINE_MODES];
 extern const unsigned short mode_wider[NUM_MACHINE_MODES];
@@ -611,7 +611,7 @@ mode_to_inner (machine_mode mode)
 
 /* Return the base GET_MODE_UNIT_SIZE value for MODE.  */
 
-ALWAYS_INLINE unsigned char
+ALWAYS_INLINE MODE_UNIT_SIZE_TYPE
 mode_to_unit_size (machine_mode mode)
 {
 #if GCC_VERSION >= 4001
@@ -924,6 +924,21 @@ inline opt_scalar_int_mode
 smallest_int_mode_for_size (poly_uint64 size)
 {
   return dyn_cast <scalar_int_mode> (smallest_mode_for_size (size, MODE_INT));
+}
+
+/* Parses a machine mode from NAME.  If successful the machine mode is stored
+   into RESULT and true is returned.  Otherwise false is returned.  */
+
+inline bool
+parse_machine_mode (const char *name, machine_mode *result)
+{
+  for (unsigned i = 0; i < NUM_MACHINE_MODES; i++)
+    if (strcmp (GET_MODE_NAME (i), name) == 0)
+      {
+	*result = (machine_mode) i;
+	return true;
+      }
+  return false;
 }
 
 extern opt_scalar_int_mode int_mode_for_mode (machine_mode);

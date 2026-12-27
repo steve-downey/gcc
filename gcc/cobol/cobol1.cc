@@ -246,8 +246,11 @@ cobol_langhook_init (void)
     ftype = build_function_type_list (void_type_node,
                                       integer_type_node,
                                       NULL_TREE);
-    gfc_define_builtin ("__builtin_exit", ftype, BUILT_IN_EXIT,
-            "exit", ATTR_TMPURE_NORETURN_NOTHROW_LEAF_COLD_LIST);
+    /* Restore the cold attribute for STOP RUN once PR rtl-optimization/127011
+       is fixed.  For now, keep the PERFORM continuation that falls through
+       to this call out of the cold partition.  */
+    gfc_define_builtin ("__builtin_exit", ftype, BUILT_IN_EXIT, "exit",
+			ATTR_TMPURE_NORETURN_NOTHROW_LEAF_COLD_LIST & ~ECF_COLD);
 
     ftype = build_function_type_list (integer_type_node,
                                       const_char_pointer_type_node,
@@ -344,7 +347,7 @@ cobol_option_lang_mask (void) {
   return CL_Cobol;
 }
 
-bool use_static_call( bool yn );
+bool set_use_static_call( bool yn );
 void add_cobol_exception( ec_type_t type, bool );
 
 bool include_file_add(const char input[]);
@@ -381,7 +384,6 @@ libcompat_copybook(const char *dir)
       {
           concat(gnu, dir_separator, "lib", NULL),
           concat(gnu, dir_separator, "cpy", NULL),
-          concat(gnu, dir_separator, "udf", NULL)
       };
 
   for (size_t i = 0; i < sizeof paths / sizeof *paths; i++)
@@ -442,7 +444,7 @@ void cobol_warning_suppress( cbl_dialect_t dialect );
 /*
  * If an unrecognized/unimplmemented EC is specified, emit a warning.  If the
  * warning is turned off, keep quiet.
- * 
+ *
  * Tue Aug 25 09:41:37 2026: For reasons unclear gcobol duplicates some
  * command-line options to cobol1.  In any case if the user specifies the ssme
  * EC twice, or uses it more than once in the body of the code, he doesn't
@@ -518,7 +520,7 @@ cobol_langhook_handle_option (size_t scode,
             return true;
 
         case OPT_fstatic_call:
-            use_static_call( arg? true : false );
+            set_use_static_call( value != 0 );
             return true;
 
         case OPT_fdefaultbyte:
@@ -561,7 +563,7 @@ cobol_langhook_handle_option (size_t scode,
 
         case OPT_dialect:
             // gcc disallows 0 as an enumerated value, so we used 0x10 for iso.
-            if( cobol_dialect == 0x100 ) cobol_dialect = 0; 
+            if( cobol_dialect == 0x100 ) cobol_dialect = 0;
             cobol_dialect_set(cbl_dialect_t(cobol_dialect));
             cobol_warning_suppress(cbl_dialect_t(cobol_dialect));
             return true;
@@ -588,7 +590,7 @@ cobol_langhook_handle_option (size_t scode,
             exit(1);
             return true;
 
-        case OPT_main_:
+        case OPT_cobol_main_:
             register_main_switch(cobol_main_string);
             return true;
 
@@ -639,6 +641,14 @@ cobol_langhook_handle_option (size_t scode,
 
         case OPT_Wcomp_x:
           cobol_warning(MfCompX, comp_x, warning_as_error);
+          return true;
+
+        case OPT_Whex_numeric:
+          cobol_warning(MfHexNumeric, hex_numeric, warning_as_error);
+          return true;
+
+        case OPT_Wvalue_clause:
+          cobol_warning(MfValueClause, value_clause, warning_as_error);
           return true;
 
         case OPT_Winspect_trailing:
@@ -725,6 +735,10 @@ cobol_langhook_handle_option (size_t scode,
           cobol_warning(ParInfoI, entry_convention, warning_as_error);
           return true;
 
+        case OPT_Werrno:
+          cobol_warning(ParErrno, cobol_errno, warning_as_error);
+          return true;
+
         case OPT_Wiconv_error:
           cobol_warning(ParIconvE, iconv_error, warning_as_error);
           return true;
@@ -767,6 +781,10 @@ cobol_langhook_handle_option (size_t scode,
 
         case OPT_Wprocedure_not_found:
           cobol_warning(ParUnresolvedProcE, procedure_not_found, warning_as_error);
+          return true;
+
+        case OPT_Wrefmod:
+          cobol_warning(IbmRefmod, cobol_refmod, warning_as_error);
           return true;
 
         case OPT_Wreplace_error:
@@ -1040,9 +1058,8 @@ cobol_set_decl_assembler_name (tree decl)
       }
 
     id = get_identifier(mangled_name);
-    free(mangled_name);
-
     SET_DECL_ASSEMBLER_NAME (decl, id);
+    free(mangled_name);
     }
 
 /* Get a value for the SARIF v2.1.0 "artifact.sourceLanguage" property,

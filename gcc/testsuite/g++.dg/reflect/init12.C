@@ -1,5 +1,4 @@
 // { dg-do compile { target c++26 } }
-// { dg-additional-options "-freflection" }
 // Test consteval-only type smuggling.
 
 using info = decltype(^^int);
@@ -24,6 +23,6 @@ void
 g ()
 {
   constexpr static auto r = ^^int;
-  constexpr auto x = foo<info>(&r); // { dg-error "pointer into an object of consteval-only type" }
+  constexpr auto x = foo<info>(&r);
   constexpr auto y = bar<info>(nullptr);
 }

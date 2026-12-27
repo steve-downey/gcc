@@ -70,6 +70,7 @@ arm port                Richard Earnshaw        <richard.earnshaw@arm.com>
 arm port                Ramana Radhakrishnan    <ramanara@nvidia.com>
 avr port                Denis Chertykov         <chertykov@gmail.com>
 bfin port               Jie Zhang               <jzhang918@gmail.com>
+bpf port                David Faust             <david.faust@oss.qualcomm.com>
 bpf port                Jose E. Marchesi        <jose.marchesi@oracle.com>
 c-sky port              Xianmiao Qu             <cooper.qu@linux.alibaba.com>
 c-sky port              Yunhai Shang            <yunhai@linux.alibaba.com>
@@ -186,7 +187,7 @@ Rust                    Pierre-Emmanuel Patry   <pierre.emmanuel.patry@opensrcse
 *gimpl*                 Jason Merrill           <jason@redhat.com>
 *vrp, ranger            Aldy Hernandez          <aldy@quesejoda.com>
 *vrp, ranger            Andrew MacLeod          <amacleod@redhat.com>
-AutoFDO                 Eugene Rozenfeld        <erozenfeld.pro@gmail.com>
+AutoFDO                 Eugene Rozenfeld        <erozen@amazon.com>
 build machinery (*.in)  Paolo Bonzini           <bonzini@gnu.org>
 build machinery (*.in)  Nathanael Nerode        <neroden@gcc.gnu.org>
 build machinery (*.in)  Alexandre Oliva         <aoliva@gcc.gnu.org>
@@ -293,9 +294,10 @@ aarch64 port            Andrea Pinski           <andrew.pinski@oss.qualcomm.com>
 arm port (MVE)          Christophe Lyon         <christophe.lyon@arm.com>
 C front end             Marek Polacek           <polacek@redhat.com>
 c++                     Patrick Palka           <ppalka@gcc.gnu.org>
+c++ runtime libs        Tomasz Kamiński         <tkaminsk@redhat.com>
 callgraph               Martin Jambor           <mjambor@suse.cz>
 CTF, BTF                Indu Bhagat             <indu.bhagat@oracle.com>
-CTF, BTF, bpf port      David Faust             <david.faust@oss.qualcomm.com>
+CTF, BTF                David Faust             <david.faust@oss.qualcomm.com>
 dataflow                Paolo Bonzini           <bonzini@gnu.org>
 dataflow                Seongbae Park           <seongbae.park@gmail.com>
 dataflow                Kenneth Zadeck          <zadeck@naturalbridge.com>
@@ -328,7 +330,7 @@ Plugin                  Le-Chun Wu              <lcwu@google.com>
 register allocation     Peter Bergner           <bergner@tenstorrent.com>
 register allocation     Seongbae Park           <seongbae.park@gmail.com>
 register allocation     Kenneth Zadeck          <zadeck@naturalbridge.com>
-riscv port              Juzhe Zhong             <juzhe.zhong@rivai.ai>
+riscv port              Juzhe Zhong             <juzhezhong@hengyijiyuan.com>
 rs6000/powerpc port     Surya Kumari Jangala    <jskumari@linux.ibm.com>
 RTL optimizers          Steven Bosscher         <steven@gcc.gnu.org>
 selective scheduling    Andrey Belevantsev      <abel@ispras.ru>
@@ -381,7 +383,7 @@ Andrew Benson                   abensonca       <abensonca@gmail.com>
 Peter Bergner                   bergner         <bergner@tenstorrent.com>
 Daniel Berlin                   dberlin         <dberlin@dberlin.org>
 Pat Bernardi                    pbernardi       <bernardi@adacore.com>
-Jan Beulich                     jbeulich        <jbeulich@suse.com>
+Jan Beulich                     jbeulich        <jbeulich@gcc.gnu.org>
 Indu Bhagat                     ibhagat         <indu.bhagat@oracle.com>
 Richard Biener                  rguenth         <rguenther@suse.de>
 David Billinghurst              billingd        <David.Billinghurst@riotinto.com>
@@ -425,6 +427,7 @@ Arnaud Charlet                  charlet         <charlet@adacore.com>
 Chandra Chavva                  cchavva         <cchavva@redhat.com>
 Dhruv Chawla                    dhruvc          <dhruvc@nvidia.com>
 Dehao Chen                      dehao           <dehao@google.com>
+Jiawei                          jiawei          <jiawei@iscas.ac.cn>
 Zhongyao Chen                   zhongyao        <chenzhongyao.hit@gmail.com>
 Fabien Chêne                    fabien          <fabien@gcc.gnu.org>
 Bin Cheng                       amker           <bin.cheng@linux.alibaba.com>
@@ -465,11 +468,13 @@ Bud Davis                       bdavis          <jmdavis@link.com>
 Jerry DeLisle                   jvdelisle       <jvdelisle@gcc.gnu.org>
 DJ Delorie                      dj              <dj@delorie.com>
 Chris Demetriou                 cgd             <cgd@google.com>
+Michiel Derhaeg                 michiel         <michiel.derhaeg@globalfoundries.com>
 Sameera Deshpande               sameerad        <sameera.deshpande@linaro.org>
 Wilco Dijkstra                  wilco           <wilco.dijkstra@arm.com>
 Dimitar Dimitrov                dimitar         <dimitar@dinux.eu>
 Benoit Dupont de Dinechin       bd3             <benoit.dupont-de-dinechin@st.com>
 Lehua Ding                      lhtin           <lehua.ding@rivai.ai>
+Gabriel Dos Reis                gdr             <gdr@integrable-solutions.net>
 Ulrich Drepper                  drepper         <drepper@gmail.com>
 Robert Dubner                   rdubner         <rdubner@symas.com>
 François Dumont                 fdumont         <fdumont@gcc.gnu.org>
@@ -529,6 +534,7 @@ Jon Grimm                       jgrimm          <jgrimm2@us.ibm.com>
 Tobias Grosser                  grosser         <grosser@fim.uni-passau.de>
 Laurent Guerby                  guerby          <laurent@guerby.net>
 Haochen Gui                     guihaoc         <guihaoc@gcc.gnu.org>
+Jie Guo                         guojie          <guojie@loongson.cn>
 Jiufu Guo                       guojiufu        <guojiufu@linux.ibm.com>
 Xuepeng Guo                     xguo            <terry.xpguo@gmail.com>
 Wei Guozhi                      carrot          <carrot@google.com>
@@ -601,6 +607,7 @@ Kean Johnston                   jkj             <jkj@sco.com>
 Phillip Jordan                  pmj             <phillip.m.jordan@gmail.com>
 Tim Josling                     timjosling      <tej@melbpc.org.au>
 Tomasz Kamiński                 tkaminsk        <tkaminsk@redhat.com>
+Rohith Kapelli                  kapellirohith   <kapellirohith@gmail.com>
 Victor Kaplansky                victork         <victork@il.ibm.com>
 Evgeny Karpov                   eukarpov        <evgeny.karpov@arm.com>
 Filip Kastl                     pheeck          <fkastl@suse.cz>
@@ -676,7 +683,7 @@ Martin v. Löwis                 loewis          <loewis@informatik.hu-berlin.de
 Edwin Lu                        ewlu            <ewlu@rivosinc.com>
 H.J. Lu                         hjl             <hjl.tools@gmail.com>
 Longjun Luo                     anatasluo       <luolongjuna@gmail.com>
-Xiong Hu Luo                    luoxhu          <luoxhu@gcc.gnu.org>
+Xionghu Luo                     luoxhu          <luoxhu@gcc.gnu.org>
 Bin Bin Lv                      shlb            <shlb@linux.ibm.com>
 Christophe Lyon                 clyon           <christophe.lyon@arm.com>
 Jin Ma                          majin           <jinma@linux.alibaba.com>
@@ -690,6 +697,7 @@ David Malcolm                   dmalcolm        <dmalcolm@redhat.com>
 Matthew Malcomson               matmal01        <mmalcomson@nvidia.com>
 Mikhail Maltsev                 miyuki          <maltsevm@gmail.com>
 Jose E. Marchesi                jemarch         <jose.marchesi@oracle.com>
+Simon Marchi                    simark          <simon.marchi@efficios.com>
 Stamatis Markianos-Wright       stammark        <stam.markianos-wright@arm.com>
 Patrick Marlier                 pmarlier        <patrick.marlier@gmail.com>
 Simon Martin                    simartin        <simartin@users.sourceforge.net>
@@ -752,6 +760,7 @@ Alexandre Oliva                 aoliva          <aoliva@gcc.gnu.org>
 Andrea Ornstein                 andreao         <andrea.ornstein@st.com>
 Rainer Orth                     ro              <ro@CeBiTec.Uni-Bielefeld.DE>
 Maxim Ostapenko                 chefmax         <m.ostapenko@samsung.com>
+Dominic P                       dominicp        <gcc@gcc.dp11.uk>
 Jeevitha Palanisamy             jeevitha        <jeevitha@linux.ibm.com>
 Patrick Palka                   ppalka          <ppalka@gcc.gnu.org>
 Seongbae Park                   spark           <seongbae.park@gmail.com>
@@ -806,7 +815,7 @@ Craig Rodrigues                 rodrigc         <rodrigc@gcc.gnu.org>
 Erven Rohou                     erven           <erven.rohou@inria.fr>
 Ira Rosen                       irar            <irar@il.ibm.com>
 Yvan Roux                       yroux           <yvan.roux@linaro.org>
-Eugene Rozenfeld                erozen          <erozenfeld.pro@gmail.com>
+Eugene Rozenfeld                erozen          <erozen@amazon.com>
 Maciej W. Rozycki               macro           <macro@orcam.me.uk>
 Douglas Rupp                    rupp            <douglas.b.rupp@gmail.com>
 Silvius Rus                     rus             <rus@google.com>
@@ -840,10 +849,12 @@ Nathaniel Shead                 nshead          <nathanieloshead@gmail.com>
 Tim Shen                        timshen         <timshen@google.com>
 Joel Sherrill                   joel            <joel@oarcorp.com>
 David Sherwood                  davids          <david.sherwood@arm.com>
+Igor Shevlyakov                 ishevlyakov     <igor.shevlyakov@gmail.com>
 Nathan Sidwell                  nathan          <nathan@acm.org>
 Sharad Singhai                  singhai         <singhai@google.com>
 Johannes Singler                singler         <singler@kit.edu>
 Franz Sirl                      sirl            <franz.sirl-kernel@lauterbach.com>
+Ezra Sitorus                    ezrasitorus     <ezra.sitorus@arm.com>
 Jan Sjodin                      jsjodin         <jan.sjodin@amd.com>
 Trevor Smigiel                  tsmigiel        <trevor_smigiel@playstation.sony.com>
 Edward Smith-Rowland            emsr            <esmithrowland@gmail.com>
@@ -860,6 +871,7 @@ Mike Stump                      mrs             <mikestump@comcast.net>
 Jeff Sturm                      jsturm          <jsturm@gcc.gnu.org>
 YunQiang Su                     syq             <syq@gcc.gnu.org>
 Robert Suchanek                 rts             <rsuchy84@gmail.com>
+Qin Sun                         qsun            <qin.sun@intel.com>
 Supers1ngular                   supers1ngular   <supers1ngular@baylibre.com>
 Andrew Sutton                   asutton         <andrew.n.sutton@gmail.com>
 Gabriele Svelto                 gsvelto         <gabriele.svelto@st.com>
@@ -891,6 +903,7 @@ Markus Trippelsdorf             trippels        <markus@trippelsdorf.de>
 Sergei Trofimovich              slyfox          <slyfox@gcc.gnu.org>
 Tom Tromey                      tromey          <tromey@redhat.com>
 Igor Tsimbalist                 itsimbal        <igor.v.tsimbalist@intel.com>
+Matt Turner                     mattst88        <mattst88@gmail.com>
 Martin Uecker                   uecker          <uecker@gcc.gnu.org>
 David Ung                       davidu          <davidu@mips.com>
 Neil Vachharajani               nvachhar        <nvachhar@gmail.com>
@@ -915,6 +928,7 @@ Feng Wang                       fengwang        <fengwang@nudt.edu.cn>
 Feng Wang                       fengwang1792    <wangfeng@eswincomputing.com>
 Hongyu Wang                     hongyuw         <hongyu.wang@intel.com>
 Jiong Wang                      jiwang          <jiong.wang@arm.com>
+Jue Wang                        wangjue         <juewang@linux.alibaba.com>
 Andrew Waterman                 aswaterman      <andrew@sifive.com>
 Stephen M. Webb                 smw             <stephen.webb@bregmasoft.com>
 John Wehle                      wehle           <john@feith.com>
@@ -936,10 +950,13 @@ Jonathan Wright                 jonwri01        <jonathan.wright@arm.com>
 Chung-Ju Wu                     jasonwucj       <jasonwucj@gmail.com>
 Le-Chun Wu                      lcwu            <lcwu@google.com>
 Ruoyao Xi                       xry111          <xry111@xry111.site>
+Zhiheng Xie                     xiezhiheng      <xiezhiheng@huawei.com>
 Mingjie Xing                    xmj             <mingjie.xing@gmail.com>
 Chenghua Xu                     paulhua         <paul.hua.gm@gmail.com>
+Jiahao Xu                       xujiahao        <xujiahao@loongson.cn>
 Li Xu                           xuli            <xuli1@eswincomputing.com>
 Feng Xue                        fxue            <fxue@os.amperecomputing.com>
+Sendao Yan                      yansendao       <yansendao@126.com>
 Canqun Yang                     canqun          <canqun@nudt.edu.cn>
 Fei Yang                        fyang           <felix.yang@huawei.com>
 Jeffrey Yasskin                 jyasskin        <jyasskin@google.com>
@@ -958,7 +975,8 @@ Yufeng Zhang                    yufeng          <yufeng.zhang@arm.com>
 Qing Zhao                       qinzhao         <qing.zhao69@gmail.com>
 Shujing Zhao                    pzhao           <pearly.zhao@oracle.com>
 Pengxuan Zheng                  pzheng          <pengxuan.zheng@oss.qualcomm.com>
-Juzhe Zhong                     juzhe           <juzhe.zhong@rivai.ai>
+Juzhe Zhong                     juzhe           <juzhezhong@hengyijiyuan.com>
+Luke Zhuang                     lukezhuang      <luke.zhuang@linux.alibaba.com>
 Roman Zhuykov                   zhroma          <zhroma@ispras.ru>
 Jon Ziegler                     jonz            <jonz@apple.com>
 Raphael Zinsly                  rzinsly         <rzinsly@qti.qualcomm.com>
@@ -993,6 +1011,7 @@ Giuseppe D'Angelo                               <giuseppe.dangelo@kdab.com>
 Robin Dapp                                      <rdapp.gcc@gmail.com>
 Robin Dapp                                      <rdapp@qti.qualcomm.com>
 Robin Dapp                                      <rdapp@ventanamicro.com>
+Gabriel Dos Reis                                <gdr@integrable-solutions.net>
 David Faust                                     <david.faust@oss.qualcomm.com>
 Kael Andrew Franco                              <kaelfandrew@gmail.com>
 Prachi Godbole                                  <pgodbole@nvidia.com>
@@ -1000,6 +1019,7 @@ Eikansh Gupta                                   <eikansh.gupta@oss.qualcomm.com>
 Naveen H.S                                      <naveen.siddegowda@oss.qualcomm.com>
 Aldy Hernandez                                  <aldy@quesejoda.com>
 Michal Jires                                    <mjires@suse.cz>
+Rohith Kapelli                                  <kapellirohith@gmail.com>
 Matthias Kretz                                  <m.kretz@gsi.de>
 Prathamesh Kulkarni                             <prathameshk@nvidia.com>
 Tim Lange                                       <mail@tim-lange.me>
@@ -1013,6 +1033,8 @@ Jim Lin                                         <jim@andestech.com>
 Martin Liška                                    <martin.liska@hey.com>
 H.J. Lu                                         <hjl.tools@gmail.com>
 Longjun Luo                                     <luolongjuna@gmail.com>
+Xionghu Luo                                     <luoxhu@gcc.gnu.org>
+Xionghu Luo                                     <yinyuefengyi@gmail.com>
 Yuao Ma                                         <yuao@gcc.gnu.org>
 Matthew Malcomson                               <mmalcomson@nvidia.com>
 Jose E. Marchesi                                <jemarch@gnu.org>
@@ -1021,6 +1043,7 @@ Gaius Mulley                                    <gaiusmod2@gmail.com>
 Shreya Munnangi                                 <smunnang@qti.qualcomm.com>
 Shreya Munnangi                                 <smunnangi1@ventanamicro.com>
 Szabolcs Nagy                                   <nsz@gcc.gnu.org>
+Dominic P                                       <gcc@gcc.dp11.uk>
 Pierre-Emmanuel Patry                           <pierre-emmanuel.patry@embecosm.com>
 Pierre-Emmanuel Patry                           <pierre.emmanuel.patry@opensrcsec.com>
 Mikael Pettersson                               <mikpelinux@gmail.com>
@@ -1034,6 +1057,8 @@ Egas                                            <egas.g.ribeiro@gmail.com>
 Trevor Saunders                                 <tbsaunde+gcc@tbsaunde.org>
 Bill Schmidt                                    <bill.schmidt@fastmail.com>
 Nathaniel Shead                                 <nathanieloshead@gmail.org>
+Igor Shevlyakov                                 <igor.shevlyakov@gmail.com>
+Igor Shevlyakov                                 <igor@tachyum.com>
 Nathan Sidwell                                  <nathan@acm.org>
 Edward Smith-Rowland                            <esmithrowland@gmail.com>
 Fangrui Song                                    <maskray@gcc.gnu.org>
@@ -1044,6 +1069,8 @@ Kugan Vivekanandarajah                          <kvivekananda@nvidia.com>
 Jonathan Wakely                                 <jwakely@redhat.com>
 Alexander Westbrooks                            <alexanderw@gcc.gnu.org>
 Chung-Ju Wu                                     <jasonwucj@gmail.com>
+Zhiheng Xie                                     <xiezhiheng@huawei.com>
+Sendao Yan                                      <yansendao@126.com>
 Pengxuan Zheng                                  <pengxuan.zheng@oss.qualcomm.com>
 Pengxuan Zheng                                  <quic_pzheng@quicinc.com>
 Raphael Zinsly                                  <rzinsly@qti.qualcomm.com>

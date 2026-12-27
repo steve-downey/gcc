@@ -433,6 +433,7 @@ enum class LOOK_want
 
   ANY_REACHABLE = 1 << 5,  /* Include reachable module declarations not
 			      normally visible to name lookup.  */
+  KEEP_USING = 1 << 6,	   /* Don't strip USING_DECLs.  */
 
   TYPE_NAMESPACE = TYPE | NAMESPACE,  /* Either NAMESPACE or TYPE.  */
 };
@@ -491,9 +492,9 @@ extern void do_namespace_alias (location_t, tree, tree);
 extern tree do_class_using_decl (tree, tree);
 extern tree lookup_arg_dependent (tree, tree, vec<tree, va_gc> *,
 				  bool tentative = false);
-extern tree search_anon_aggr (tree, tree, bool = false);
-extern tree get_class_binding_direct (tree, tree, bool want_type = false);
-extern tree get_class_binding (tree, tree, bool want_type = false);
+extern tree get_class_binding_direct (tree, tree,
+				      LOOK_want want = LOOK_want::NORMAL);
+extern tree get_class_binding (tree, tree, LOOK_want want = LOOK_want::NORMAL);
 extern tree *find_member_slot (tree klass, tree name);
 extern tree *add_member_slot (tree klass, tree name);
 extern void resort_type_member_vec (void *, void *,
@@ -505,9 +506,11 @@ extern bool decl_in_scope_p (tree);
 extern cxx_binding *outer_binding (tree, cxx_binding *, bool);
 extern void cp_emit_debug_info_for_using (tree, tree);
 
-extern void finish_nonmember_using_decl (tree scope, tree name);
+extern void finish_nonmember_using_decl (tree scope, tree name,
+					 bool typename_p = false);
 extern void finish_using_directive (tree target, tree attribs);
 void push_local_extern_decl_alias (tree decl);
+extern bool redefinable_import_p (tree decl);
 extern tree pushdecl (tree, bool hiding = false);
 extern tree pushdecl_outermost_localscope (tree);
 extern tree pushdecl_top_level (tree);

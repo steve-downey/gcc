@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 2022-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 2022-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -43,6 +43,7 @@ with Rtsfind;        use Rtsfind;
 with Sem;            use Sem;
 with Sem_Aux;        use Sem_Aux;
 with Sem_Ch8;        use Sem_Ch8;
+with Sem_Eval;       use Sem_Eval;
 with Sem_Res;        use Sem_Res;
 with Sem_Util;       use Sem_Util;
 with Sinfo.Nodes;    use Sinfo.Nodes;
@@ -56,6 +57,65 @@ package body Accessibility is
    -----------------------
    -- Local Subprograms --
    -----------------------
+
+   type Accessibility_Level_Kind is
+     (Dynamic_Level, Object_Decl_Level, Library_On_Dynamic_Level);
+   --  Captures the different modes in which an accessibility level could be
+   --  obtained for a given expression. In the context of Accessibility_Level
+   --  function, Accessibility_Level_Kind signals what type of accessibility
+   --  level to obtain.
+
+   --  When Level is Dynamic_Level, a defining identifier associated with an
+   --  access parameter, an access result, or an SAOOAAAT, may be returned.
+   --  For a conditional expression, another conditional expression may be
+   --  returned. An N_Integer_Literal node is returned in the other cases.
+
+   --  When Level is Object_Decl_Level, an N_Integer_Literal node whose value
+   --  is the level of the declaration of the object is returned in the cases
+   --  where Dynamic_Level returns a defining identifier. For a conditional
+   --  expression whose dependent expression is *not* statically selected, an
+   --  assertion failure is raised. In the other cases, an N_Integer_Literal
+   --  node is returned like for Dynamic_Level.
+
+   --  When Level is Library_On_Dynamic_Level, an N_Integer_Literal node whose
+   --  value is the library level is returned in the cases where Dynamic_Level
+   --  returns a defining identifier. Likewise for a conditional expression
+   --  whose dependent expression is *not* statically selected. In the other
+   --  cases, an N_Integer_Literal node is returned like for Dynamic_Level.
+
+   --  Note that this description does not take into account the dynamic offset
+   --  that may be added by Offset_Static_Level to an N_Integer_Literal node.
+
+   type Level_T (S : Boolean := False) is record
+      case S is
+         when False => N : Node_Id;
+         when True  => U : Uint;
+      end case;
+   end record;
+   --  Result type of the Accessibility_Level function, containing an integer
+   --  when Static is True or a node when Static is False, see below.
+
+   function Accessibility_Level
+     (Expr              : Node_Id;
+      Level             : Accessibility_Level_Kind;
+      Static            : Boolean;
+      In_Return_Context : Boolean;
+      Allow_Alt_Model   : Boolean) return Level_T;
+   --  Centralized accessibility level calculation routine for finding the
+   --  accessibility level of a given expression Expr. Level is as described
+   --  above. If Static is True, the result is meant for a static context,
+   --  typically a static accessibility check, and is therefore required to
+   --  be a value of Level_T (S => True) subtype (which also means that Level
+   --  cannot be Dynamic_Level in this case); otherwise, the result is meant
+   --  for a dynamic context, typically a dynamic accessibility check, and is
+   --  therefore required to be a value of Level_T (S => False) subtype.
+
+   --  In_Return_Context forces the level calculation to be carried out as if
+   --  Expr was an operative constituent of a return value; when it is False,
+   --  the function computes whether that is the case or not.
+
+   --  The Allow_Alt_Model parameter allows the alternative level calculation
+   --  under the restriction No_Dynamic_Accessibility_Checks to be performed.
 
    procedure Apply_Accessibility_Check_For_Anonymous_Return
      (Exp         : Node_Id;
@@ -86,14 +146,54 @@ package body Accessibility is
    --  access discriminant of the result is not deeper than the level of the
    --  master of the call. Exp is an expression being returned from Func.
 
+   function Offset_Static_Level
+     (Level : Uint;
+      Subp  : Entity_Id) return Node_Id;
+   --  Apply the offset scheme described for Extra_Accessibility_Of_Subprogram
+   --  in Einfo to Level computed within subprogram Subp and return the result.
+   --  The function must be invoked for every static accessibility level, both
+   --  for entities declared, and master constructs present, within Subp, when
+   --  a dynamic accessibility level is being computed.
+
+   function Type_Access_Level
+     (Typ             : Entity_Id;
+      Deepest         : Boolean;
+      Static          : Boolean;
+      Allow_Alt_Model : Boolean;
+      Assoc_Node      : Node_Id) return Level_T;
+   --  Return the static accessibility level of Typ, in the sense of the other
+   --  cases than Dynamic_Level described for Accessibility_Level_Kind above.
+
+   --  When Deepest is True, and Typ is that of an Ada 2012 stand-alone object
+   --  of an anonymous access type, then return the static accessibility level
+   --  of the declaration of the object instead of the library level; moreover,
+   --  in the case of a descendant of a generic formal type, return Int'Last
+   --  instead of the library level.
+
+   --  If Static is True, the result is meant for a static context, typically
+   --  a static accessibility check, and is therefore required to be a value
+   --  of Level_T (S => True) subtype; otherwise, the result is meant for a
+   --  dynamic context, typically a dynamic accessibility check, and is
+   --  therefore required to be a value of Level_T (S => False) subtype.
+
+   --  The Allow_Alt_Model parameter allows the alternative level calculation
+   --  under the restriction No_Dynamic_Accessibility_Checks to be performed.
+
+   --  Assoc_Node allows for the optional specification of a node associated
+   --  with Typ. This is used only for anonymous access types where the context
+   --  matters in interpreting Typ's level.
+
    ---------------------------
    -- Accessibility_Message --
    ---------------------------
 
    procedure Accessibility_Message (N : Node_Id; Typ : Entity_Id) is
-      Loc   : constant Source_Ptr := Sloc (N);
-      P     : constant Node_Id    := Prefix (N);
-      Indic : Node_Id             := Parent (Parent (N));
+      Loc : constant Source_Ptr := Sloc (N);
+      P   : constant Node_Id    := Prefix (N);
+      Msg : constant String     :=
+        "nonlocal access value cannot designate local object (RM 3.10.2(28))";
+
+      Indic : Node_Id;
 
    begin
       --  In an instance, this is a runtime check, but one we know will fail,
@@ -104,8 +204,7 @@ package body Accessibility is
          Error_Msg_Warn := SPARK_Mode /= On
                              and then not
                                No_Dynamic_Accessibility_Checks_Enabled (P);
-         Error_Msg_F
-           ("non-local pointer cannot point to local object<<", P);
+         Error_Msg_F (Msg & "<<", P);
          Error_Msg_F ("\Program_Error [<<", P);
          Rewrite (N,
            Make_Raise_Program_Error (Loc,
@@ -113,7 +212,7 @@ package body Accessibility is
          Set_Etype (N, Typ);
 
       else
-         Error_Msg_F ("non-local pointer cannot point to local object", P);
+         Error_Msg_F (Msg, P);
 
          --  Check for case where we have a missing access definition
 
@@ -146,53 +245,70 @@ package body Accessibility is
    function Accessibility_Level
      (Expr              : Node_Id;
       Level             : Accessibility_Level_Kind;
-      In_Return_Context : Boolean := False;
-      Allow_Alt_Model   : Boolean := True) return Node_Id
+      Static            : Boolean;
+      In_Return_Context : Boolean;
+      Allow_Alt_Model   : Boolean) return Level_T
    is
       Loc : constant Source_Ptr := Sloc (Expr);
 
-      function Accessibility_Level (Expr : Node_Id) return Node_Id is
+      function Accessibility_Level (Expr : Node_Id) return Level_T is
         (Accessibility_Level
-          (Expr, Level, In_Return_Context, Allow_Alt_Model));
+          (Expr, Level, Static, In_Return_Context, Allow_Alt_Model));
       --  Renaming of the enclosing function to facilitate recursive calls
+
+      function Enclosing_Master_Level (N : Node_Id) return Level_T;
+      --  Return the accessibility level of the innermost enclosing master
+
+      function Function_Call_Or_Allocator_Level (N : Node_Id) return Level_T;
+      --  Centralized processing of subprogram calls which may appear in prefix
+      --  notation.
+
+      function Library_Level return Level_T;
+      --  Return the library level
+
+      function Local_Access_Level (E : Entity_Id) return Level_T is
+        (if Static
+         then (S => True,  U => Static_Local_Access_Level (E))
+         else (S => False, N => Dynamic_Local_Access_Level (E)));
+      --  Local renaming to select the appropriate variant for entities
 
       function Make_Level_Literal (Level : Uint) return Node_Id;
       --  Construct an integer literal representing an accessibility level with
       --  its type set to Natural.
 
-      function Innermost_Master_Scope_Depth (N : Node_Id) return Uint;
-      --  Returns the scope depth of the given node's innermost enclosing scope
-      --  (effectively the accessibility level of the innermost enclosing
-      --  master).
+      function Make_Level_Value (Level : Uint) return Level_T;
+      --  Construct an accessibility level value with from static Level
 
-      function Function_Call_Or_Allocator_Level (N : Node_Id) return Node_Id;
-      --  Centralized processing of subprogram calls which may appear in prefix
-      --  notation.
+      function Subprogram_Access_Level (Subp : Entity_Id) return Level_T is
+        (if Static
+         then (S => True,  U => Static_Subprogram_Access_Level (Subp))
+         else (S => False, N => Dynamic_Subprogram_Access_Level (Subp)));
+      --  Local renaming to select the appropriate variant for subprograms
 
-      function Typ_Access_Level (Typ : Entity_Id) return Uint
-        is (Type_Access_Level (Typ, Allow_Alt_Model));
-      --  Renaming of Type_Access_Level with Allow_Alt_Model specified to avoid
-      --  passing the parameter specifically in every call.
+      function Type_Access_Level (Typ : Entity_Id) return Level_T is
+        (Type_Access_Level (Typ, False, Static, Allow_Alt_Model, Empty));
+      --  Local renaming to select the appropriate variant for types
 
-      ----------------------------------
-      -- Innermost_Master_Scope_Depth --
-      ----------------------------------
+      ----------------------------
+      -- Enclosing_Master_Level --
+      ----------------------------
 
-      function Innermost_Master_Scope_Depth (N : Node_Id) return Uint is
-         Encl_Scop           : Entity_Id;
-         Ent                 : Entity_Id;
-         Node_Par            : Node_Id := Parent (N);
-         Master_Lvl_Modifier : Int     := 0;
+      function Enclosing_Master_Level (N : Node_Id) return Level_T is
+         Encl_Scop      : Entity_Id;
+         Ent            : Entity_Id;
+         Level_Modifier : Int := 0;
+         Node_Par       : Node_Id;
 
       begin
          --  Locate the nearest enclosing node (by traversing Parents)
          --  that Defining_Entity can be applied to, and return the
-         --  depth of that entity's nearest enclosing dynamic scope.
+         --  level of that entity's nearest enclosing dynamic scope.
 
          --  The RM 7.6.1(3) definition of "master" includes statements
          --  and conditions for loops among other things. Are these cases
          --  detected properly ???
 
+         Node_Par := Parent (N);
          while Present (Node_Par) loop
             Ent := Defining_Entity_Or_Empty (Node_Par);
 
@@ -208,25 +324,43 @@ package body Accessibility is
                  or else (Nkind (Node_Par) = N_Object_Renaming_Declaration
                            and then Comes_From_Iterator (Node_Par))
                then
+                  --  Note that in some rare cases the scope depth may not be
+                  --  set, for example, when we are in the middle of analyzing
+                  --  a type and the enclosing scope is said type. In that case
+                  --  simply return the library level.
+
+                  if not Scope_Depth_Set (Encl_Scop) then
+                     return Library_Level;
+                  end if;
+
                   --  Handle the case of expressions within library level
                   --  subprograms here by adding one to the level modifier.
 
                   if Encl_Scop = Standard_Standard
                     and then Nkind (Node_Par) = N_Subprogram_Body
                   then
-                     Master_Lvl_Modifier := Master_Lvl_Modifier + 1;
+                     Level_Modifier := Level_Modifier + 1;
                   end if;
 
-                  --  Note that in some rare cases the scope depth may not be
-                  --  set, for example, when we are in the middle of analyzing
-                  --  a type and the enclosing scope is said type. In that case
-                  --  simply return zero for the outermost scope.
+                  declare
+                     Subp : constant Entity_Id :=
+                       (if Is_Subprogram (Encl_Scop)
+                        then Encl_Scop
+                        else Enclosing_Subprogram (Encl_Scop));
+                     Static_Level : constant Uint :=
+                        Scope_Depth (Encl_Scop) + Level_Modifier;
 
-                  if Scope_Depth_Set (Encl_Scop) then
-                     return Scope_Depth (Encl_Scop) + Master_Lvl_Modifier;
-                  else
-                     return Uint_0;
-                  end if;
+                  begin
+                     if Static then
+                        return (S => True, U => Static_Level);
+                     elsif No (Subp) then
+                        return (S => False,
+                                N => Make_Level_Literal (Static_Level));
+                     else
+                        return (S => False,
+                                N => Offset_Static_Level (Static_Level, Subp));
+                     end if;
+                  end;
                end if;
 
             --  For a return statement within a function, return
@@ -238,7 +372,19 @@ package body Accessibility is
             elsif Nkind (Node_Par) in N_Extended_Return_Statement
                                     | N_Simple_Return_Statement
             then
-               return Scope_Depth (Enclosing_Subprogram (Node_Par));
+               declare
+                  Subp : constant Entity_Id :=
+                    Enclosing_Subprogram (Node_Par);
+                  Static_Level : constant Uint := Scope_Depth (Subp);
+
+               begin
+                  if Static then
+                     return (S => True, U => Static_Level);
+                  else
+                     return (S => False,
+                             N => Offset_Static_Level (Static_Level, Subp));
+                  end if;
+               end;
 
             --  Non-package bodies and statements are counted as masters
 
@@ -247,8 +393,7 @@ package body Accessibility is
                                     | N_Task_Body
               or else Is_Statement (Node_Par)
             then
-               Master_Lvl_Modifier := Master_Lvl_Modifier + 1;
-
+               Level_Modifier := Level_Modifier + 1;
             end if;
 
             Node_Par := Parent (Node_Par);
@@ -258,8 +403,17 @@ package body Accessibility is
 
          pragma Assert (False);
 
-         return Scope_Depth (Current_Scope) + 1;
-      end Innermost_Master_Scope_Depth;
+         return Make_Level_Value (Scope_Depth (Current_Scope) + 1);
+      end Enclosing_Master_Level;
+
+      -------------------
+      -- Library_Level --
+      -------------------
+
+      function Library_Level return Level_T is
+      begin
+         return Make_Level_Value (Scope_Depth (Standard_Standard));
+      end Library_Level;
 
       ------------------------
       -- Make_Level_Literal --
@@ -273,11 +427,24 @@ package body Accessibility is
          return Result;
       end Make_Level_Literal;
 
+      ----------------------
+      -- Make_Level_Value --
+      ----------------------
+
+      function Make_Level_Value (Level : Uint) return Level_T is
+      begin
+         if Static then
+            return (S => True, U => Level);
+         else
+            return (S => False, N => Make_Level_Literal (Level));
+         end if;
+      end Make_Level_Value;
+
       --------------------------------------
       -- Function_Call_Or_Allocator_Level --
       --------------------------------------
 
-      function Function_Call_Or_Allocator_Level (N : Node_Id) return Node_Id is
+      function Function_Call_Or_Allocator_Level (N : Node_Id) return Level_T is
          Prev_Par : Node_Id := Expr;
          Par      : Node_Id := Parent (Expr);
          --  Par and Prev_Par will be used for traversing the AST, while
@@ -296,34 +463,34 @@ package body Accessibility is
             if Is_Entity_Name (Name (N))
               and then Is_Inherently_Limited_Type (Etype (N))
             then
-               return Make_Level_Literal
-                        (Subprogram_Access_Level (Entity (Name (N))));
+               return Subprogram_Access_Level (Entity (Name (N)));
 
             elsif Nkind (Name (N)) = N_Explicit_Dereference
               and then Is_Inherently_Limited_Type (Etype (N))
             then
-               return Make_Level_Literal
-                        (Typ_Access_Level (Etype (Prefix (Name (N)))));
+               return Type_Access_Level (Etype (Prefix (Name (N))));
+
+            --  Objects of a named access type get their level from their type
+
+            elsif Is_Named_Access_Type (Etype (N)) then
+               return Type_Access_Level (Etype (N));
 
             --  Otherwise the accessibility level of the innermost master
 
             else
-               return Make_Level_Literal (Innermost_Master_Scope_Depth (Expr));
+               return Enclosing_Master_Level (Expr);
             end if;
 
-         --  We ignore coextensions as they cannot be implemented under the
-         --  "small integer" model.
+         --  We ignore dynamic coextensions as they cannot be implemented under
+         --  the "small integer" model.
 
-         elsif Nkind (N) = N_Allocator
-           and then (Is_Static_Coextension (N)
-                      or else Is_Dynamic_Coextension (N))
-         then
-            return Make_Level_Literal (Scope_Depth (Standard_Standard));
+         elsif Nkind (N) = N_Allocator and then Is_Dynamic_Coextension (N) then
+            return Library_Level;
 
          --  Objects of a named access type get their level from their type
 
          elsif Is_Named_Access_Type (Etype (N)) then
-            return Make_Level_Literal (Typ_Access_Level (Etype (N)));
+            return Type_Access_Level (Etype (N));
 
          --  Function calls in Ada 2005 and later, and anonymous allocators
 
@@ -339,7 +506,8 @@ package body Accessibility is
                --  designated type.
 
                if Debug_Flag_Underscore_B then
-                  return Make_Level_Literal (Typ_Access_Level (Etype (N)));
+                  return
+                    Make_Level_Value (Static_Type_Access_Level (Etype (N)));
 
                --  For function calls the level is that of the innermost
                --  master; otherwise, for allocators we get the level of
@@ -347,8 +515,7 @@ package body Accessibility is
                --  calculated through the normal path of execution.
 
                elsif Nkind (N) = N_Function_Call then
-                  return
-                    Make_Level_Literal (Innermost_Master_Scope_Depth (Expr));
+                  return Enclosing_Master_Level (Expr);
                end if;
             end if;
 
@@ -360,15 +527,15 @@ package body Accessibility is
               and then Nkind (N) = N_Function_Call
               and then Is_Scalar_Type (Etype (N))
             then
-               return Make_Level_Literal (Innermost_Master_Scope_Depth (Expr));
+               return Enclosing_Master_Level (Expr);
             end if;
 
-            --  Dynamic checks are generated when we are within a return
-            --  value or we are in a function call within an anonymous
-            --  access discriminant constraint of a return object (signified
-            --  by In_Return_Context) on the side of the callee.
+            --  RM 3.10.2(10.5): If the call itself defines the result of a
+            --  function F, or has an accessibility level that is tied to the
+            --  result of such a function F, then the master of the call is
+            --  that of the master of the call invoking F.
 
-            if In_Return_Value (N) or else In_Return_Context then
+            if In_Return_Context or In_Return_Value (Expr) then
                declare
                   Extra_Formal : constant Entity_Id :=
                     Extra_Accessibility_Of_Result (Current_Subprogram);
@@ -382,14 +549,14 @@ package body Accessibility is
                   --  "passed along".
 
                   if Present (Extra_Formal) and then Level = Dynamic_Level then
-                     return New_Occurrence_Of (Extra_Formal, Loc);
+                     return (S => False,
+                             N => New_Occurrence_Of (Extra_Formal, Loc));
 
                   --  Otherwise, return accessibility level of the enclosing
                   --  subprogram.
 
                   else
-                     return Make_Level_Literal
-                              (Subprogram_Access_Level (Current_Subprogram));
+                     return Subprogram_Access_Level (Current_Subprogram);
                   end if;
                end;
             end if;
@@ -434,23 +601,41 @@ package body Accessibility is
 
                   when N_Type_Conversion  =>
                      if Is_Named_Access_Type (Etype (Par)) then
-                        return
-                          Make_Level_Literal (Typ_Access_Level (Etype (Par)));
+                        return Type_Access_Level (Etype (Par));
                      end if;
 
                   --  For the (static) declaration of an object, return the
                   --  accessibility level of the master of the object.
 
                   when N_Object_Declaration =>
-                     return
-                       Accessibility_Level
-                         (Defining_Identifier (Par), Object_Decl_Level);
+                     return Accessibility_Level
+                              (Expr              => Defining_Identifier (Par),
+                               Level             => Object_Decl_Level,
+                               Static            => Static,
+                               In_Return_Context => False,
+                               Allow_Alt_Model   => Allow_Alt_Model);
 
                   --  For the dynamic allocation of an object, return the
                   --  accessibility level of the allocator.
 
                   when N_Allocator =>
                      return Accessibility_Level (Par);
+
+                  --  Likewise for a coextension of a dynamic allocation
+
+                  when N_Subtype_Declaration =>
+                     if Nkind (N) = N_Allocator then
+                        declare
+                           R_Expr : constant Node_Id :=
+                             Related_Expression (Defining_Identifier (Par));
+                        begin
+                           if Present (R_Expr)
+                             and then Nkind (R_Expr) = N_Allocator
+                           then
+                              return Accessibility_Level (R_Expr);
+                           end if;
+                        end;
+                     end if;
 
                   --  RM 3.10.2(10.3/5): If the result is of an anonymous
                   --  access type and is converted to a (named or anonymous)
@@ -471,7 +656,9 @@ package body Accessibility is
                      return Accessibility_Level
                               (Expr              => Name (Par),
                                Level             => Object_Decl_Level,
-                               In_Return_Context => In_Return_Context);
+                               Static            => Static,
+                               In_Return_Context => In_Return_Context,
+                               Allow_Alt_Model   => Allow_Alt_Model);
 
                   when others =>
                      --  Prevent the search from going too far
@@ -486,7 +673,7 @@ package body Accessibility is
 
             --  Return the accessibility level of the innermost master
 
-            return Make_Level_Literal (Innermost_Master_Scope_Depth (Expr));
+            return Enclosing_Master_Level (Expr);
          end if;
       end Function_Call_Or_Allocator_Level;
 
@@ -498,6 +685,10 @@ package body Accessibility is
    --  Start of processing for Accessibility_Level
 
    begin
+      --  Make sure that we are not passed contradictory input
+
+      pragma Assert (not (Level = Dynamic_Level and then Static));
+
       --  We could be looking at a reference to a formal due to the expansion
       --  of entries and other cases, so obtain the renaming if necessary.
 
@@ -505,10 +696,20 @@ package body Accessibility is
          E := Param_Entity (Expr);
 
       --  Use the original node unless it is an unanalyzed identifier, as we
-      --  don't want to reason on unanalyzed expressions from predicates.
+      --  don't want to reason on unanalyzed expressions from predicates, or
+      --  a folded conditional expression, since its level is ultimately that
+      --  of the dependent expression evaluated statically in this case.
 
-      elsif Nkind (Original_Node (Expr)) /= N_Identifier
-        or else Analyzed (Original_Node (Expr))
+      elsif not (Nkind (Original_Node (Expr)) = N_Identifier
+                  and then not Analyzed (Original_Node (Expr)))
+        and then not (Nkind (Original_Node (Expr)) = N_Case_Expression
+                       and then
+                         Is_Static_Expression
+                           (Expression (Original_Node (Expr))))
+        and then not (Nkind (Original_Node (Expr)) = N_If_Expression
+                       and then
+                         Is_Static_Expression
+                           (First (Expressions (Original_Node (Expr)))))
       then
          E := Original_Node (Expr);
 
@@ -537,17 +738,17 @@ package body Accessibility is
          --  The accessibility level of the literal null is the library level
 
          when N_Null =>
-            return Make_Level_Literal (Scope_Depth (Standard_Standard));
+            return Library_Level;
 
          --  The level of an aggregate is that of the innermost master that
          --  evaluates it as defined in RM 3.10.2 (10/4).
 
          when N_Aggregate =>
-            return Make_Level_Literal (Innermost_Master_Scope_Depth (Expr));
+            return Enclosing_Master_Level (Expr);
 
-         --  The accessibility level is that of the access type, except for
-         --  anonymous allocators which have special rules defined in RM 3.10.2
-         --  (14/3).
+         --  The accessibility level of an allocator is that of the access
+         --  type, except for anonymous allocators, which have special rules
+         --  defined in RM 3.10.2(14).
 
          when N_Allocator =>
             return Function_Call_Or_Allocator_Level (E);
@@ -579,9 +780,8 @@ package body Accessibility is
 
                --  Return the level of the enclosing declaration
 
-               return Make_Level_Literal
-                        (Innermost_Master_Scope_Depth
-                          (Enclosing_Declaration (Expr)));
+               return
+                 Enclosing_Master_Level (Enclosing_Declaration (Expr));
 
             --  Return the library level to null out the check for the Address,
             --  Deref, Unchecked_Access and Unrestricted_Access attributes.
@@ -591,7 +791,7 @@ package body Accessibility is
                                       | Name_Unchecked_Access
                                       | Name_Unrestricted_Access
             then
-               return Make_Level_Literal (Scope_Depth (Standard_Standard));
+               return Library_Level;
 
             --  For 'Old return the level of the associated entity, if any
 
@@ -617,18 +817,19 @@ package body Accessibility is
                --  Named access types
 
                if Is_Named_Access_Type (Etype (Pre)) then
-                  return Make_Level_Literal (Typ_Access_Level (Etype (Pre)));
+                  return Type_Access_Level (Etype (Pre));
 
                --  Anonymous access types
 
                elsif Is_Entity_Name (Pre)
                  and then Ekind (Entity (Pre)) not in Subprogram_Kind
-                 and then Present (Get_Dynamic_Accessibility (Entity (Pre)))
+                 and then Present (Extra_Accessibility (Entity (Pre)))
                  and then Level = Dynamic_Level
                then
                   pragma Assert (Is_Anonymous_Access_Type (Etype (Pre)));
-                  return New_Occurrence_Of
-                           (Get_Dynamic_Accessibility (Entity (Pre)), Loc);
+                  return (S => False,
+                          N => New_Occurrence_Of
+                                 (Extra_Accessibility (Entity (Pre)), Loc));
 
                --  Otherwise the level is treated in a similar way as
                --  aggregates according to RM 6.1.1 (35.1/4) which concerns
@@ -637,8 +838,7 @@ package body Accessibility is
                --  declaration.
 
                else
-                  return Make_Level_Literal
-                           (Innermost_Master_Scope_Depth (Expr));
+                  return Enclosing_Master_Level (Expr);
                end if;
 
             else
@@ -671,48 +871,45 @@ package body Accessibility is
                                    and then
                                      Wrapped_Statements (Scope (E)) =
                                                            Current_Subprogram))
-              and then (In_Return_Value (Expr) or else In_Return_Context)
+              and then (In_Return_Context or else In_Return_Value (Expr))
             then
-               return Make_Level_Literal (Scope_Depth (Standard_Standard));
+               return Library_Level;
 
             --  Formal parameters with an extra accessibility formal, as well
             --  as stand-alone objects of an anonymous access type (SAOOAAAT).
 
             elsif (Is_Formal (E) or else Ekind (E) in E_Constant | E_Variable)
-              and then Present (Get_Dynamic_Accessibility (E))
-              and then Level in Dynamic_Level | Zero_On_Dynamic_Level
+              and then Present (Extra_Accessibility (E))
+              and then Level in Dynamic_Level | Library_On_Dynamic_Level
             then
-               if Level = Zero_On_Dynamic_Level then
-                  return Make_Level_Literal (Scope_Depth (Standard_Standard));
-               end if;
+               --  Return the library level if explicitly requested
+
+               if Level = Library_On_Dynamic_Level then
+                  return Library_Level;
 
                --  No_Dynamic_Accessibility_Checks restriction override for
                --  alternative accessibility model.
 
-               if Allow_Alt_Model
+               elsif Allow_Alt_Model
                  and then No_Dynamic_Accessibility_Checks_Enabled (E)
                then
                   --  In the alternative model the level is that of the
                   --  designated type entity's context.
 
                   if Debug_Flag_Underscore_B then
-                     return Make_Level_Literal (Typ_Access_Level (Etype (E)));
-
-                  --  Otherwise the level depends on the entity's context
-
-                  elsif Is_Formal (E) then
-                     return Make_Level_Literal
-                              (Subprogram_Access_Level
-                                (Enclosing_Subprogram (E)));
+                     return Make_Level_Value
+                              (Static_Type_Access_Level (Etype (E)));
                   else
-                     return Make_Level_Literal
-                              (Scope_Depth (Enclosing_Dynamic_Scope (E)));
+                     return Make_Level_Value (Static_Local_Access_Level (E));
                   end if;
-               end if;
 
                --  Return the dynamic level in the normal case
 
-               return New_Occurrence_Of (Get_Dynamic_Accessibility (E), Loc);
+               else
+                  return
+                    (S => False,
+                     N => New_Occurrence_Of (Extra_Accessibility (E), Loc));
+               end if;
 
             --  Return the library level for formal parameters or stand-alone
             --  objects of an anonymous access type without extra accessibility
@@ -723,21 +920,59 @@ package body Accessibility is
             elsif (Is_Formal (E) or else Ekind (E) in E_Constant | E_Variable)
               and then Is_Anonymous_Access_Type (Etype (E))
               and then not Is_Local_Anonymous_Access (Etype (E))
-              and then Level in Dynamic_Level | Zero_On_Dynamic_Level
+              and then Level in Dynamic_Level | Library_On_Dynamic_Level
             then
-               return Make_Level_Literal (Scope_Depth (Standard_Standard));
+               return Library_Level;
+
+            --  The accessibility level of a return object with an anonymous
+            --  access type is that of the result subtype of the enclosing
+            --  function (RM 3.10.2(13.2)).
+
+            elsif Is_Return_Object (E)
+              and then Is_Anonymous_Access_Type (Etype (E))
+            then
+               declare
+                  Enclosing_Func : constant Entity_Id :=
+                    Return_Applies_To (Scope (E));
+                  Extra_Formal : constant Entity_Id :=
+                    Extra_Accessibility_Of_Result (Enclosing_Func);
+
+               begin
+                  --  Within a return statement (extended in this case), the
+                  --  accessibility level of the result subtype is that of the
+                  --  master of the call (RM 3.10.2(14.5)).
+
+                  if Present (Extra_Formal) and then Level = Dynamic_Level then
+                     return (S => False,
+                             N => New_Occurrence_Of (Extra_Formal, Loc));
+
+                  --  Without extra accessibility formal in the dynamic case,
+                  --  or if explicitly requested, return the library level.
+
+                  elsif Level in Dynamic_Level | Library_On_Dynamic_Level then
+                     return Library_Level;
+
+                  --  Otherwise the level of the declaration of the subtype
+
+                  else
+                     return Subprogram_Access_Level (Enclosing_Func);
+                  end if;
+               end;
 
             --  Initialization procedures have a special extra accessibility
             --  parameter associated with the level at which the object
             --  being initialized exists
 
-            elsif Ekind (E) = E_Record_Type
+            elsif Level = Dynamic_Level
+              and then Ekind (E) = E_Record_Type
               and then Is_Limited_Record (E)
               and then Current_Scope = Init_Proc (E)
               and then Present (Init_Proc_Level_Formal (Current_Scope))
             then
-               return New_Occurrence_Of
-                        (Init_Proc_Level_Formal (Current_Scope), Loc);
+               return
+                 (S => False,
+                  N => New_Occurrence_Of
+                         (Init_Proc_Level_Formal (Current_Scope), Loc));
 
             --  Current instance of the type is deeper than that of the type
             --  according to RM 3.10.2 (21).
@@ -750,12 +985,20 @@ package body Accessibility is
                  and then No_Dynamic_Accessibility_Checks_Enabled (E)
                  and then Debug_Flag_Underscore_B
                then
-                  return Make_Level_Literal (Typ_Access_Level (E));
+                  return Make_Level_Value (Static_Type_Access_Level (E));
                end if;
 
                --  Normal path
 
-               return Make_Level_Literal (Typ_Access_Level (E) + 1);
+               if Static then
+                  return (S => True, U => Static_Type_Access_Level (E) + 1);
+               else
+                  return
+                    (S => False,
+                     N => Make_Op_Add (Loc,
+                            Left_Opnd  => Dynamic_Type_Access_Level (E),
+                            Right_Opnd => Make_Level_Literal (Uint_1)));
+               end if;
 
             --  Move up the renamed entity or object if it came from source
             --  since expansion may have created a dummy renaming under
@@ -773,7 +1016,7 @@ package body Accessibility is
             --  Objects of a named access type get their level from their type
 
             elsif Is_Named_Access_Type (Etype (E)) then
-               return Make_Level_Literal (Typ_Access_Level (Etype (E)));
+               return Type_Access_Level (Etype (E));
 
             --  Check if E is an expansion-generated renaming of an iterator
             --  by examining Related_Expression. If so, determine the
@@ -789,25 +1032,26 @@ package body Accessibility is
                and then Is_Subprogram (Scope (E))
                and then Present (Init_Proc_Level_Formal (Scope (E)))
             then
-               return New_Occurrence_Of
-                        (Init_Proc_Level_Formal (Scope (E)), Loc);
+               return
+                 (S => False,
+                  N => New_Occurrence_Of
+                         (Init_Proc_Level_Formal (Scope (E)), Loc));
 
             --  Formal object of generic subprogram - get the level of the
             --  subprogram
 
             elsif Is_Formal_Object (E) and then Is_Subprogram (Scope (E)) then
-               return Make_Level_Literal (Subprogram_Access_Level (Scope (E)));
+               return Subprogram_Access_Level (Scope (E));
 
-            --  Normal object - get the depth of the enclosing dynamic scope
+            --  Normal object - get the local access level
 
             else
-               return Make_Level_Literal
-                        (Scope_Depth (Enclosing_Dynamic_Scope (E)));
+               return Local_Access_Level (E);
             end if;
 
          --  Handle indexed and selected components including the special cases
-         --  whereby there is an implicit dereference, a component of a
-         --  composite type, or a function call in prefix notation.
+         --  where there is an implicit dereference, a component of a composite
+         --  type, or a function call in prefix notation.
 
          when N_Indexed_Component | N_Selected_Component | N_Slice =>
             Pre := Prefix (E);
@@ -831,52 +1075,26 @@ package body Accessibility is
             if Nkind (Expr) = N_Function_Call then
                return Function_Call_Or_Allocator_Level (Expr);
 
-            --  If the prefix is a named access type, then we are dealing
-            --  with an implicit deferences. In that case the level is that
-            --  of the named access type in the prefix.
+            elsif Is_Captured_Function_Call (Expr) then
+               return Function_Call_Or_Allocator_Level
+                        (Prefix (Constant_Value (Entity (Prefix (Expr)))));
 
-            elsif Is_Named_Access_Type (Etype (Pre)) then
-               return Make_Level_Literal (Typ_Access_Level (Etype (Pre)));
-
-            --  The current expression is a named access type, so there is no
-            --  reason to look at the prefix. Instead obtain the level of E's
-            --  named access type.
+            --  Objects of a named access type get their level from their type
 
             elsif Is_Named_Access_Type (Etype (E)) then
-               return Make_Level_Literal (Typ_Access_Level (Etype (E)));
+               return Type_Access_Level (Etype (E));
 
-            --  A nondiscriminant selected component where the component
-            --  is an anonymous access type means that its associated
-            --  level is that of the containing type - see RM 3.10.2 (16).
+            --  The level of a nondiscriminant component of an anonymous access
+            --  type is that of its containing type (RM 3.10.2(7)).
 
             --  Note that when restriction No_Dynamic_Accessibility_Checks is
-            --  in effect we treat discriminant components as regular
-            --  components.
+            --  in effect we treat discriminants as regular components.
 
-            elsif
-              (Nkind (E) = N_Selected_Component
-                and then Ekind (Etype (E))   =  E_Anonymous_Access_Type
-                and then Ekind (Etype (Pre)) /= E_Anonymous_Access_Type
-                and then (not (Nkind (Selector_Name (E)) in N_Has_Entity
-                                and then Ekind (Entity (Selector_Name (E)))
-                                           = E_Discriminant)
-
-                           --  The alternative accessibility models both treat
-                           --  discriminants as regular components.
-
-                           or else (No_Dynamic_Accessibility_Checks_Enabled (E)
-                                     and then Allow_Alt_Model)))
-
-              --  Arrays featuring components of anonymous access components
-              --  get their corresponding level from their containing type's
-              --  declaration.
-
-              or else
-                (Nkind (E) = N_Indexed_Component
-                  and then Ekind (Etype (E)) = E_Anonymous_Access_Type
-                  and then Ekind (Etype (Pre)) in Array_Kind
-                  and then Ekind (Component_Type (Base_Type (Etype (Pre))))
-                             = E_Anonymous_Access_Type)
+            elsif Ekind (Etype (E)) = E_Anonymous_Access_Type
+              and then (Is_Local_Anonymous_Access (Etype (E))
+                         or else
+                           (No_Dynamic_Accessibility_Checks_Enabled (E)
+                             and then Allow_Alt_Model))
             then
                --  When restriction No_Dynamic_Accessibility_Checks is active
                --  and -gnatd_b set, the level is that of the designated type.
@@ -885,13 +1103,32 @@ package body Accessibility is
                  and then No_Dynamic_Accessibility_Checks_Enabled (E)
                  and then Debug_Flag_Underscore_B
                then
-                  return Make_Level_Literal (Typ_Access_Level (Etype (E)));
+                  return
+                    Make_Level_Value (Static_Type_Access_Level (Etype (E)));
                end if;
 
                --  Otherwise proceed normally
 
-               return
-                 Make_Level_Literal (Typ_Access_Level (Etype (Prefix (E))));
+               if Is_Access_Type (Etype (Pre)) then
+                  return Type_Access_Level (Designated_Type (Etype (Pre)));
+               else
+                  return Type_Access_Level (Etype (Pre));
+               end if;
+
+            --  If the prefix is of a named access type, then we are dealing
+            --  with an implicit dereference. Do the same as for an explicit
+            --  one below.
+
+            elsif Is_Named_Access_Type (Etype (Pre)) then
+               return Type_Access_Level (Etype (Pre));
+
+            --  Likewise if the prefix is of an anonymous access type or a
+            --  type with implicit dereference.
+
+            elsif Ekind (Etype (Pre)) = E_Anonymous_Access_Type
+              or else Has_Implicit_Dereference (Etype (Pre))
+            then
+               return Accessibility_Level (Prefix (E));
 
             --  The accessibility calculation routine that handles function
             --  calls (Function_Call_Or_Allocator_Level) assumes, in the case
@@ -904,56 +1141,135 @@ package body Accessibility is
             --  a function call, which tells us that one of its components has
             --  been identified and is being accessed.
 
-            elsif Nkind (Pre) = N_Function_Call
-              and then not Is_Named_Access_Type (Etype (Pre))
-            then
-               --  Even if the result is not used "in it entirety", if the call
-               --  has an accessibility level tied to that of the result of the
-               --  enclosing function, it is nevertheless considered to define
-               --  the result for the purpose of determining its master and its
-               --  accessibility level by the RM 3.10.2(10.5/5) rule.
+            elsif Nkind (Pre) = N_Function_Call then
+               return Enclosing_Master_Level (Expr);
 
-               if (Ekind (Etype (Pre)) = E_Anonymous_Access_Type
-                    or else Has_Implicit_Dereference (Etype (Pre)))
-                 and then (In_Return_Value (E) or else In_Return_Context)
-               then
-                  return Function_Call_Or_Allocator_Level (Prefix (E));
-               end if;
-
-               return Make_Level_Literal (Innermost_Master_Scope_Depth (Expr));
-
-            --  Otherwise, continue recursing over the expression prefixes
+            --  Otherwise, continue recursing over the expression prefix
 
             else
                return Accessibility_Level (Prefix (E));
             end if;
 
+         --  Conditional expressions: the accessibility level is the level of
+         --  the evaluated dependent expression (RM 3.10.2(9.1)).
+
+         when N_Case_Expression =>
+            --  If the expression is static, perform a static computation
+
+            if Is_Static_Expression (Expression (E)) then
+               declare
+                  Alt : Node_Id;
+
+               begin
+                  Alt := First (Alternatives (E));
+                  while Present (Alt) loop
+                     if Choices_Match (Expression (E), Discrete_Choices (Alt))
+                       = Match
+                     then
+                        return Accessibility_Level (Expression (Alt));
+                     end if;
+
+                     Next (Alt);
+                  end loop;
+
+                  raise Program_Error;
+               end;
+
+            --  Or else, the expression is dynamic so, if the level is also
+            --  dynamic, we can perform a dynamic computation.
+
+            elsif Level = Dynamic_Level then
+               declare
+                  New_Alts : constant List_Id := New_List;
+                  New_Case : constant Node_Id :=
+                    Make_Case_Expression (Loc,
+                      Expression   => Duplicate_Subexpr (Expression (E)),
+                      Alternatives => New_Alts);
+
+                  Alt : Node_Id;
+
+               begin
+                  Alt := First (Alternatives (E));
+                  while Present (Alt) loop
+                     Append_To (New_Alts,
+                       Make_Case_Expression_Alternative (Sloc (Alt),
+                         Discrete_Choices => Discrete_Choices (Alt),
+                         Expression       =>
+                           Accessibility_Level (Expression (Alt)).N));
+
+                     Next (Alt);
+                  end loop;
+
+                  return (S => False, N => New_Case);
+               end;
+
+            --  Otherwise, the expression is dynamic but the level is static,
+            --  so return the library level to null out the check.
+
+            else
+               pragma Assert (Level = Library_On_Dynamic_Level);
+               return Library_Level;
+            end if;
+
+         when N_If_Expression =>
+            declare
+               Condition  : constant Node_Id := First (Expressions (E));
+               Then_Expr  : constant Node_Id := Next (Condition);
+               Else_Expr  : constant Node_Id := Next (Then_Expr);
+
+            begin
+               --  If the condition is static, perform a static computation
+
+               if Is_Static_Expression (Condition) then
+                  return
+                    (if Is_True (Expr_Value (Condition))
+                     then Accessibility_Level (Then_Expr)
+                     else Accessibility_Level (Else_Expr));
+
+               --  Or else, the condition is dynamic so, if the level is also
+               --  dynamic, we can perform a dynamic computation.
+
+               elsif Level = Dynamic_Level then
+                  return
+                    (S => False,
+                     N => Make_If_Expression (Loc,
+                            Expressions => New_List (
+                              Duplicate_Subexpr (Condition),
+                              Accessibility_Level (Then_Expr).N,
+                              Accessibility_Level (Else_Expr).N)));
+
+               --  Otherwise, the condition is dynamic but the level is static,
+               --  so return the library level to null out the check.
+
+               else
+                  pragma Assert (Level = Library_On_Dynamic_Level);
+                  return Library_Level;
+               end if;
+            end;
+
          --  Qualified expressions
 
          when N_Qualified_Expression =>
-            if Is_Named_Access_Type (Etype (E)) then
-               return Make_Level_Literal (Typ_Access_Level (Etype (E)));
-            else
-               return Accessibility_Level (Expression (E));
-            end if;
+            return Accessibility_Level (Expression (E));
 
-         --  Handle function calls
+         --  Function calls
 
          when N_Function_Call =>
             return Function_Call_Or_Allocator_Level (E);
 
-         --  Explicit dereference accessibility level calculation
+         --  Explicit dereferences: the accessibility level of a view of an
+         --  object or subprogram designated by an access value is the same
+         --  as that of the access type (RM 3.10.2(15)).
 
          when N_Explicit_Dereference =>
             Pre := Original_Node (Prefix (E));
 
-            --  The prefix is a named access type so the level is taken from
-            --  its type.
+            --  For a named access type, the level of its declaration
 
             if Is_Named_Access_Type (Etype (Pre)) then
-               return Make_Level_Literal (Typ_Access_Level (Etype (Pre)));
+               return Type_Access_Level (Etype (Pre));
 
-            --  Otherwise, recurse deeper
+            --  For an anonymous access type, recurse deeper
 
             else
                return Accessibility_Level (Prefix (E));
@@ -962,38 +1278,44 @@ package body Accessibility is
          --  Type conversions
 
          when N_Type_Conversion | N_Unchecked_Type_Conversion =>
-            --  View conversions are special in that they require use to
+            --  View conversions are special in that they require us to
             --  inspect the expression of the type conversion.
 
             --  Allocators of anonymous access types are internally generated,
             --  so recurse deeper in that case as well.
 
+            --  In Ada 95, implement the combination RM95 6.2(10) & 6.5(18) as
+            --  clarified by AI95-0316 and required by ACATS CD10002.
+
             if Is_View_Conversion (E)
               or else Ekind (Etype (E)) = E_Anonymous_Access_Type
+              or else (Ada_Version <= Ada_95
+                        and then (In_Return_Context
+                                   or else In_Return_Value (Expr))
+                        and then Is_By_Reference_Type (Etype (Expression (E))))
             then
                return Accessibility_Level (Expression (E));
 
-            --  We don't care about the master if we are looking at a named
-            --  access type.
+            --  Once the conversion to a named access type passes the required
+            --  accessibility checks, the accessibility level of the designated
+            --  object is the same as that of the access type (RM 3.10.2(15)).
 
             elsif Is_Named_Access_Type (Etype (E)) then
-               return Make_Level_Literal (Typ_Access_Level (Etype (E)));
+               return Type_Access_Level (Etype (E));
 
-            --  In section RM 3.10.2 (10/4) the accessibility rules for
+            --  In the RM 3.10.2(10) bullet, the accessibility rules for
             --  aggregates and value conversions are outlined. Are these
             --  followed in the case of initialization of an object ???
 
-            --  Should use Innermost_Master_Scope_Depth ???
-
             else
-               return Accessibility_Level (Current_Scope);
+               return Enclosing_Master_Level (Expr);
             end if;
 
          --  Default to the type accessibility level for the type of the
          --  expression's entity.
 
          when others =>
-            return Make_Level_Literal (Typ_Access_Level (Etype (E)));
+            return Type_Access_Level (Etype (E));
       end case;
    end Accessibility_Level;
 
@@ -1024,7 +1346,8 @@ package body Accessibility is
         and then not Scope_Suppress.Suppress (Accessibility_Check)
         and then not No_Dynamic_Accessibility_Checks_Enabled (Ref)
         and then
-          (Type_Access_Level (Etype (Exp)) > Type_Access_Level (PtrT)
+          (Static_Type_Access_Level (Etype (Exp))
+             > Static_Type_Access_Level (PtrT)
             or else
               (Is_Class_Wide_Type (Etype (Exp))
                 and then Scope (PtrT) /= Current_Scope))
@@ -1173,7 +1496,7 @@ package body Accessibility is
          Cond :=
            Make_Op_Gt (Loc,
              Left_Opnd  => Cond,
-             Right_Opnd => Accessibility_Level (N, Dynamic_Level));
+             Right_Opnd => Dynamic_Accessibility_Level (N));
 
          --  Due to the complexity and side effects of the check, utilize an if
          --  statement instead of the regular Program_Error circuitry.
@@ -1245,14 +1568,15 @@ package body Accessibility is
    begin
       if Present (Extra_Accessibility_Of_Result (Func))
         and then not Has_Level_Tied_To_Explicitly_Aliased_Parameter (Exp)
+        and then Nkind (Exp) /= N_Null
       then
          Insert_Action (Insert_Node,
            Make_Raise_Program_Error (Loc,
              Condition =>
                Make_Op_Gt (Loc,
                  Left_Opnd  =>
-                   Accessibility_Level
-                     (Exp, Dynamic_Level, In_Return_Context => True),
+                   Dynamic_Accessibility_Level
+                     (Exp, In_Return_Context => True),
                  Right_Opnd => New_Occurrence_Of
                    (Extra_Accessibility_Of_Result (Func), Loc)),
              Reason    => PE_Accessibility_Check_Failed),
@@ -1283,8 +1607,8 @@ package body Accessibility is
                       N_Type_Conversion | N_Unchecked_Type_Conversion
             or else (Is_Entity_Name (Exp)
                       and then Is_Formal (Entity (Exp)))
-            or else Scope_Depth (Enclosing_Dynamic_Scope (Etype (Exp))) >
-                      Subprogram_Access_Level (Func))
+            or else Static_Type_Access_Level (Etype (Exp))
+                      > Static_Subprogram_Access_Level (Func))
       then
          declare
             Tag_Node : Node_Id;
@@ -1364,9 +1688,7 @@ package body Accessibility is
                 Condition =>
                   Make_Op_Gt (Loc,
                     Left_Opnd  => Build_Get_Access_Level (Loc, Tag_Node),
-                    Right_Opnd =>
-                      Make_Integer_Literal (Loc,
-                        Subprogram_Access_Level (Func))),
+                    Right_Opnd => Dynamic_Subprogram_Access_Level (Func)),
                 Reason    => PE_Accessibility_Check_Failed),
               Suppress => Access_Check);
          end;
@@ -1405,10 +1727,10 @@ package body Accessibility is
       elsif not Has_Anonymous_Access_Discriminant (Typ) then
          return;
 
-      --  We ignore coextensions as they cannot be implemented under the
-      --  "small integer" model.
+      --  We ignore dynamic coextensions as they cannot be implemented under
+      --  the "small integer" model.
 
-      elsif Is_Static_Coextension (N) or else Is_Dynamic_Coextension (N) then
+      elsif Is_Dynamic_Coextension (N) then
          return;
 
       --  If we are allocating a function result, then that function will
@@ -1426,8 +1748,8 @@ package body Accessibility is
            Make_Raise_Program_Error (Loc,
              Condition =>
                Make_Op_Gt (Loc,
-                 Left_Opnd  => Accessibility_Level (Exp, Dynamic_Level),
-                 Right_Opnd => Accessibility_Level (N, Dynamic_Level)),
+                 Left_Opnd  => Dynamic_Accessibility_Level (Exp),
+                 Right_Opnd => Dynamic_Accessibility_Level (N)),
              Reason    => PE_Accessibility_Check_Failed),
            Suppress => Access_Check);
 
@@ -1456,9 +1778,8 @@ package body Accessibility is
                  Make_Raise_Program_Error (Loc,
                    Condition =>
                      Make_Op_Gt (Loc,
-                       Left_Opnd  =>
-                         Accessibility_Level (Discr_Exp, Dynamic_Level),
-                       Right_Opnd => Accessibility_Level (N, Dynamic_Level)),
+                       Left_Opnd  => Dynamic_Accessibility_Level (Discr_Exp),
+                       Right_Opnd => Dynamic_Accessibility_Level (N)),
                    Reason    => PE_Accessibility_Check_Failed),
                  Suppress => Access_Check);
             end if;
@@ -1648,14 +1969,14 @@ package body Accessibility is
       --  extra access level object and when accessibility checks are enabled.
 
       if Present (Param_Ent)
-        and then Present (Get_Dynamic_Accessibility (Param_Ent))
+        and then Present (Extra_Accessibility (Param_Ent))
         and then not Accessibility_Checks_Suppressed (Param_Ent)
         and then not Accessibility_Checks_Suppressed (Typ)
       then
          --  Obtain the parameter's accessibility level
 
          Param_Level :=
-           New_Occurrence_Of (Get_Dynamic_Accessibility (Param_Ent), Loc);
+           New_Occurrence_Of (Extra_Accessibility (Param_Ent), Loc);
 
          --  Use the dynamic accessibility parameter for the function's result
          --  when one has been created instead of statically referring to the
@@ -1684,8 +2005,7 @@ package body Accessibility is
          --  Otherwise get the type's accessibility level normally
 
          else
-            Type_Level :=
-              Make_Integer_Literal (Loc, Deepest_Type_Access_Level (Typ));
+            Type_Level := Dynamic_Type_Access_Level (Typ, Deepest => True);
          end if;
 
          --  Raise Program_Error if the accessibility level of the access
@@ -1785,10 +2105,11 @@ package body Accessibility is
       procedure Accessibility_Error is
          Suffix : constant String :=
            (if Is_Expression_Function_Or_Completion (Scope_Id)
-            then "in expression function"
-            else "in return");
+            then " in expression function (RM 6.8(5))"
+            else " in return (RM 6.5(5.9))");
          Message : constant String :=
-           "level of type of access discriminant is too deep " & Suffix;
+           "accessibility level of access discriminant is too deep"
+           & Suffix;
 
       begin
          --  In an instance, this is a runtime check, but one we know will fail
@@ -1851,11 +2172,14 @@ package body Accessibility is
                                           | N_Simple_Return_Statement);
 
       --  Only perform checks on record types with access discriminants and
-      --  functions present in the source.
+      --  functions present in the source, but no checks are needed for the
+      --  return synthesized in a function whose body has been wrapped in a
+      --  nested _Wrapped_Statements function.
 
       if not Is_Record_Type (R_Type)
         or else not Has_Anonymous_Access_Discriminant (R_Type)
         or else not Comes_From_Source (Scope_Id)
+        or else Present (Wrapped_Statements (Scope_Id))
       then
          return;
       end if;
@@ -1964,9 +2288,8 @@ package body Accessibility is
       --  Apply the RM 3.10.2(12.4) rule to formal parameters
 
       elsif Is_Entity_Name (Unqual) and then Is_Formal (Entity (Unqual)) then
-         if Static_Accessibility_Level
-              (Unqual, Zero_On_Dynamic_Level, In_Return_Context => True)
-                > Subprogram_Access_Level (Scope_Id)
+         if Static_Accessibility_Level (Unqual, In_Return_Context => True)
+              > Static_Subprogram_Access_Level (Scope_Id)
          then
             Accessibility_Error;
          end if;
@@ -2216,8 +2539,11 @@ package body Accessibility is
            and then Ekind (Etype (Disc)) = E_Anonymous_Access_Type
            and then
              Static_Accessibility_Level
-               (Assoc_Expr, Zero_On_Dynamic_Level, In_Return_Context => True)
-                 > Subprogram_Access_Level (Scope_Id)
+               (Assoc_Expr,
+                In_Return_Context =>
+                  No (Obj_Decl)
+                    or else Is_Return_Object (Defining_Identifier (Obj_Decl)))
+               > Static_Subprogram_Access_Level (Scope_Id)
          then
             Accessibility_Error;
          end if;
@@ -2240,46 +2566,72 @@ package body Accessibility is
       end loop;
    end Check_Return_Construct_Accessibility;
 
-   -------------------------------
-   -- Deepest_Type_Access_Level --
-   -------------------------------
+   ---------------------------------
+   -- Dynamic_Accessibility_Level --
+   ---------------------------------
 
-   function Deepest_Type_Access_Level
-     (Typ             : Entity_Id;
-      Allow_Alt_Model : Boolean := True) return Uint
+   function Dynamic_Accessibility_Level
+     (Expr              : Node_Id;
+      In_Return_Context : Boolean := False;
+      Allow_Alt_Model   : Boolean := True) return Node_Id
    is
    begin
-      if Ekind (Typ) = E_Anonymous_Access_Type
-        and then not Is_Local_Anonymous_Access (Typ)
-        and then Nkind (Associated_Node_For_Itype (Typ)) = N_Object_Declaration
-      then
-         --  No_Dynamic_Accessibility_Checks override for alternative
-         --  accessibility model.
+      return
+        Accessibility_Level (Expr              => Expr,
+                             Level             => Dynamic_Level,
+                             Static            => False,
+                             In_Return_Context => In_Return_Context,
+                             Allow_Alt_Model   => Allow_Alt_Model).N;
+   end Dynamic_Accessibility_Level;
 
-         if Allow_Alt_Model
-           and then No_Dynamic_Accessibility_Checks_Enabled (Typ)
-         then
-            return Type_Access_Level (Typ, Allow_Alt_Model);
-         end if;
+   --------------------------------
+   -- Dynamic_Local_Access_Level --
+   --------------------------------
 
-         --  Typ is the type of an Ada 2012 stand-alone object of an anonymous
-         --  access type.
+   function Dynamic_Local_Access_Level (E : Entity_Id) return Node_Id is
+      Loc          : constant Source_Ptr := Sloc (E);
+      Static_Level : constant Uint       := Static_Local_Access_Level (E);
+      Subp         : constant Entity_Id  := Enclosing_Subprogram (E);
 
-         return
-           Scope_Depth (Enclosing_Dynamic_Scope
-                         (Defining_Identifier
-                           (Associated_Node_For_Itype (Typ))));
-
-      --  For generic formal type, return Int'Last (infinite).
-      --  See comment preceding Is_Generic_Type call in Type_Access_Level.
-
-      elsif Is_Generic_Type (Root_Type (Typ)) then
-         return UI_From_Int (Int'Last);
-
+   begin
+      if Present (Subp) then
+         return Offset_Static_Level (Static_Level, Subp);
       else
-         return Type_Access_Level (Typ, Allow_Alt_Model);
+         return Make_Integer_Literal (Loc, Static_Level);
       end if;
-   end Deepest_Type_Access_Level;
+   end Dynamic_Local_Access_Level;
+
+   -------------------------------------
+   -- Dynamic_Subprogram_Access_Level --
+   -------------------------------------
+
+   function Dynamic_Subprogram_Access_Level (Subp : Entity_Id) return Node_Id
+   is
+   begin
+      if Present (Alias (Subp)) then
+         return Dynamic_Subprogram_Access_Level (Alias (Subp));
+      else
+         return Dynamic_Local_Access_Level (Subp);
+      end if;
+   end Dynamic_Subprogram_Access_Level;
+
+   -------------------------------
+   -- Dynamic_Type_Access_Level --
+   -------------------------------
+
+   function Dynamic_Type_Access_Level
+     (Typ             : Entity_Id;
+      Deepest         : Boolean := False;
+      Allow_Alt_Model : Boolean := True) return Node_Id
+   is
+   begin
+      return
+        Type_Access_Level (Typ             => Typ,
+                           Deepest         => Deepest,
+                           Static          => False,
+                           Allow_Alt_Model => Allow_Alt_Model,
+                           Assoc_Node      => Empty).N;
+   end Dynamic_Type_Access_Level;
 
    -------------------------
    -- Extra_Accessibility --
@@ -2299,30 +2651,6 @@ package body Accessibility is
          return Empty;
       end if;
    end Extra_Accessibility;
-
-   -------------------------------
-   -- Get_Dynamic_Accessibility --
-   -------------------------------
-
-   function Get_Dynamic_Accessibility (E : Entity_Id) return Entity_Id is
-   begin
-      --  When minimum accessibility is set for E then we utilize it - except
-      --  in a few edge cases like the expansion of select statements where
-      --  generated subprogram may attempt to unnecessarily use a minimum
-      --  accessibility object declared outside of scope.
-
-      --  To avoid these situations where expansion may get complex we verify
-      --  that the minimum accessibility object is within scope.
-
-      if Is_Formal (E)
-        and then Present (Minimum_Accessibility (E))
-        and then In_Open_Scopes (Scope (Minimum_Accessibility (E)))
-      then
-         return Minimum_Accessibility (E);
-      end if;
-
-      return Extra_Accessibility (E);
-   end Get_Dynamic_Accessibility;
 
    -----------------------
    -- Has_Access_Values --
@@ -2403,57 +2731,6 @@ package body Accessibility is
       return False;
    end Has_Anonymous_Access_Discriminant;
 
-   --------------------------------------------
-   -- Has_Unconstrained_Access_Discriminants --
-   --------------------------------------------
-
-   function Has_Unconstrained_Access_Discriminants
-     (Subtyp : Entity_Id) return Boolean
-   is
-      Discr : Entity_Id;
-
-   begin
-      if Has_Discriminants (Subtyp)
-        and then not Is_Constrained (Subtyp)
-      then
-         Discr := First_Discriminant (Subtyp);
-         while Present (Discr) loop
-            if Ekind (Etype (Discr)) = E_Anonymous_Access_Type then
-               return True;
-            end if;
-
-            Next_Discriminant (Discr);
-         end loop;
-      end if;
-
-      return False;
-   end Has_Unconstrained_Access_Discriminants;
-
-   ---------------------------------------------
-   -- Needs_Accessibility_Level_Temp_Or_Check --
-   ---------------------------------------------
-
-   function Needs_Accessibility_Level_Temp_Or_Check
-     (Conditional_Expr : Node_Id) return Boolean
-   is
-      Par : Node_Id;
-   begin
-      if Ekind (Etype (Conditional_Expr)) /= E_Anonymous_Access_Type then
-         return False;
-      end if;
-
-      Par := Parent (Conditional_Expr);
-      while Present (Par)
-        and then Nkind (Par) in N_Case_Expression
-                              | N_If_Expression
-                              | N_Parameter_Association
-      loop
-         Par := Parent (Par);
-      end loop;
-
-      return Nkind (Par) in N_Subprogram_Call | N_Assignment_Statement;
-   end Needs_Accessibility_Level_Temp_Or_Check;
-
    --------------------------------------
    -- Needs_Result_Accessibility_Level --
    --------------------------------------
@@ -2482,7 +2759,9 @@ package body Accessibility is
          --  Only limited types can have access discriminants with
          --  defaults.
 
-         elsif Has_Unconstrained_Access_Discriminants (Comp_Typ) then
+         elsif not Is_Constrained (Comp_Typ)
+           and then Has_Anonymous_Access_Discriminant (Comp_Typ)
+         then
             return True;
 
          elsif Is_Array_Type (Comp_Typ) then
@@ -2579,7 +2858,9 @@ package body Accessibility is
       elsif Is_Tagged_Type (Func_Typ) then
          return not Disable_Tagged_Cases;
 
-      elsif Has_Unconstrained_Access_Discriminants (Func_Typ) then
+      elsif not Is_Constrained (Func_Typ)
+        and then Has_Anonymous_Access_Discriminant (Func_Typ)
+      then
          return True;
 
       elsif Has_Unconstrained_Access_Discriminant_Component (Func_Typ) then
@@ -2591,6 +2872,41 @@ package body Accessibility is
          return False;
       end if;
    end Needs_Result_Accessibility_Level;
+
+   -------------------------
+   -- Offset_Static_Level --
+   -------------------------
+
+   --  An alternate, more sophisticated formula could be:
+   --
+   --    if Extra_Accessibility (Subp) > Static_Accessibility (Subp)
+   --    then Level + Extra_Accessibility (Subp) - Static_Accessibility (Subp)
+   --    else Level
+   --
+   --  and would yield more progressive dynamic levels in call chains, but it
+   --  would complicate the run-time computation and not really buy anything.
+
+   function Offset_Static_Level
+     (Level : Uint;
+      Subp  : Entity_Id) return Node_Id
+   is
+      Loc : constant Source_Ptr := Sloc (Subp);
+
+   begin
+      pragma Assert (Is_Subprogram (Subp));
+
+      if Present (Extra_Accessibility_Of_Subprogram (Subp)) then
+         return
+           Make_Op_Add (Loc,
+             Left_Opnd  =>
+               New_Occurrence_Of
+                 (Extra_Accessibility_Of_Subprogram (Subp), Loc),
+             Right_Opnd => Make_Integer_Literal (Loc, Level));
+
+      else
+         return Make_Integer_Literal (Loc, Level);
+      end if;
+   end Offset_Static_Level;
 
    ------------------------------------------
    -- Prefix_With_Safe_Accessibility_Level --
@@ -2664,31 +2980,69 @@ package body Accessibility is
       return True;
    end Prefix_With_Safe_Accessibility_Level;
 
-   -----------------------------
-   -- Subprogram_Access_Level --
-   -----------------------------
-
-   function Subprogram_Access_Level (Subp : Entity_Id) return Uint is
-   begin
-      if Present (Alias (Subp)) then
-         return Subprogram_Access_Level (Alias (Subp));
-      else
-         return Scope_Depth (Enclosing_Dynamic_Scope (Subp));
-      end if;
-   end Subprogram_Access_Level;
-
    --------------------------------
    -- Static_Accessibility_Level --
    --------------------------------
 
    function Static_Accessibility_Level
      (Expr              : Node_Id;
-      Level             : Static_Accessibility_Level_Kind;
+      Object_Decl_Level : Boolean := False;
       In_Return_Context : Boolean := False) return Uint
    is
+      Level : constant Accessibility_Level_Kind :=
+                (if Object_Decl_Level
+                 then Accessibility.Object_Decl_Level
+                 else Library_On_Dynamic_Level);
+
    begin
-      return Intval (Accessibility_Level (Expr, Level, In_Return_Context));
+      return
+        Accessibility_Level (Expr              => Expr,
+                             Level             => Level,
+                             Static            => True,
+                             In_Return_Context => In_Return_Context,
+                             Allow_Alt_Model   => True).U;
    end Static_Accessibility_Level;
+
+   -------------------------------
+   -- Static_Local_Access_Level --
+   -------------------------------
+
+   function Static_Local_Access_Level (E : Entity_Id) return Uint is
+   begin
+      return Scope_Depth (Enclosing_Dynamic_Scope (E));
+   end Static_Local_Access_Level;
+
+   ------------------------------------
+   -- Static_Subprogram_Access_Level --
+   ------------------------------------
+
+   function Static_Subprogram_Access_Level (Subp : Entity_Id) return Uint is
+   begin
+      if Present (Alias (Subp)) then
+         return Static_Subprogram_Access_Level (Alias (Subp));
+      else
+         return Static_Local_Access_Level (Subp);
+      end if;
+   end Static_Subprogram_Access_Level;
+
+   ------------------------------
+   -- Static_Type_Access_Level --
+   ------------------------------
+
+   function Static_Type_Access_Level
+     (Typ             : Entity_Id;
+      Deepest         : Boolean := False;
+      Allow_Alt_Model : Boolean := True;
+      Assoc_Node      : Node_Id := Empty) return Uint
+   is
+   begin
+      return
+        Type_Access_Level (Typ             => Typ,
+                           Deepest         => Deepest,
+                           Static          => True,
+                           Allow_Alt_Model => Allow_Alt_Model,
+                           Assoc_Node      => Assoc_Node).U;
+   end Static_Type_Access_Level;
 
    -----------------------
    -- Type_Access_Level --
@@ -2696,13 +3050,58 @@ package body Accessibility is
 
    function Type_Access_Level
      (Typ             : Entity_Id;
-      Allow_Alt_Model : Boolean   := True;
-      Assoc_Ent       : Entity_Id := Empty) return Uint
+      Deepest         : Boolean;
+      Static          : Boolean;
+      Allow_Alt_Model : Boolean;
+      Assoc_Node      : Node_Id) return Level_T
    is
+      Loc : constant Source_Ptr := Sloc (Typ);
+
+      function Make_Result (E : Entity_Id; Off : Uint) return Level_T is
+        (if Present (E)
+         then (if Static
+               then (S => True,
+                     U => Static_Local_Access_Level (E) + Off)
+               else (S => False,
+                     N => (if Off = Uint_0
+                           then Dynamic_Local_Access_Level (E)
+                           else Make_Op_Add (Loc,
+                                  Dynamic_Local_Access_Level (E),
+                                  Make_Integer_Literal (Loc, Off)))))
+         else (if Static
+               then (S => True, U => Off)
+               else (S => False, N => Make_Integer_Literal (Loc, Off))));
+      --  Compute the result as the sum of the level of E and the offset Off
+
+      function Type_Access_Level (T : Entity_Id) return Level_T is
+        (Type_Access_Level (T, Deepest, Static, Allow_Alt_Model, Assoc_Node));
+      --  Renaming of the enclosing function to facilitate recursive calls
+
+      --  Local variables
+
       Btyp    : Entity_Id := Base_Type (Typ);
       Def_Ent : Entity_Id;
 
+   --  Start of processing for Type_Access_Level
+
    begin
+      if Ekind (Typ) = E_Anonymous_Access_Type
+        and then not Is_Local_Anonymous_Access (Typ)
+        and then Nkind (Associated_Node_For_Itype (Typ)) = N_Object_Declaration
+        and then Deepest
+
+         --  No_Dynamic_Accessibility_Checks override for alternative
+         --  accessibility model.
+
+        and then not (Allow_Alt_Model
+                       and then No_Dynamic_Accessibility_Checks_Enabled (Typ))
+      then
+         --  Typ is the type of an Ada 2012 stand-alone object of an anonymous
+         --  access type.
+
+         return Make_Result
+           (Defining_Identifier (Associated_Node_For_Itype (Typ)), Uint_0);
+
       --  Ada 2005 (AI-230): For most cases of anonymous access types, we
       --  simply use the level where the type is declared. This is true for
       --  stand-alone object declarations, and for anonymous access types
@@ -2711,7 +3110,7 @@ package body Accessibility is
       --  the cases of access parameters, return objects of an anonymous access
       --  type, and, in Ada 95, access discriminants of limited types.
 
-      if Is_Access_Type (Btyp) then
+      elsif Is_Access_Type (Btyp) then
          if Ekind (Btyp) = E_Anonymous_Access_Type then
             --  No_Dynamic_Accessibility_Checks restriction override for
             --  alternative accessibility model.
@@ -2723,20 +3122,21 @@ package body Accessibility is
                --  type is always that of the designated type.
 
                if Debug_Flag_Underscore_B then
-                  return Type_Access_Level
-                           (Designated_Type (Btyp), Allow_Alt_Model);
+                  return Type_Access_Level (Designated_Type (Btyp));
                end if;
 
-               --  When an anonymous access type's Assoc_Ent is specified,
+               --  When an anonymous access type's Assoc_Node is specified,
                --  calculate the result based on the general accessibility
                --  level routine.
 
                --  We would like to use Associated_Node_For_Itype here instead,
                --  but in some cases it is not fine grained enough ???
 
-               if Present (Assoc_Ent) then
-                  return Static_Accessibility_Level
-                           (Assoc_Ent, Object_Decl_Level);
+               if Present (Assoc_Node) then
+                  return Make_Result
+                    (Empty,
+                     Static_Accessibility_Level
+                       (Assoc_Node, Object_Decl_Level => True));
                end if;
 
                --  Otherwise take the context of the anonymous access type into
@@ -2749,10 +3149,9 @@ package body Accessibility is
                             (Associated_Node_For_Itype (Typ));
 
                if Present (Def_Ent) then
-                  --  When the defining entity is a subprogram then we know the
-                  --  anonymous access type Typ has been generated to either
-                  --  describe an anonymous access type formal or an anonymous
-                  --  access result type.
+                  --  When the defining entity is a subprogram, then we know
+                  --  that the anonymous access type Typ has been generated
+                  --  for either an access formal or an access result.
 
                   --  Since we are only interested in the formal case, avoid
                   --  the anonymous access result type.
@@ -2762,20 +3161,23 @@ package body Accessibility is
                                    and then Etype (Def_Ent) = Typ)
                   then
                      --  When the type comes from an anonymous access
-                     --  parameter, the level is that of the subprogram
-                     --  declaration.
+                     --  parameter, the level is that of the parameter
+                     --  in the called subprogram.
 
-                     return Scope_Depth (Def_Ent);
+                     if In_Open_Scopes (Def_Ent) then
+                        return Make_Result (First_Formal (Def_Ent), Uint_0);
+
+                     --  The level is the deepest possible in the caller
+
+                     else
+                        return Make_Result (Empty, UI_From_Int (Int'Last));
+                     end if;
 
                   --  When the type is an access discriminant, the level is
                   --  that of the type.
 
                   elsif Ekind (Def_Ent) = E_Discriminant then
-                     return Scope_Depth
-                       (if Present (Full_View (Scope (Def_Ent))) then
-                           Full_View (Scope (Def_Ent))
-                        else
-                           Scope (Def_Ent));
+                     return Make_Result (Scope (Def_Ent), Uint_0);
                   end if;
                end if;
 
@@ -2785,7 +3187,7 @@ package body Accessibility is
             --  fail static accessibility checks.
 
             elsif not Is_Local_Anonymous_Access (Typ) then
-               return Scope_Depth (Standard_Standard);
+               return Make_Result (Empty, Scope_Depth (Standard_Standard));
 
             --  If this is a return object, the accessibility level is that of
             --  the result subtype of the enclosing function. The test here is
@@ -2806,8 +3208,7 @@ package body Accessibility is
                       (Defining_Identifier (Associated_Node_For_Itype (Btyp))))
             then
                return
-                 Type_Access_Level
-                   (Etype (Enclosing_Subprogram (Btyp)), Allow_Alt_Model);
+                 Type_Access_Level (Etype (Enclosing_Subprogram (Btyp)));
             end if;
          end if;
 
@@ -2829,30 +3230,30 @@ package body Accessibility is
            and then Nkind (Associated_Node_For_Itype (Typ)) =
                                                  N_Discriminant_Specification
          then
-            return Scope_Depth (Enclosing_Dynamic_Scope (Btyp)) + 1;
+            return Make_Result (Btyp, Uint_1);
          end if;
       end if;
 
       --  Return library level for a generic formal type. This is done because
-      --  RM(10.3.2) says that "The statically deeper relationship does not
-      --  apply to ... a descendant of a generic formal type". Rather than
+      --  RM 3.10.2(19.4) says that "The statically deeper relationship does
+      --  not apply to ... a descendant of a generic formal type". Rather than
       --  checking at each point where a static accessibility check is
       --  performed to see if we are dealing with a formal type, this rule is
-      --  implemented by having Type_Access_Level and Deepest_Type_Access_Level
-      --  return extreme values for a formal type; Deepest_Type_Access_Level
-      --  returns Int'Last. By calling the appropriate function from among the
-      --  two, we ensure that the static accessibility check will pass if we
-      --  happen to run into a formal type. More specifically, we should call
-      --  Deepest_Type_Access_Level instead of Type_Access_Level whenever the
-      --  call occurs as part of a static accessibility check and the error
-      --  case is the case where the type's level is too shallow (as opposed
-      --  to too deep).
+      --  implemented by returning extreme values for a formal type depending
+      --  on the Deepest parameter. More specifically, Deepest should be passed
+      --  as True whenever the call occurs as part of a static accessibility
+      --  check and the error case is the case where the type's level is too
+      --  shallow (as opposed to too deep).
 
       if Is_Generic_Type (Root_Type (Btyp)) then
-         return Scope_Depth (Standard_Standard);
+         if Deepest then
+            return Make_Result (Empty, UI_From_Int (Int'Last));
+         else
+            return Make_Result (Empty, Scope_Depth (Standard_Standard));
+         end if;
       end if;
 
-      return Scope_Depth (Enclosing_Dynamic_Scope (Btyp));
+      return Make_Result (Btyp, Uint_0);
    end Type_Access_Level;
 
 end Accessibility;

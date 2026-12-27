@@ -43,6 +43,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-data-ref.h"
 #include "tree-ssa-loop-niter.h"
 #include "tree-hash-traits.h"
+#include "vec-perm-indices.h"
 
 /* This file should be included last.  */
 #include "riscv-vector-costs.h"
@@ -346,6 +347,23 @@ variable_vectorized_p (class loop *loop, stmt_vec_info stmt_info,
 		   || type != load_vec_info_type));
 }
 
+/* Return the pattern result if the original definition of VAR is replaced by
+   a pattern stmt.  Otherwise, return VAR.  */
+static tree
+get_pattern_var (tree var, loop_vec_info loop_vinfo)
+{
+  stmt_vec_info stmt_info;
+
+  if ((stmt_info = loop_vinfo->lookup_def (var))
+      && STMT_VINFO_IN_PATTERN_P (stmt_info))
+    {
+      stmt_info = STMT_VINFO_RELATED_STMT (stmt_info);
+      var = gimple_get_lhs (stmt_info->stmt);
+    }
+
+  return var;
+}
+
 /* Compute local live ranges of each vectorized variable.
    Note that we only compute local live ranges (within a block) since
    local live ranges information is accurate enough for us to determine
@@ -426,6 +444,7 @@ costs::compute_local_live_ranges (
 		  if (variable_vectorized_p (loop, program_point.stmt_info,
 					     *node, var, false))
 		    {
+		      var = get_pattern_var (var, loop_vinfo);
 		      biggest_mode
 			= get_biggest_mode (biggest_mode,
 					    TYPE_MODE (TREE_TYPE (var)));
@@ -503,7 +522,7 @@ compute_nregs_for_mode (loop_vec_info loop_vinfo, machine_mode mode,
 			machine_mode biggest_mode, int lmul)
 {
   unsigned int rgroup_size = LOOP_VINFO_LENS (loop_vinfo).is_empty ()
-			       ? 1
+			       ? loop_vinfo->suggested_unroll_factor
 			       : LOOP_VINFO_LENS (loop_vinfo).length ();
   unsigned int mode_size = GET_MODE_SIZE (mode).to_constant ();
   unsigned int biggest_size = GET_MODE_SIZE (biggest_mode).to_constant ();
@@ -643,44 +662,26 @@ costs::need_additional_vector_vars_p (stmt_vec_info stmt_info,
   return false;
 }
 
-/* Return the LMUL of the current analysis.  */
-static int
-compute_estimated_lmul (loop_vec_info loop_vinfo, machine_mode mode)
+/* Return the estimated VF before applying suggested_unroll_factor.  */
+static unsigned int
+estimated_base_vf (loop_vec_info loop_vinfo)
 {
-  gcc_assert (GET_MODE_BITSIZE (mode).is_constant ());
-  int regno_alignment = riscv_get_v_regno_alignment (loop_vinfo->vector_mode);
-  if (riscv_vls_mode_p (loop_vinfo->vector_mode))
-    return regno_alignment;
-  else
-    {
-      int estimated_vf = vect_vf_for_cost (loop_vinfo);
-      int estimated_lmul = estimated_vf * GET_MODE_BITSIZE (mode).to_constant ()
-			   / TARGET_MIN_VLEN;
-      if (estimated_lmul > RVV_M8)
-	return RVV_M8;
-      else
-	return estimated_lmul;
-    }
-  return 0;
+  return estimated_poly_value
+    (exact_div (LOOP_VINFO_VECT_FACTOR (loop_vinfo),
+		loop_vinfo->suggested_unroll_factor));
 }
 
-/* Compute LMUL based on the ratio of biggest to smallest type size.
-   This is used for RVV_CONV_DYNAMIC.  */
+/* Return the LMUL of the current analysis.  */
 static int
-compute_lmul_from_conversion_ratio (machine_mode biggest_mode,
-				    machine_mode smallest_mode)
+estimate_lmul (loop_vec_info loop_vinfo, machine_mode mode)
 {
-  gcc_assert (GET_MODE_BITSIZE (biggest_mode).is_constant ());
-  gcc_assert (GET_MODE_BITSIZE (smallest_mode).is_constant ());
-
-  unsigned int biggest_size = GET_MODE_BITSIZE (biggest_mode).to_constant ();
-  unsigned int smallest_size = GET_MODE_BITSIZE (smallest_mode).to_constant ();
-
-  int lmul = biggest_size / smallest_size;
-  lmul = std::min (lmul, (int) RVV_M8);
-  lmul = std::max (lmul, (int) RVV_M1);
-
-  return lmul;
+  gcc_assert (GET_MODE_BITSIZE (mode).is_constant ());
+  int estimated_vf = estimated_base_vf (loop_vinfo);
+  int estimated_lmul = estimated_vf * GET_MODE_BITSIZE (mode).to_constant ()
+    / TARGET_MIN_VLEN;
+  estimated_lmul = std::min (estimated_lmul, (int) RVV_M8);
+  estimated_lmul = std::max (estimated_lmul, (int) RVV_M1);
+  return estimated_lmul;
 }
 
 /* Update the live ranges according PHI.
@@ -885,12 +886,7 @@ costs::compute_live_ranges_and_lmul (loop_vec_info loop_vinfo,
   update_local_live_ranges (loop_vinfo, program_points_per_bb,
 			    live_ranges_per_bb, &biggest_mode);
 
-  if (rvv_max_lmul == RVV_CONV_DYNAMIC)
-    lmul = compute_lmul_from_conversion_ratio (biggest_mode, smallest_mode);
-  else
-    lmul = compute_estimated_lmul (loop_vinfo, biggest_mode);
-
-  gcc_assert (lmul <= RVV_M8);
+  lmul = estimate_lmul (loop_vinfo, biggest_mode);
 }
 
 /* Helper to clean up live range data structures.  */
@@ -915,30 +911,9 @@ costs::cleanup_live_range_data (hash_map<basic_block, vec<stmt_point>>
   live_ranges_per_bb.empty ();
 }
 
-/* Compute LMUL for RVV_CONV_DYNAMIC mode based on conversion ratio.  */
-void
-costs::compute_conversion_dynamic_lmul (loop_vec_info loop_vinfo)
-{
-  hash_map<basic_block, vec<stmt_point>> program_points_per_bb;
-  hash_map<basic_block, hash_map<tree, pair>> live_ranges_per_bb;
-  machine_mode biggest_mode, smallest_mode;
-  int lmul;
-
-  compute_live_ranges_and_lmul (loop_vinfo, program_points_per_bb,
-				live_ranges_per_bb, biggest_mode,
-				smallest_mode, lmul);
-
-  /* Store the computed LMUL and biggest mode for later comparison
-     in cost model.  */
-  m_computed_lmul_from_conv = lmul;
-  m_biggest_mode_for_conv = biggest_mode;
-
-  cleanup_live_range_data (program_points_per_bb, live_ranges_per_bb);
-}
-
-/* Compute the maximum live V_REGS and check for unexpected spills.  */
+/* Compute the maximum live V_REGS and check for spills.  */
 bool
-costs::has_unexpected_spills_p (loop_vec_info loop_vinfo)
+costs::has_spills_p (loop_vec_info loop_vinfo)
 {
   hash_map<basic_block, vec<stmt_point>> program_points_per_bb;
   hash_map<basic_block, hash_map<tree, pair>> live_ranges_per_bb;
@@ -953,7 +928,8 @@ costs::has_unexpected_spills_p (loop_vec_info loop_vinfo)
      sequence.  We can support live range shrink if it can give us
      big improvement in the future.  */
   bool has_spills = false;
-  if (lmul > RVV_M1 && !live_ranges_per_bb.is_empty ())
+  if ((lmul > RVV_M1 || loop_vinfo->suggested_unroll_factor > 1)
+      && !live_ranges_per_bb.is_empty ())
     {
       unsigned int max_nregs = 0;
       for (hash_map<basic_block, hash_map<tree, pair>>::iterator iter
@@ -1004,18 +980,19 @@ costs::analyze_loop_vinfo (loop_vec_info loop_vinfo)
 void
 costs::record_lmul_spills (loop_vec_info loop_vinfo)
 {
-  /* Detect whether the LOOP has unexpected spills.  */
-  record_potential_unexpected_spills (loop_vinfo);
+  /* Detect whether the LOOP spills.  */
+  record_potential_spills (loop_vinfo);
 }
 
 /* Analyze the vectorized program statements and use dynamic LMUL
-   heuristic to detect whether the loop has unexpected spills.  */
+   heuristic to detect whether the loop spills.  */
 void
-costs::record_potential_unexpected_spills (loop_vec_info loop_vinfo)
+costs::record_potential_spills (loop_vec_info loop_vinfo)
 {
   /* We only want to apply the heuristic if LOOP_VINFO is being
      vectorized for VLA and known NITERS VLS loop.  */
-  if (rvv_max_lmul == RVV_DYNAMIC
+  if ((rvv_max_lmul == RVV_DYNAMIC
+       || rvv_max_lmul == RVV_CONV_DYNAMIC)
       && (m_cost_type == VLA_VECTOR_COST
 	  || (m_cost_type == VLS_VECTOR_COST
 	      && LOOP_VINFO_NITERS_KNOWN_P (loop_vinfo))))
@@ -1023,12 +1000,10 @@ costs::record_potential_unexpected_spills (loop_vec_info loop_vinfo)
       bool post_dom_available_p = dom_info_available_p (CDI_POST_DOMINATORS);
       if (!post_dom_available_p)
 	calculate_dominance_info (CDI_POST_DOMINATORS);
-      m_has_unexpected_spills_p = has_unexpected_spills_p (loop_vinfo);
+      m_has_spills_p = has_spills_p (loop_vinfo);
       if (!post_dom_available_p)
 	free_dominance_info (CDI_POST_DOMINATORS);
     }
-  else if (rvv_max_lmul == RVV_CONV_DYNAMIC)
-    compute_conversion_dynamic_lmul (loop_vinfo);
 }
 
 /* Decide whether to use the unrolling heuristic described above
@@ -1163,6 +1138,47 @@ compare_loop_overhead (loop_vec_info this_loop_vinfo,
   return 0;
 }
 
+/* Decide whether the LMUL of this or the OTHER cost is preferable if we are
+   using dynamic LMUL selection.  Return -1 if the current cost is better, 1 if
+   the other is better, and 0 if they are equal.  */
+
+int
+costs::compare_lmul_to (const vector_costs *uncast_other) const
+{
+  auto other = static_cast<const costs *> (uncast_other);
+  auto this_loop_vinfo = as_a<loop_vec_info> (this->m_vinfo);
+  auto other_loop_vinfo = as_a<loop_vec_info> (other->m_vinfo);
+
+  if (rvv_max_lmul != RVV_DYNAMIC
+      && rvv_max_lmul != RVV_CONV_DYNAMIC)
+    return 0;
+
+  if (rvv_max_lmul == RVV_CONV_DYNAMIC
+      && this->m_smallest_type_lmul1_p != other->m_smallest_type_lmul1_p)
+    {
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_NOTE, vect_location,
+			 "Preferring %s loop because its narrowest"
+			 " access fits a single vector register\n",
+			 GET_MODE_NAME ((this->m_smallest_type_lmul1_p
+					 ? this_loop_vinfo
+					 : other_loop_vinfo)->vector_mode));
+      return this->m_smallest_type_lmul1_p ? -1 : 1;
+    }
+
+  /* Then filter out spilling modes.  */
+  if (this->m_has_spills_p != other->m_has_spills_p)
+    {
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_NOTE, vect_location,
+			 "Preferring smaller LMUL loop because"
+			 " it has unexpected spills\n");
+      return !this->m_has_spills_p ? -1 : 1;
+    }
+
+  return 0;
+}
+
 bool
 costs::better_main_loop_than_p (const vector_costs *uncast_other) const
 {
@@ -1177,6 +1193,10 @@ costs::better_main_loop_than_p (const vector_costs *uncast_other) const
 		     vect_vf_for_cost (this_loop_vinfo),
 		     GET_MODE_NAME (other_loop_vinfo->vector_mode),
 		     vect_vf_for_cost (other_loop_vinfo));
+
+  int diff = compare_lmul_to (uncast_other);
+  if (diff)
+    return diff < 0;
 
   /* Apply the unrolling heuristic described above m_unrolled_vls_niters.  */
   if (bool (m_unrolled_vls_stmts) != bool (other->m_unrolled_vls_stmts)
@@ -1193,93 +1213,6 @@ costs::better_main_loop_than_p (const vector_costs *uncast_other) const
 	  return other_prefer_unrolled;
 	}
     }
-  else if (rvv_max_lmul == RVV_CONV_DYNAMIC)
-    {
-      if (this->m_computed_lmul_from_conv > 0
-	  && other->m_computed_lmul_from_conv > 0
-	  && this->m_biggest_mode_for_conv != VOIDmode)
-	{
-	  int this_vf = vect_vf_for_cost (this_loop_vinfo);
-	  int other_vf = vect_vf_for_cost (other_loop_vinfo);
-
-	  /* Get element size from the biggest mode.  */
-	  unsigned int element_bits
-	    = GET_MODE_BITSIZE (this->m_biggest_mode_for_conv).to_constant ();
-
-	  /* Estimate LMUL from VF * element_size / MIN_VLEN.  */
-	  int this_lmul = (this_vf * element_bits) / TARGET_MIN_VLEN;
-	  int other_lmul = (other_vf * element_bits) / TARGET_MIN_VLEN;
-
-	  /* Clamp to valid LMUL range.  */
-	  this_lmul = MAX (1, MIN (this_lmul, 8));
-	  other_lmul = MAX (1, MIN (other_lmul, 8));
-
-	  int target_lmul = this->m_computed_lmul_from_conv;
-
-	  /* Prefer the LMUL that exactly matches our computed ratio.  */
-	  if (this_lmul == target_lmul && other_lmul != target_lmul)
-	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_NOTE, vect_location,
-				 "Preferring LMUL=%d loop because it matches"
-				 " conversion ratio (other LMUL=%d)\n",
-				 this_lmul, other_lmul);
-	      return true;
-	    }
-	  else if (this_lmul != target_lmul && other_lmul == target_lmul)
-	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_NOTE, vect_location,
-				 "Preferring other LMUL=%d loop because it"
-				 " matches conversion ratio"
-				 " (this LMUL=%d)\n", other_lmul, this_lmul);
-	      return false;
-	    }
-	}
-    }
-  else if (rvv_max_lmul == RVV_DYNAMIC)
-    {
-      if (other->m_has_unexpected_spills_p)
-	{
-	  if (dump_enabled_p ())
-	    dump_printf_loc (MSG_NOTE, vect_location,
-			     "Preferring smaller LMUL loop because"
-			     " it has unexpected spills\n");
-	  return true;
-	}
-      else if (riscv_vla_mode_p (other_loop_vinfo->vector_mode))
-	{
-	  if (LOOP_VINFO_NITERS_KNOWN_P (other_loop_vinfo))
-	    {
-	      if (maybe_gt (LOOP_VINFO_INT_NITERS (this_loop_vinfo),
-			    LOOP_VINFO_VECT_FACTOR (this_loop_vinfo)))
-		{
-		  if (dump_enabled_p ())
-		    dump_printf_loc (MSG_NOTE, vect_location,
-				     "Keep current LMUL loop because"
-				     " known NITERS exceed the new VF\n");
-		  return false;
-		}
-	    }
-	  else
-	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_NOTE, vect_location,
-				 "Keep current LMUL loop because"
-				 " it is unknown NITERS\n");
-	      return false;
-	    }
-	}
-    }
-  /* If NITERS is unknown, we should not use VLS modes to vectorize
-     the loop since we don't support partial vectors for VLS modes,
-     that is, we will have full vectors (VLSmodes) on loop body
-     and partial vectors (VLAmodes) on loop epilogue which is very
-     inefficient.  Instead, we should apply partial vectors (VLAmodes)
-     on loop body without an epilogue on unknown NITERS loop.  */
-  else if (!LOOP_VINFO_NITERS_KNOWN_P (this_loop_vinfo)
-	   && m_cost_type == VLS_VECTOR_COST)
-    return false;
 
   /* Fall back to generic costing if either iteration count is unknown.  For
      known iteration counts, include loop overhead when comparing different
@@ -1290,7 +1223,7 @@ costs::better_main_loop_than_p (const vector_costs *uncast_other) const
       || !LOOP_VINFO_NITERS_KNOWN_P (other_loop_vinfo))
     return vector_costs::better_main_loop_than_p (other);
 
-  int diff = compare_inside_loop_cost (other);
+  diff = compare_inside_loop_cost (other);
   if (diff != 0)
     return diff < 0;
 
@@ -1332,8 +1265,12 @@ segment_loadstore_group_size (enum vect_cost_for_stmt kind,
    the factor represents the relative cost increase (2x, 4x, 8x).
    For LMUL <= 1, returns 1 (no scaling).  */
 static unsigned
-get_lmul_cost_scaling (machine_mode mode)
+get_lmul_cost_scaling (vect_cost_for_stmt kind, machine_mode mode)
 {
+  /* Already scaled by element count.  */
+  if (kind == vector_gather_load || kind == vector_scatter_store)
+    return 1;
+
   enum vlmul_type vlmul = get_vlmul (mode);
 
   /* Cost scaling based on LMUL and data processed.
@@ -1568,15 +1505,138 @@ costs::adjust_stmt_cost (enum vect_cost_for_stmt kind, loop_vec_info loop,
 
   /* Apply LMUL cost scaling uniformly to all vector operations.
      Larger LMUL values have higher latency and register pressure,
-     which affects performance regardless of loop structure.  */
+     which affects performance regardless of loop structure.
+     Permutes use dedicated per-LMUL cost tables instead of linear
+     scaling.  */
   if (VECTOR_TYPE_P (vectype))
     {
-      unsigned lmul_factor = get_lmul_cost_scaling (TYPE_MODE (vectype));
-      if (lmul_factor > 1)
-	stmt_cost *= lmul_factor;
+      gcc_checking_assert (kind != vec_perm);
+      stmt_cost *= get_lmul_cost_scaling (kind, TYPE_MODE (vectype));
     }
 
   return stmt_cost;
+}
+
+/* Determine the costs of a permute-sequence member.  If it is a gather,
+   we scale it according to the cost's permute_cost.  Otherwise, just scale it
+   regularly.  */
+
+static unsigned
+vec_perm_op_cost (const vec_perm_op &op)
+{
+  if (op.type == VEC_PERM_OP_GATHER)
+    {
+      const cpu_vector_cost *costs = get_vector_costs ();
+      enum vlmul_type vlmul
+	= is_frac_vlmul_p (op.mode) ? LMUL_1 : get_vlmul (op.mode);
+      if (riscv_vla_mode_p (op.mode))
+	return costs->vla->permute_cost[vlmul];
+      return costs->vls->permute_cost[vlmul];
+    }
+  return get_lmul_cost_scaling (vec_perm, op.mode);
+}
+
+/* Get a permute list from NODE's data if any.  */
+
+static vec<perm_cost_info> *
+slp_node_perms (slp_tree node)
+{
+  if (!node || !node->data)
+    return nullptr;
+  if (SLP_TREE_PERMUTE_P (node))
+    return &static_cast<vect_permute_data *> (node->data)->perms;
+  if (SLP_TREE_TYPE (node) == load_vec_info_type
+      || SLP_TREE_TYPE (node) == store_vec_info_type)
+    return &static_cast<vect_load_store_data *> (node->data)->perms;
+  if (SLP_TREE_TYPE (node) == call_vec_info_type)
+    return &static_cast<vect_call_data *> (node->data)->perms;
+  return nullptr;
+}
+
+/* Determine the costs of NODE's gather with type VECTYPE and COUNT.  */
+
+unsigned
+costs::vec_perm_cost (int count, slp_tree node, tree vectype)
+{
+  machine_mode mode = TYPE_MODE (vectype);
+  vec_perm_op gather = {VEC_PERM_OP_GATHER, mode};
+
+  vec<perm_cost_info> *perms = slp_node_perms (node);
+  if (!perms || perms->is_empty ())
+    return count * vec_perm_op_cost (gather);
+
+  machine_mode op_mode = mode;
+  if (SLP_TREE_PERMUTE_P (node))
+    {
+      gcc_assert (SLP_TREE_CHILDREN (node).length ());
+      op_mode = TYPE_MODE (SLP_TREE_VECTYPE (SLP_TREE_CHILDREN (node)[0]));
+    }
+
+  unsigned cost = 0;
+  unsigned nperms = 0;
+  auto_vec<vec_perm_op, 8> perm_ops;
+  for (const perm_cost_info &perm : *perms)
+    {
+      /* Reconstruct the perm indices and let expand_vec_perm_const fill the
+	 ops we use to implement the gather.  */
+      vec_perm_builder sel;
+      bool ok = tree_to_vec_perm_builder (&sel, perm.mask);
+      gcc_assert (ok);
+      vec_perm_indices indices (sel, perm.ninputs,
+				GET_MODE_NUNITS (op_mode));
+
+      perm_ops.truncate (0);
+      if (!expand_vec_perm_const (mode, op_mode, NULL_RTX, NULL_RTX, NULL_RTX,
+				  indices, &perm_ops)
+	  && perm_ops.is_empty ())
+	perm_ops.safe_push (gather);
+
+      unsigned mask_cost = 0;
+      for (auto op : perm_ops)
+	mask_cost += vec_perm_op_cost (op);
+      cost += perm.n * mask_cost;
+      nperms += perm.n;
+    }
+
+  if (nperms == 0)
+    return count * vec_perm_op_cost (gather);
+
+  return CEIL (cost * count, nperms);
+}
+
+/* Record the smallest type for this loop only considering
+   loads and stores.  */
+
+void
+costs::record_type_sizes (vect_cost_for_stmt kind, stmt_vec_info stmt_info,
+			  tree vectype)
+{
+  /* We include scalar load and store because strided and gather accesses are
+     costed as scalar loads.  */
+  bool load_p = (kind == vector_load || kind == unaligned_load
+		 || kind == vector_gather_load || kind == scalar_load);
+  bool store_p = (kind == vector_store || kind == unaligned_store
+		  || kind == vector_scatter_store || kind == scalar_store);
+  if (!load_p && !store_p)
+    return;
+
+  tree type = NULL_TREE;
+  if (vectype && VECTOR_TYPE_P (vectype)
+      && !VECTOR_BOOLEAN_TYPE_P (vectype))
+    type = TREE_TYPE (vectype);
+  else if (tree lhs = gimple_get_lhs (STMT_VINFO_STMT (stmt_info)))
+    type = TREE_TYPE (lhs);
+
+  if (!type
+      || TREE_CODE (type) == BOOLEAN_TYPE
+      || !TYPE_SIZE (type)
+      || !tree_fits_uhwi_p (TYPE_SIZE (type)))
+    return;
+
+  unsigned HOST_WIDE_INT size = tree_to_uhwi (TYPE_SIZE (type));
+  if (!m_smallest_type
+      || size < tree_to_uhwi (TYPE_SIZE (m_smallest_type)))
+    m_smallest_type = type;
 }
 
 unsigned
@@ -1592,6 +1652,10 @@ costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
       if (tree lhs = gimple_get_lhs (STMT_VINFO_STMT (stmt_info)))
 	vectype = TREE_TYPE (lhs);
     }
+
+  if (stmt_info && node && where == vect_body
+      && m_cost_type != SCALAR_COST)
+    record_type_sizes (kind, stmt_info, SLP_TREE_VECTYPE (node));
 
   int stmt_cost
     = targetm.vectorize.builtin_vectorization_cost (kind, vectype, misalign);
@@ -1611,6 +1675,16 @@ costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
       m_analyzed_vinfo = true;
     }
 
+  /* For store-lanes, the middle-end passes COUNT = NCOPIES * GROUP_SIZE
+     (one per vector in the group).  Normalize COUNT to segment store
+     instructions to avoid scaling the permute overhead.  */
+  if (kind == vector_store)
+    {
+      int group_size = segment_loadstore_group_size (kind, stmt_info, node);
+      if (group_size > 1)
+	count = CEIL (count, group_size);
+    }
+
   if (stmt_info)
     {
       /* If we're applying the VLA vs. VLS unrolling heuristic,
@@ -1622,11 +1696,74 @@ costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
 	m_unrolled_vls_stmts += count * m_unrolled_vls_niters;
     }
 
-  if (vectype)
+  if (kind == vec_perm && m_cost_type != SCALAR_COST
+      && vectype && VECTOR_TYPE_P (vectype))
+    return record_stmt_cost (stmt_info, where,
+			     vec_perm_cost (count, node, vectype));
+
+  if (m_cost_type != SCALAR_COST && vectype)
     stmt_cost = adjust_stmt_cost (kind, loop_vinfo, stmt_info, node, vectype,
 				  stmt_cost);
 
+  stmt_cost = scale_vector_cost (kind, loop_vinfo, stmt_info, node,
+				 vectype, where, stmt_cost);
+
   return record_stmt_cost (stmt_info, where, count * stmt_cost);
+}
+
+unsigned int
+costs::add_slp_cost (slp_tree node,
+		     const array_slice<stmt_info_for_cost> &cost_vec)
+{
+  if (SLP_TREE_MEMORY_ACCESS_TYPE (node) != VMAT_GATHER_SCATTER_IFN)
+    return vector_costs::add_slp_cost (node, cost_vec);
+
+  auto *ls = static_cast<vect_load_store_data *> (node->data);
+  tree vectype = ls->ls_type ? ls->ls_type : SLP_TREE_VECTYPE (node);
+
+  unsigned int sum = 0;
+  for (auto item : cost_vec)
+    {
+      /* Recover the actual vectype and map to gather/scatter costs.  */
+      if (item.kind == scalar_load || item.kind == scalar_store)
+	{
+	  item.vectype = vectype;
+	  item.kind = (item.kind == scalar_load
+		       ? vector_gather_load : vector_scatter_store);
+	}
+      sum += ::add_stmt_cost (this, item.count, item.kind, item.stmt_info,
+			      item.node, item.vectype, item.misalign,
+			      item.where);
+    }
+  return sum;
+}
+
+unsigned
+costs::scale_vector_cost (enum vect_cost_for_stmt kind,
+			  loop_vec_info loop_vinfo,
+			  stmt_vec_info stmt_info, slp_tree node,
+			  tree vectype, vect_cost_model_location where,
+			  unsigned stmt_cost)
+{
+  unsigned int scalar_units = get_scalar_units ();
+  unsigned int vector_units = get_vector_units ();
+
+  /* TODO: we should try to estimate throughput as well
+     as the critical path.  */
+  /* Scale integer vector body costs by the scalar/vector unit ratio.  */
+  if (!costing_for_scalar ()
+      && loop_vinfo
+      && where == vect_body
+      && kind == vector_stmt
+      && !is_reduction (stmt_info, node)
+      && !(stmt_info && STMT_VINFO_GATHER_SCATTER_P (stmt_info))
+      && !(node && mat_gather_scatter_p (SLP_TREE_MEMORY_ACCESS_TYPE (node)))
+      && vectype
+      && VECTOR_INTEGER_TYPE_P (vectype)
+      && scalar_units != 0 && vector_units != 0)
+    stmt_cost = CEIL (stmt_cost * scalar_units, vector_units);
+
+  return stmt_cost;
 }
 
 /* For some target specific vectorization cost which can't be handled per stmt,
@@ -1687,6 +1824,14 @@ costs::finish_cost (const vector_costs *scalar_costs)
 {
   if (loop_vec_info loop_vinfo = dyn_cast<loop_vec_info> (m_vinfo))
     {
+      m_smallest_type_lmul1_p
+	= riscv_get_v_regno_alignment (loop_vinfo->vector_mode) == 1;
+      if (m_smallest_type)
+	m_smallest_type_lmul1_p
+	  = estimated_base_vf (loop_vinfo)
+	  * tree_to_uhwi (TYPE_SIZE (m_smallest_type))
+	  <= (unsigned HOST_WIDE_INT) TARGET_MIN_VLEN;
+
       record_lmul_spills (loop_vinfo);
 
       adjust_vect_cost_per_loop (loop_vinfo);

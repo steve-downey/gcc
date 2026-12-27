@@ -23,10 +23,15 @@
 // <http://www.gnu.org/licenses/>.
 
 #include <format>
+#include <chrono>
 
 namespace std
 {
 _GLIBCXX_BEGIN_NAMESPACE_VERSION
+
+# ifdef _GLIBCXX_USE_WCHAR_T
+  static_assert(__unicode::__literal_encoding_is_unicode<wchar_t>());
+# endif
 
   template<typename _Context>
     typename basic_format_arg<_Context>::handle
@@ -34,7 +39,7 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
     {
       // If _M_type corresponds to a new value of _Arg_t introduced after GCC 16,
       // this function should return a handle that refers to the union member of
-      // _M_val corresponding to that _Arg_t value.	    
+      // _M_val corresponding to that _Arg_t value.
       __throw_format_error("format error: unrecognized argument type");
     }
 
@@ -49,14 +54,20 @@ _GLIBCXX_BEGIN_NAMESPACE_VERSION
 namespace __format
 {
 
- template _Sink_iter<char>
+  template _Sink_iter<char>
    __do_vformat_to<char, 1>(_Sink_iter<char>, string_view,
 			    format_context&);
+  template _Sink_iter<char>
+    __formatter_chrono<char>::
+    _M_format<format_context, 1>(const _ChronoData<char>&, format_context&) const;
 
 # ifdef _GLIBCXX_USE_WCHAR_T
  template _Sink_iter<wchar_t>
    __do_vformat_to<wchar_t, 1>(_Sink_iter<wchar_t>, wstring_view,
 			       wformat_context&);
+ template _Sink_iter<wchar_t>
+    __formatter_chrono<wchar_t>::
+    _M_format<wformat_context, 1>(const _ChronoData<wchar_t>&, wformat_context&) const;
 # endif
 
 } // namespace __format

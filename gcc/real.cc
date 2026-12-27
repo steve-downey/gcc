@@ -1244,74 +1244,23 @@ real_ldexp (REAL_VALUE_TYPE *r, const REAL_VALUE_TYPE *op0, int exp)
     }
 }
 
-/* Determine whether a floating-point value X is infinite.  */
-
+/* Determine whether a floating-point value X is normal.  */
 bool
-real_isinf (const REAL_VALUE_TYPE *r)
+real_isnormal (const REAL_VALUE_TYPE *r, format_helper fmt)
 {
-  return (r->cl == rvc_inf);
-}
+  if (r->cl != rvc_normal)
+    return false;
+  if (!r->decimal)
+    return REAL_EXP (r) >= fmt->emin;
 
-/* Determine whether a floating-point value X is infinite with SIGN.  */
-
-bool
-real_isinf (const REAL_VALUE_TYPE *r, bool sign)
-{
-  return real_isinf (r) && r->sign == sign;
-}
-
-/* Determine whether a floating-point value X is a NaN.  */
-
-bool
-real_isnan (const REAL_VALUE_TYPE *r)
-{
-  return (r->cl == rvc_nan);
-}
-
-/* Determine whether a floating-point value X is a signaling NaN.  */
-bool real_issignaling_nan (const REAL_VALUE_TYPE *r)
-{
-  return real_isnan (r) && r->signalling;
-}
-
-/* Determine whether a floating-point value X is finite.  */
-
-bool
-real_isfinite (const REAL_VALUE_TYPE *r)
-{
-  return (r->cl != rvc_nan) && (r->cl != rvc_inf);
-}
-
-/* Determine whether a floating-point value X is negative.  */
-
-bool
-real_isneg (const REAL_VALUE_TYPE *r)
-{
-  return r->sign;
-}
-
-/* Determine whether a floating-point value X is plus or minus zero.  */
-
-bool
-real_iszero (const REAL_VALUE_TYPE *r)
-{
-  return r->cl == rvc_zero;
-}
-
-/* Determine whether a floating-point value X is zero with SIGN.  */
-
-bool
-real_iszero (const REAL_VALUE_TYPE *r, bool sign)
-{
-  return real_iszero (r) && r->sign == sign;
-}
-
-/* Determine whether a floating-point value X is minus zero.  */
-
-bool
-real_isnegzero (const REAL_VALUE_TYPE *r)
-{
-  return r->sign && r->cl == rvc_zero;
+  /* Confirm fabs(r) >= DBL_MIN, to exclude zero and subnormals.  */
+  char buf[128];
+  REAL_VALUE_TYPE absr;
+  REAL_VALUE_TYPE rmin;
+  decimal_real_arithmetic (&absr, ABS_EXPR, r, NULL);
+  sprintf (buf, "1E%d", fmt->emin - 1);
+  decimal_real_from_string (&rmin, buf);
+  return decimal_do_compare (&absr, &rmin, -1) >= 0;
 }
 
 /* Compare two floating-point objects for bitwise identity.  */
@@ -1424,6 +1373,31 @@ real_can_shorten_arithmetic (machine_mode imode, machine_mode tmode)
 	  && !MODE_COMPOSITE_P (imode));
 }
 
+/* Return true if every value of scalar floating-point mode FROM is exactly
+   representable in scalar floating-point mode TO.  Return false if FROM
+   is a composite format (IBM extended), since its value set is not
+   described by the exponent range and precision of the format.  */
+
+bool
+real_exact_conversion_p (machine_mode to, machine_mode from)
+{
+  gcc_checking_assert (SCALAR_FLOAT_MODE_P (from)
+		       && SCALAR_FLOAT_MODE_P (to));
+  if (from == to)
+    return true;
+  const struct real_format *ffmt = REAL_MODE_FORMAT (from);
+  const struct real_format *tfmt = REAL_MODE_FORMAT (to);
+  return (tfmt->b == ffmt->b
+	  && tfmt->p >= ffmt->p
+	  && tfmt->emin <= ffmt->emin
+	  && tfmt->emax >= ffmt->emax
+	  && tfmt->has_nans >= ffmt->has_nans
+	  && tfmt->has_inf >= ffmt->has_inf
+	  && tfmt->has_signed_zero >= ffmt->has_signed_zero
+	  && tfmt->has_denorm >= ffmt->has_denorm
+	  && !MODE_COMPOSITE_P (from));
+}
+
 /* Render R as an integer.  */
 
 HOST_WIDE_INT
@@ -2231,13 +2205,44 @@ real_from_string3 (REAL_VALUE_TYPE *r, const char *s, format_helper fmt)
 }
 
 /* Initialize R from the wide_int VAL_IN.  Round it to format FMT if
-   FMT is nonnull.  */
+   FMT is nonnull according to RND mode.  If FMT is null, RND must
+   be rnd_even.  */
 
 void
 real_from_integer (REAL_VALUE_TYPE *r, format_helper fmt,
-		   const wide_int_ref &val_in, signop sgn)
+		   const wide_int_ref &val_in, signop sgn,
+		   real_round_kind rnd /* = rnd_even */)
 {
-  if (val_in == 0)
+  if (rnd != rnd_even)
+    {
+      gcc_assert (fmt);
+      REAL_VALUE_TYPE tem;
+      real_from_integer (&tem, VOIDmode, val_in, sgn);
+      real_convert (r, fmt, &tem);
+      if (!real_identical (r, &tem))
+	{
+	  if (rnd == rnd_zero)
+	    rnd = r->sign ? rnd_inf : rnd_ninf;
+	  if (rnd == rnd_inf)
+	    {
+	      if (real_less (r, &tem))
+		{
+		  real_nextafter (&tem, fmt, r, &dconstinf);
+		  *r = tem;
+		}
+	    }
+	  else if (rnd == rnd_ninf)
+	    {
+	      if (real_less (&tem, r))
+		{
+		  real_nextafter (&tem, fmt, r, &dconstninf);
+		  *r = tem;
+		}
+	    }
+	}
+      return;
+    }
+  else if (val_in == 0)
     get_zero (r, 0);
   else
     {
@@ -5327,15 +5332,55 @@ real_copysign (REAL_VALUE_TYPE *r, const REAL_VALUE_TYPE *x)
 }
 
 /* Check whether the real constant value given is an integer.
-   Returns false for signaling NaN.  */
+   Returns false for sNaN, qNaN, +Inf, -Inf and -0.0.  */
 
 bool
 real_isinteger (const REAL_VALUE_TYPE *c, format_helper fmt)
 {
-  REAL_VALUE_TYPE cint;
+  switch (c->cl)
+    {
+    case rvc_zero:
+      if (c->sign)
+	return false;
+      return true;
 
-  real_trunc (&cint, fmt, c);
-  return real_identical (c, &cint);
+    case rvc_inf:
+    case rvc_nan:
+      return false;
+
+    case rvc_normal:
+      break;
+    }
+
+  if (c->decimal)
+    {
+      REAL_VALUE_TYPE cint;
+      decimal_do_fix_trunc (&cint, c);
+      if (fmt)
+	decimal_real_convert (&cint, fmt, &cint);
+      return real_identical (c, &cint);
+    }
+
+  int e = REAL_EXP (c);
+  if (e <= 0)
+    return false;
+  if (e >= SIGNIFICAND_BITS)
+    return true;
+  unsigned int n = SIGNIFICAND_BITS - e;
+  int w = n / HOST_BITS_PER_LONG;
+  int i;
+  for (i = 0; i < w; ++i)
+    if (c->sig[i] != 0)
+      return false;
+
+  unsigned int t = n % HOST_BITS_PER_LONG;
+  if (t != 0)
+    {
+      unsigned long mask = ((unsigned long)1 << t) - 1;
+      if ((c->sig[w] & mask) != 0)
+	return false;
+    }
+  return true;
 }
 
 /* Check whether C is an integer that fits in a HOST_WIDE_INT,
@@ -5344,8 +5389,23 @@ real_isinteger (const REAL_VALUE_TYPE *c, format_helper fmt)
 bool
 real_isinteger (const REAL_VALUE_TYPE *c, HOST_WIDE_INT *int_out)
 {
-  REAL_VALUE_TYPE cint;
+  switch (c->cl)
+    {
+    case rvc_zero:
+      if (c->sign)
+	return false;
+      *int_out = 0;
+      return true;
 
+    case rvc_inf:
+    case rvc_nan:
+      return false;
+
+    case rvc_normal:
+      break;
+    }
+
+  REAL_VALUE_TYPE cint;
   HOST_WIDE_INT n = real_to_integer (c);
   real_from_integer (&cint, VOIDmode, n, SIGNED);
   if (real_identical (c, &cint))
@@ -5354,6 +5414,49 @@ real_isinteger (const REAL_VALUE_TYPE *c, HOST_WIDE_INT *int_out)
       return true;
     }
   return false;
+}
+
+/* Check whether C is an odd integer.  */
+
+bool
+real_isoddinteger (const REAL_VALUE_TYPE *c, format_helper fmt)
+{
+  if (c->cl != rvc_normal)
+    return false;
+
+  if (c->decimal)
+    {
+      /* Step 1. c is not an integer if c != trunc (c).  */
+      REAL_VALUE_TYPE cint;
+      decimal_do_fix_trunc (&cint, c);
+      if (fmt)
+	decimal_real_convert (&cint, fmt, &cint);
+      if (real_identical (c, &cint))
+	return false;
+
+      /* Step 2. t = c / 2.  */
+      cint.uexp--;
+
+      /* Step 3. c is an odd integer if t != trunc (t).  */
+      REAL_VALUE_TYPE hint;
+      decimal_do_fix_trunc (&hint, &cint);
+      if (fmt)
+	decimal_real_convert (&hint, fmt, &hint);
+      return !real_identical (&cint, &hint);
+    }
+
+  int e = REAL_EXP (c);
+  if (e <= 0 || e > SIGNIFICAND_BITS)
+    return false;
+  unsigned int n = SIGNIFICAND_BITS - e;
+  int w = n / HOST_BITS_PER_LONG;
+  int i;
+  for (i = 0; i < w; ++i)
+    if (c->sig[i] != 0)
+      return false;
+  unsigned int t = n % HOST_BITS_PER_LONG;
+  unsigned long mask = (unsigned long)1 << t;
+  return (c->sig[w] & (mask|(mask-1))) == mask;
 }
 
 /* Calculate nextafter (X, Y) or nexttoward (X, Y).  Return true if

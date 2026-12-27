@@ -1,3 +1,538 @@
+2026-12-17  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (__gg__locale_time_from_seconds): Deblundered.
+
+2026-12-15  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (ftime_replace): Whitespace.
+	(__gg__combined_datetime): Align decimal points in addition; use
+	get_scaled_rdigits().
+	* libgcobol.cc (__gg__get_integer_binary_value): Make
+	get_scaled_rdigits global.
+	* libgcobol.h (get_scaled_rdigits): Likewise.
+
+2026-12-15  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (__gg__when_compiled): Use calculated string.
+
+2026-12-15  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (ftime_replace): Require time strings not to have
+	decimal points for the basic common time format.
+	(__gg__formatted_current_date): Likewise.
+	(__gg__formatted_date): Likewise.
+	(__gg__formatted_datetime): Likewise.
+	(__gg__formatted_time): Likewise.
+	(fill_cobol_tm): Likewise.
+	(__gg__test_formatted_datetime): Likewise.
+
+2026-12-11  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (__gg__numval_f): Handle both default decimal point
+	and DECIMAL IS COMMA.
+
+2026-12-09  Robert Dubner  <rdubner@symas.com>
+
+	* charmaps.cc (__gg__miconverter): Handle a pointer that might
+	default to nullptr.
+	* intrinsic.cc (mconvert_to_c_string): Eliminate redundant routine.
+	(is_zulu_format): Require the ZULU time indicator to be an uppercase
+	'Z'.
+	(__gg__formatted_current_date): Likewise.
+	(numval_c): Rewrite the state machine to work properly.
+	(__gg__numval_c): Accept ANYCASE parameter.
+	(__gg__test_numval_c): Likewise.
+	(gets_day_of_week): Flag 0 as error; accept 1..7.
+	(fill_cobol_tm): Rewrite the state machine.
+	(floating_format_tester): Rewrite the state machine.
+	(__gg__locale_date): Eliminate call to mconvert_to_c_string().
+	(__gg__locale_time): Likewise.
+
+2026-12-07  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (convert_to_zulu): Properly incorporate nanoseconds.
+	(__gg__factorial): Reject negative parameter.
+	(__gg__fraction_part): Handle floating-point and fixed-point
+	seperately.
+	(__gg__max): Keep leftmost of values that test equal.
+	(__gg__mod): Implement the logic according to the ISO specification.
+
+2026-12-04  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (floating_format_tester): Refine the state machine that
+	identifies formatting errors and the columns in which they are detected.
+
+2026-12-02  Richard Biener  <rguenther@suse.de>
+
+	PR cobol/129173
+	* configure.ac (LIBGCOBOL_VERSION): Bump to 3:0:0.
+	* configure: Re-generate.
+
+2026-11-20  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (is_alpha_a_number): Bug fix; calculate offset
+	properly.
+	(__gg__parser_set_conditional): Likewise
+	(__gg__match_exception): Match exact EC before category, and match
+	category before EC-ALL.
+
+2026-11-19  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (__gg__refer_from_string): Accept correct value.
+
+2026-11-19  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.map: __gg__char_national has been added to the map.
+	* unstring.cc (unstring_fixed): A bad input pointer is left
+	unchanged; the OVERFLOW flag is still being set.
+	* testsuite/perform-stack.cc: New test.
+	* testsuite/runpath.py: New test.
+
+2026-11-18  Robert Dubner  <rdubner@symas.com>
+
+	* unstring.cc (unstring_fixed): Keep the first listed delimiter when
+	matches start at the same position.
+
+2026-11-18  Robert Dubner  <rdubner@symas.com>
+
+	* unstring.cc (unstring_fixed): When checking for delimiters skip
+	any that are shorter than the current "winner".
+
+2026-11-16  Robert Dubner  <rdubner@symas.com>
+
+	* Makefile.in: Restore generated whitespace.
+
+2026-11-16  Robert Dubner  <rdubner@symas.com>
+
+	* Makefile.am: Add some tests to the build.
+	* Makefile.in: Regenerated.
+	* libgcobol.cc (struct perform_invocation_cleanup): struct for
+	run-time debugging information.
+	(static_assert): Check sizes and signatures.
+	(class perform_stack_update): Support for GDB logical PERFORM
+	backtrace.
+	(__gg__pseudo_return_push): Likewise.
+	(__gg__pseudo_return_pop): Likewise.
+	(__gg__debug_pseudo_return_bookmark): Likewise.
+	(__gg__pseudo_return_flush): Likewise.
+	(__gg__debug_perform_unwind): Likewise.
+	(__gg__allocate): module_name_stack moved elsewhere.
+	* libgcobol.map: New functions added.
+	* perform-stack.h: New file.
+
+2026-11-10  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* configure: Regenerate.
+	* configure.ac: Use AC_CANONICAL_TARGET instead of
+	AC_CANONICAL_SYSTEM.  Remove unneeded AC_SUBST(target_alias).
+
+2026-11-04  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* configure.ac: Replace AC_CONFIG_HEADER with AC_CONFIG_HEADERS.
+
+2026-11-02  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* configure: Regenerate.
+	* configure.ac: Remove AC_LIBTOOL_DLOPEN and change LT_INIT to LT_INIT([dlopen]).
+
+2026-10-26  Robert Dubner  <rdubner@symas.com>
+
+	* charmaps.cc (struct currency_state): Currency state follows
+	its program-id during debugging. Likewise.
+	(__gg__get_currency_state): Likewise.
+	(__gg__activate_currency_state): Likewise.
+	(__gg__new_currency_state): Likewise.
+	(__gg__update_debug_currency_sign): Likewise.
+	* charmaps.h (struct currency_state): Likewise.
+	(__gg__new_currency_state): Likewise.
+	(__gg__get_currency_state): Likewise.
+	(__gg__activate_currency_state): Likewise.
+	(__gg__update_debug_currency_sign): Likewise.
+	* gfileio.cc (do_acu_hyphen_translation): Get rid of compiler
+	warning.
+	(sequential_file_write): Likewise.
+	* libgcobol.cc (struct program_state): Currency state.
+	(initialize_program_state): Likewise.
+	(__gg__push_program_state): Likewise.
+	(__gg__pop_program_state): Likewise.
+	(__gg__push_local_variable): Likewise.
+	(__gg__pop_local_variables): Likewise.
+	* libgcobol.map: Likewise.
+	* valconv.cc (__gg__currency_sign_init): Likewise.
+	(__gg__currency_sign): Likewise.
+
+2026-10-20  Robert Dubner  <rdubner@symas.com>
+
+	* configure.ac: Make --disable-libgcobol-rpath the default.
+	* configure: Regenerate.
+
+2026-10-19  Robert Dubner  <rdubner@symas.com>
+
+	* Makefile.am: Incorporate new files.
+	* Makefile.in: Regenerate.
+	* configure: Regenerate.
+	* configure.ac: Specify linker targets.
+	* libgcobol.spec.in: Switch to LIBGCOBOL_RPATH_SPEC.
+	* README.runpath: New file.
+	* mk-rpath-spec.sh: New file.
+
+2026-10-19  James K. Lowden  <jklowden@cobolworx.com>
+
+	* gcobolio.h (class gcobol_io_t): Class is public for plugin use.
+	(__gg__file_io_funcs): New function.
+	* gfileio.cc (class gcobol_io_t): Use header-file definition.
+
+2026-10-19  James K. Lowden  <jklowden@cobolworx.com>
+
+	* gfileio.cc (sequential_file_write): SEQUENTIAL as 0 ADVANCING, ever.
+
+2026-10-19  James K. Lowden  <jklowden@cobolworx.com>
+
+	* gfileio.cc (__gg__file_io_funcs): New public function.
+	(__gg__file_remove): Whitespace.
+
+2026-10-19  James K. Lowden  <jklowden@cobolworx.com>
+
+	* valconv.cc: Change uc_category_fatal_e to ec_category_fatal_e.
+
+2026-10-19  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (__gg__routine_to_call): Support full name.
+
+2026-10-16  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	* Makefile.in: Regenerate.
+	* acinclude.m4: Include ../config/mmap.m4.
+
+2026-10-16  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* configure: Regenerate.
+
+2026-10-07  Robert Dubner  <rdubner@symas.com>
+
+	* Makefile.am: Include libgcobol.map, libgcobol_compat_gnu.map, and
+	libgcobol_posix.map as -Wl,--version-script inputs.
+	* Makefile.in: Regenerated.
+	* compat/gnu/lib/cbl_gpi.cc (__gg__get_module_names): Minor change
+	to how the external is declared and referenced.
+	(callstack): Likewise.
+	* libgcobol.cc (NO_RDIGITS): Lengthy comment about "How to use
+	symbol versioning".
+	(__gg__module_name_pop): Likewise.
+	* libgcobol.map: New file.
+	* libgcobol_compat_gnu.map: New file.
+	* libgcobol_posix.map: New file.
+
+2026-10-01  Nick Rozinsky  <nick.rozinsky@gmail.com>
+
+	* Makefile.am: Add gettime.cc and posix-clock-gettime.{cbl,cpy}
+	* Makefile.in: Likewise.
+	* posix/t/Makefile: Add gettime smoke test.
+	* posix/cpy/posix-clock-gettime.cpy: New file.
+	* posix/shim/gettime.cc: New file.
+	* posix/shim/timespec.h: New file.
+	* posix/t/gettime.cbl: New file.
+	* posix/udf/posix-clock-gettime.cbl: New file.
+
+2026-10-01  Robert Dubner  <rdubner@symas.com>
+
+	* gfileio.cc (SLASH_CHAR): Support for copied routines, including
+	a copy of the enabling software license.
+	(SLASH_STR): Likewise.
+	(NUM_PREFIX): Likewise.
+	(COB_MODULE_PTR): Likewise.
+	(cob_chk_file_env): Copied routine.
+	(has_directory_separator): Likewise.
+	(looks_absolute): Likewise.
+	(has_acu_hyphen): Likewise.
+	(do_acu_hyphen_translation): Likewise.
+	(prepend_file_path): Likewise.
+	(cob_chk_file_mapping): Likewise.
+	(cob_setup_filename): Likewise.
+	(establish_filename): Use the dollar sign handling routine.
+	* libgcobol.cc (ec_priority): Suppress compiler warning.
+	(default_exception_handler): Eliminate unused variable.
+
+2026-09-30  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/cobrt-file-status.cbl: COPY prototype.
+
+2026-09-30  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/cpy/cblproto.cpy: Remove unused parameter.
+	* compat/gnu/lib/CBL_CLOSE_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_CREATE_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_DELETE_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_READ_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_WRITE_FILE.cbl: Likewise.
+	* compat/gnu/lib/cobrt-file-status.cbl: Likewise.
+
+2026-09-30  James K. Lowden  <jklowden@cobolworx.com>
+
+	* ec.h (enum ec_type_t): Whitespace.
+	* libgcobol.cc (ec_priority): New function.
+	(default_exception_handler): use ec_priority.
+
+2026-09-30  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (__gg__propagate_linkage_offsets): New routine for
+	applying the tables of offsets.
+
+2026-09-29  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* posix/cpy/posix-errno.cpy: Add new OPTIONAL arg.
+	* posix/shim/errno.cc (posix_errno): Set errno if required.
+	* posix/udf/posix-errno.cbl: Add new OPTIONAL arg.
+
+2026-09-29  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (defined): Remove always-on MATCH_DECLARATIVE
+	debugging condition.
+	(__gg__compare_numdisp_alpha): Appease cppcheck.
+
+2026-09-28  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/cbl_get_program_info.3: Update to status quo.
+	* compat/gnu/lib/cbl_gpi.cc (setbasename): Honor return values and
+		return-buf{-len}.
+	(cbl_gpi_cur_status): Likewise.
+	(cbl_gpi_named_status): Likewise.
+	(cbl_gpi_parent_status): Likewise.
+	(cbl_gpi_close_handle): Likewise.
+	(cbl_gpi_first_ep): Update function signature.
+	(cbl_gpi_next_ep): Update function signature.
+	(cbl_gpi_cancel_search_ep): Update function signature.
+	(cbl_gpi_prg_name): Update function signature.
+	(cbl_gpi_nargs): Update function signature.
+	(cbl_gpi_reserved): Update function signature.
+	(cbl_gpi_path_prg_name): Update function signature.
+	(checkflags): Remove old debug messages.
+	(cbl_gpi): Honor return values.
+
+2026-09-28  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/cpy/stored-char-length.cpy: Add PROTOTYPE.
+	* compat/gnu/lib/stored-char-length.cbl: Add COPY to validate
+		prototype.
+
+2026-09-28  Robert Dubner  <rdubner@symas.com>
+	    James K. Lowden  <jklowden@cobolworx.com>
+
+	* libgcobol.cc (format_for_display_internal): Numeric-edited
+	handling.
+	(__gg__move): Likewise.
+	(__gg__compare_numdisp_alpha): Likewise.
+
+2026-09-27  James K. Lowden  <jklowden@cobolworx.com>
+
+	* libgcobol.cc (default_exception_handler): Use ec_status.source_file.
+	(__gg__move_stash_release): Delete blank line.
+
+2026-09-25  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (__gg__call_warning_message): Moved here from
+	compile time.
+	(__gg__resolve_literal_call): New consolidated function.
+	* literal-call-descriptor.h: New file.
+
+2026-09-24  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (find_in_dirs): Use the cached array.
+	(function_handle_from_cobpath): Create the cached array.
+
+2026-09-23  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (do_the_dl_thing): Implement the updated policies.
+	(find_in_dirs): Use modified do_the_dl_thing().
+	(__gg__function_handle_from_cobpath): Honor the call_convention.
+	(function_handle_from_cobpath): Likewise.
+	(__gg__function_handle_from_literal): Likewise.
+	(__gg__function_handle_from_name): Likewise.
+
+2026-09-22  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/cbl_gpi.cc (struct gpi_priv): Fix flawed logic.
+	(getlastprog): Likewise.
+	(callstack): Likewise.
+	(cbl_gpi_cur_status): Likewise.
+	(cbl_gpi_handle_status): Likewise.
+	(cbl_gpi_parent_status): Likewise.
+	(cbl_gpi_close_handle): Likewise.
+
+2026-09-21  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (int128_to_field): Remove rdigits formal parameter.
+	(__gg__int128_to_ascii_numeric_display): Likewise.
+	* valconv.cc (__gg__string_to_numeric_edited): Complete rewrite to
+	use parameters appended by expand_expanded().
+	* valconv.h: Remove rdigits format parameter from
+	__gg__int128_to_ascii_numeric_display.
+
+2026-09-18  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (do_the_dl_thing): New .so policy.
+	(find_in_dirs): Likewise.
+	(__gg__function_handle_from_cobpath): Likewise.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	PR cobol/126633
+	* Makefile.am: Replace udf with lib.
+	* Makefile.in: Likewise.
+	* compat/gnu/udf/cobrt-file-status.cbl: Move to...
+	* compat/gnu/lib/cobrt-file-status.cbl: ...here.
+	* compat/gnu/udf/stored-char-length.cbl: Move to...
+	* compat/gnu/lib/stored-char-length.cbl: ...here.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* Makefile.am: Add CBL_GET_PROGRAM_INFO.cbl and cbl_gpi.cc.
+	* Makefile.in: Likewise.
+	* compat/gnu/cpy/cblproto.cpy: Add CBL_GET_PROGRAM_INFO.
+	* compat/gnu/cpy/cbltypes.cpy: Add cblt-prog-info-params.
+	* compat/gnu/lib/CBL_GET_PROGRAM_INFO.cbl: New file.
+	* compat/gnu/lib/cbl_get_program_info.3: New file.
+	* compat/gnu/lib/cbl_gpi.cc: New file.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* libgcobol.cc (__gg__get_module_names): New function.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* Makefile.in: Update with autoreconf2.69.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/CBL_CHECK_FILE_EXIST.cbl: Use st_mtime.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/CBL_CHECK_FILE_EXIST.cbl: Add 1 to
+	cblte-fe-month.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/CBL_CREATE_FILE.cbl: Do not null-terminate
+	original string.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/cpy/cblproto.cpy: Use RETURN-CODE.
+	* compat/gnu/lib/CBL_CLOSE_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_CREATE_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_OPEN_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_READ_FILE.cbl: Likewise.
+	* compat/gnu/lib/CBL_WRITE_FILE.cbl: Likewise.
+	* compat/gnu/lib/cbl_close_file.3: Document use of RETURN-CODE.
+	* compat/gnu/lib/cbl_create_file.3: Likewise.
+	* compat/gnu/lib/cbl_open_file.3: Likewise.
+	* compat/gnu/lib/cbl_read_file.3: Likewise.
+	* compat/gnu/lib/cbl_write_file.3: Likewise.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/CBL_OPEN_FILE.cbl: Revert.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* compat/gnu/lib/CBL_CREATE_FILE.cbl: Likewise.
+
+2026-09-18  Xavier Del Campo Romero  <xdelcampo@symas.com>
+
+	* Makefile.am: Add missing posix-close.cpy
+
+2026-09-17  Robert Dubner  <rdubner@symas.com>
+
+	* gmath.cc (__gg__int128_to_int128_rounded): Change error handling.
+	* libgcobol.cc (int128_to_field): Likewise.
+	(__gg__int128_to_ascii_numeric_display): New routine for increased
+	speed.
+	* valconv.cc (TOUPPER): Remove.
+	(expand_picture): Remove; it's being done in another routine.
+	(Lindex): Remove.
+	(Rindex): Remove.
+	(__gg__string_to_numeric_edited): Refactor for speed.
+	(__gg__string_to_alpha_edited): Eliminate call to expand_picture().
+	(__gg__currency_sign_init): Formatting.
+	* valconv.h: Change __gg__string_to_numeric_edited() return type.
+
+2026-09-10  Robert Dubner  <rdubner@symas.com>
+
+	* gmath.cc (__gg__conditional_stash_float): New routine supporting
+	faster GENERIC arithmetic.
+	(__gg__add_fixed_phase1): Remove obsolete function.
+	(__gg__addf1_fixed_phase2): Likewise.
+	(__gg__fixed_phase2_assign_to_c): Likewise.
+	(__gg__add_float_phase1): Likewise.
+	(__gg__addf1_float_phase2): Likewise.
+	(__gg__float_phase2_assign_to_c): Likewise.
+	(__gg__addf3): Likewise.
+	(__gg__subtractf1_fixed_phase2): Likewise.
+	(__gg__subtractf2_fixed_phase1): Likewise.
+	(__gg__subtractf1_float_phase2): Likewise.
+	(__gg__subtractf2_float_phase1): Likewise.
+	(__gg__subtractf3): Likewise.
+
+2026-09-09  Robert Dubner  <rdubner@symas.com>
+
+	* common-defs.h (enum cbl_round_t): Ensure storage is 'int'
+	* gmath.cc (__gg__conditional_stash): Make globally accessible.
+	(squeeze_int256): Improve speed.
+	(__gg__int128_to_int128_rounded): Spelling in comment.
+	* libgcobol.cc (int128_to_field): Treat FldPointer as unsigned.
+	(format_for_display_internal): Change name of 'digits_e' to
+	'digits_r'.
+	(is_numeric_display_numeric): Likewise.
+
+2026-09-06  Robert Dubner  <rdubner@symas.com>
+
+	* inspect.cc (the_alpha_and_omega_sbc): Modified.
+	(the_alpha_and_omega_backward_sbc): New routine.
+	(match_lengths_sbc): New routine.
+	(matches_sbc): Improved routine.
+	(set_trailing_bounds_sbc): Likewise.
+	(__gg__inspect_format_1_sbc): Likewise.
+	(__gg__inspect_format_2_sbc): New routine.
+	(__gg__inspect_format_4_sbc): New routine.
+
+2026-09-06  Robert Dubner  <rdubner@symas.com>
+
+	* Makefile.am: Incorporate new unstring.cc file.
+	* Makefile.in: Regenerate.
+	* libgcobol.cc (string_operand): Moved.
+	(__gg__string_1): Likewise.
+	(find_string_24): Likewise.
+	(__gg__string_24): Likewise.
+	(__gg__string): Likewise.
+	(struct unstring_finder_1): Likewise.
+	(struct unstring_finder_24): Likewise.
+	(unstring_fixed): Likewise.
+	(__gg__unstring_1): Likewise.
+	(__gg__unstring_24): Likewise.
+	(__gg__unstring): Likewise.
+	(__gg__move_stash_release): Formatting.
+	* libgcobol.h (__gg__move_literala): New declaration.
+	* unstring.cc: New file.
+
+2026-09-06  Robert Dubner  <rdubner@symas.com>
+
+	* gmath.cc (__gg__multiplyf1_phase2): Remove trailing spaces.
+	(__gg__dividef45): Likewise.
+	(compute_fixed_add): Likewise.
+	(compute_float_add): Likewise.
+	(compute_float_pow): Likewise.
+	(__gg__compute_float): Likewise.
+	(__gg__int128_to_int128_rounded): Repaired and moved to gmath.cc.
+	* gmath.h (GMATH_H_): Irrelevant change to declarations.
+	* libgcobol.cc (int128_to_int128_rounded): Moved to gmath.cc.
+	(int128_to_field): Use the new __gg__int128_to_int128_rounded
+	* libgcobol.h (__gg__int128_to_int128_rounded): New declaration.
+
 2026-09-04  Robert Dubner  <rdubner@symas.com>
 
 	* libgcobol.cc (string_operand): New structure.

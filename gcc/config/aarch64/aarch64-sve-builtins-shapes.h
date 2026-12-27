@@ -167,11 +167,15 @@ namespace aarch64_acle
     extern const function_shape *const load_gather64_vs_offset;
     extern const function_shape *const load_replicate;
     extern const function_shape *const load_za;
-    extern const function_shape *const luti2;
-    extern const function_shape *const luti4;
+    extern const function_shape *const luti6;
+    extern const function_shape *const luti2_lane;
+    extern const function_shape *const luti4_lane;
+    extern const function_shape *const luti6_lane;
     extern const function_shape *const luti2_lane_zt;
     extern const function_shape *const luti4_lane_zt;
     extern const function_shape *const luti4_zt;
+    extern const function_shape *const luti6_lane_sme;
+    extern const function_shape *const luti6_zt;
     extern const function_shape *const mmla;
     extern const function_shape *const mop4;
     extern const function_shape *const pattern_pred;
@@ -241,6 +245,7 @@ namespace aarch64_acle
     extern const function_shape *const ternary_uintq_intq;
     extern const function_shape *const ternary_uintq_intq_lane;
     extern const function_shape *const ternary_uintq_intq_opt_n;
+    extern const function_shape *const ternary_za_uint_dual_single;
     extern const function_shape *const tmad;
     extern const function_shape *const unary;
     extern const function_shape *const unary_convert;

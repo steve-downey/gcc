@@ -693,19 +693,22 @@
 	       (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand" "vr")]
 	      UNSPEC_VABD))
 	  (match_operand:VWEXTI_HS 3 "register_operand" "0")))]
-  "TARGET_ZVABD && can_create_pseudo_p ()"
+  "(TARGET_ZVABD || TARGET_XXTVCODER) && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
 {
   rtx ops[] = {operands[0], operands[3], operands[1], operands[2]};
-  riscv_vector::emit_vlmax_insn (CODE_FOR_pred_widen_abd_plus<su><mode>,
+  insn_code icode = TARGET_ZVABD ? CODE_FOR_pred_widen_abd_plus<su><mode>
+				 : CODE_FOR_xt_pred_vcoder_vwaba<u><mode>;
+  riscv_vector::emit_vlmax_insn (icode,
 				 riscv_vector::WIDEN_TERNARY_OP, ops);
   DONE;
 }
 [(set_attr "type" "viwalu")])
 
-;; have this since we don't canonicalize the plus in the presence of an unspec.
+;; although it seems we always canonicalize the plus even though in the presence
+;; of an unspec, leaving it in place in case
 (define_insn_and_split "*vwabda_right<su><mode>"
   [(set (match_operand:VWEXTI_HS 0 "register_operand" "+&vr")
 	(plus:VWEXTI_HS
@@ -715,13 +718,36 @@
 	      [(match_operand:<V_DOUBLE_TRUNC> 2 "register_operand" "vr")
 	       (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand" "vr")]
 	      UNSPEC_VABD))))]
-  "TARGET_ZVABD && can_create_pseudo_p ()"
+  "(TARGET_ZVABD || TARGET_XXTVCODER) && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
 {
   rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
-  riscv_vector::emit_vlmax_insn (CODE_FOR_pred_widen_abd_plus<su><mode>,
+  insn_code icode = TARGET_ZVABD ? CODE_FOR_pred_widen_abd_plus<su><mode>
+				 : CODE_FOR_xt_pred_vcoder_vwaba<u><mode>;
+  riscv_vector::emit_vlmax_insn (icode,
+				 riscv_vector::WIDEN_TERNARY_OP, ops);
+  DONE;
+}
+[(set_attr "type" "viwalu")])
+
+(define_insn_and_split "*vwabda<su><mode>"
+  [(set (match_operand:VWEXTI_D 0 "register_operand" "+&vr")
+	(plus:VWEXTI_D
+	  (zero_extend:VWEXTI_D
+	    (unspec:<V_DOUBLE_TRUNC>
+	      [(match_operand:<V_DOUBLE_TRUNC> 1 "register_operand" "vr")
+	       (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand" "vr")]
+	      UNSPEC_VABD))
+	  (match_operand:VWEXTI_D 3 "register_operand" "0")))]
+  "TARGET_XXTVCODER && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+{
+  rtx ops[] = {operands[0], operands[3], operands[1], operands[2]};
+  riscv_vector::emit_vlmax_insn (CODE_FOR_xt_pred_vcoder_vwaba<u><mode>,
 				 riscv_vector::WIDEN_TERNARY_OP, ops);
   DONE;
 }
@@ -1091,12 +1117,11 @@
 ;; Combine extend + fma to widen_fma (vfwmacc)
 (define_insn_and_split "*dual_widen_fma<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (plus:VWEXTF
-	  (mult:VWEXTF
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand")))
+	(fma:VWEXTF
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
 	  (match_operand:VWEXTF 1 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
@@ -1116,11 +1141,10 @@
 ;; pattern and non-widen fma pattern.
 (define_insn_and_split "*single_widen_fma<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (plus:VWEXTF
-	  (mult:VWEXTF
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
-	    (match_operand:VWEXTF 3 "register_operand"))
+	(fma:VWEXTF
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
+	  (match_operand:VWEXTF 3 "register_operand")
 	  (match_operand:VWEXTF 1 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
@@ -1143,13 +1167,13 @@
 ;; Combine extend + fnma to widen_fnma (vfwnmsac)
 (define_insn_and_split "*dual_widen_fnma<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (minus:VWEXTF
-          (match_operand:VWEXTF 1 "register_operand")
-	  (mult:VWEXTF
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand")))))]
+	(fma:VWEXTF
+	  (neg:VWEXTF
+	    (float_extend:VWEXTF
+	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand")))
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+	  (match_operand:VWEXTF 1 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
@@ -1168,12 +1192,12 @@
 ;; pattern and non-widen fnma pattern.
 (define_insn_and_split "*single_widen_fnma<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (minus:VWEXTF
-          (match_operand:VWEXTF 1 "register_operand")
-	  (mult:VWEXTF
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
-	    (match_operand:VWEXTF 3 "register_operand"))))]
+	(fma:VWEXTF
+	  (neg:VWEXTF
+	    (float_extend:VWEXTF
+	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand")))
+	  (match_operand:VWEXTF 3 "register_operand")
+	  (match_operand:VWEXTF 1 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
@@ -1195,13 +1219,12 @@
 ;; Combine extend + fms to widen_fms (vfwmsac)
 (define_insn_and_split "*dual_widen_fms<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (minus:VWEXTF
-	  (mult:VWEXTF
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand")))
-	  (match_operand:VWEXTF 1 "register_operand")))]
+	(fma:VWEXTF
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+	  (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
@@ -1220,12 +1243,11 @@
 ;; pattern and non-widen fms pattern.
 (define_insn_and_split "*single_widen_fms<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (minus:VWEXTF
-	  (mult:VWEXTF
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
-	    (match_operand:VWEXTF 3 "register_operand"))
-	  (match_operand:VWEXTF 1 "register_operand")))]
+	(fma:VWEXTF
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand"))
+	  (match_operand:VWEXTF 3 "register_operand")
+	  (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
@@ -1247,14 +1269,13 @@
 ;; Combine extend + fnms to widen_fnms (vfwnmacc)
 (define_insn_and_split "*dual_widen_fnms<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (minus:VWEXTF
-	  (mult:VWEXTF
-            (neg:VWEXTF
-              (float_extend:VWEXTF
-	        (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand")))
-            (float_extend:VWEXTF
-	      (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand")))
-	  (match_operand:VWEXTF 1 "register_operand")))]
+	(fma:VWEXTF
+	  (neg:VWEXTF
+	    (float_extend:VWEXTF
+	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand")))
+	  (float_extend:VWEXTF
+	    (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+	  (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
@@ -1273,13 +1294,12 @@
 ;; pattern and non-widen fnms pattern.
 (define_insn_and_split "*single_widen_fnms<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-        (minus:VWEXTF
-          (mult:VWEXTF
-	    (neg:VWEXTF
-              (match_operand:VWEXTF 3 "register_operand"))
-            (float_extend:VWEXTF
+	(fma:VWEXTF
+	  (neg:VWEXTF
+	    (float_extend:VWEXTF
 	      (match_operand:<V_DOUBLE_TRUNC> 2 "register_operand")))
-	  (match_operand:VWEXTF 1 "register_operand")))]
+	  (match_operand:VWEXTF 3 "register_operand")
+	  (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
@@ -1651,12 +1671,7 @@
   "&& 1"
   [(const_int 0)]
   {
-    rtx truncated = gen_reg_rtx (<V_QUAD_TRUNC>mode);
-    emit_insn (gen_trunc<mode><v_quad_trunc>2 (truncated, operands[2]));
-    operands[2] = truncated;
-
-    insn_code icode = code_for_pred_vwsll (<V_DOUBLE_TRUNC>mode);
-    riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, operands);
+    riscv_vector::expand_vwsll_trunc (operands[0], operands[1], operands[2]);
     DONE;
   }
   [(set_attr "type" "vwsll")])
@@ -1674,8 +1689,7 @@
   "&& 1"
   [(const_int 0)]
   {
-    insn_code icode = code_for_pred_vwsll (<V_DOUBLE_TRUNC>mode);
-    riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, operands);
+    riscv_vector::expand_vwsll_trunc (operands[0], operands[1], operands[2]);
     DONE;
   }
   [(set_attr "type" "vwsll")])
@@ -1692,9 +1706,7 @@
   "&& 1"
   [(const_int 0)]
   {
-    operands[2] = gen_lowpart (Pmode, operands[2]);
-    insn_code icode = code_for_pred_vwsll_scalar (<V_DOUBLE_TRUNC>mode);
-    riscv_vector::emit_vlmax_insn (icode, riscv_vector::BINARY_OP, operands);
+    riscv_vector::expand_vwsll_trunc (operands[0], operands[1], operands[2]);
     DONE;
   }
   [(set_attr "type" "vwsll")])
@@ -2064,23 +2076,46 @@
 ;; - vfwmsac.vf
 ;; =============================================================================
 
-;; vfmadd.vf, vfmsub.vf, vfmacc.vf, vfmsac.vf
-(define_insn_and_split "*<optab>_vf_<mode>"
+;; vfmadd.vf, vfmacc.vf
+;; f * v + v
+(define_insn_and_split "*vfmacc_vf_<mode>"
   [(set (match_operand:V_VLSF 0 "register_operand")
-    (plus_minus:V_VLSF
-	    (mult:V_VLSF
-	      (vec_duplicate:V_VLSF
-		(match_operand:<VEL> 1 "register_operand"))
-	      (match_operand:V_VLSF 2 "register_operand"))
-	    (match_operand:V_VLSF 3 "register_operand")))]
+	(fma:V_VLSF
+	  (vec_duplicate:V_VLSF
+	    (match_operand:<VEL> 1 "register_operand"))
+	  (match_operand:V_VLSF 2 "register_operand")
+	  (match_operand:V_VLSF 3 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
   {
     rtx ops[] = {operands[0], operands[1], operands[2], operands[3],
-		 RVV_VUNDEF(<MODE>mode)};
-    riscv_vector::emit_vlmax_insn (code_for_pred_mul_scalar (<CODE>, <MODE>mode),
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn (code_for_pred_mul_scalar (PLUS, <MODE>mode),
+				   riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
+)
+
+;; vfmsub.vf, vfmsac.vf
+;; f * v - v
+(define_insn_and_split "*vfmsac_vf_<mode>"
+  [(set (match_operand:V_VLSF 0 "register_operand")
+	(fma:V_VLSF
+	  (vec_duplicate:V_VLSF
+	    (match_operand:<VEL> 1 "register_operand"))
+	  (match_operand:V_VLSF 2 "register_operand")
+	  (neg:V_VLSF (match_operand:V_VLSF 3 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn (code_for_pred_mul_scalar (MINUS, <MODE>mode),
 				   riscv_vector::TERNARY_OP_FRM_DYN, ops);
     DONE;
   }
@@ -2088,37 +2123,14 @@
 )
 
 ;; vfnmsub.vf, vfnmsac.vf
-(define_insn_and_split "*vfnmsub_<mode>"
+;; -f * v + v
+(define_insn_and_split "*vfnmsac_vf_neg_f_v_<mode>"
   [(set (match_operand:V_VLSF 0 "register_operand")
-    (minus:V_VLSF
-      (match_operand:V_VLSF 3 "register_operand")
-      (mult:V_VLSF
-	(vec_duplicate:V_VLSF
-	  (match_operand:<VEL> 1 "register_operand"))
-	(match_operand:V_VLSF 2 "register_operand"))))]
-  "TARGET_VECTOR && can_create_pseudo_p ()"
-  "#"
-  "&& 1"
-  [(const_int 0)]
-  {
-    rtx ops[] = {operands[0], operands[1], operands[2], operands[3],
-		 RVV_VUNDEF(<MODE>mode)};
-    riscv_vector::emit_vlmax_insn (code_for_pred_mul_neg_scalar (PLUS, <MODE>mode),
-				   riscv_vector::TERNARY_OP_FRM_DYN, ops);
-    DONE;
-  }
-  [(set_attr "type" "vfmuladd")]
-)
-
-;; vfnmadd.vf, vfnmacc.vf
-(define_insn_and_split "*vfnmadd_<mode>"
-  [(set (match_operand:V_VLSF 0 "register_operand")
-    (minus:V_VLSF
-      (mult:V_VLSF
-	(neg:V_VLSF
-	  (match_operand:V_VLSF 2 "register_operand"))
+    (fma:V_VLSF
+      (neg:V_VLSF
 	(vec_duplicate:V_VLSF
 	  (match_operand:<VEL> 1 "register_operand")))
+      (match_operand:V_VLSF 2 "register_operand")
       (match_operand:V_VLSF 3 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
@@ -2126,33 +2138,185 @@
   [(const_int 0)]
   {
     rtx ops[] = {operands[0], operands[1], operands[2], operands[3],
-		 RVV_VUNDEF(<MODE>mode)};
-    riscv_vector::emit_vlmax_insn (code_for_pred_mul_neg_scalar (MINUS, <MODE>mode),
-				   riscv_vector::TERNARY_OP_FRM_DYN, ops);
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_neg_scalar (PLUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
     DONE;
   }
   [(set_attr "type" "vfmuladd")]
 )
 
-;; vfwmacc.vf, vfwmsac.vf
-(define_insn_and_split "*vfwmacc_vf_<mode>"
+;; vfnmsub.vf, vfnmsac.vf
+;; -v * f + v
+(define_insn_and_split "*vfnmsac_vf_neg_v_f_<mode>"
+  [(set (match_operand:V_VLSF 0 "register_operand")
+    (fma:V_VLSF
+      (neg:V_VLSF
+	(match_operand:V_VLSF 2 "register_operand"))
+      (vec_duplicate:V_VLSF
+	(match_operand:<VEL> 1 "register_operand"))
+      (match_operand:V_VLSF 3 "register_operand")))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_neg_scalar (PLUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
+)
+
+;; vfnmadd.vf, vfnmacc.vf
+;; -f * v - v
+(define_insn_and_split "*vfnmacc_vf_neg_f_v_<mode>"
+  [(set (match_operand:V_VLSF 0 "register_operand")
+    (fma:V_VLSF
+      (neg:V_VLSF
+	(vec_duplicate:V_VLSF
+	  (match_operand:<VEL> 1 "register_operand")))
+      (match_operand:V_VLSF 2 "register_operand")
+      (neg:V_VLSF (match_operand:V_VLSF 3 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_neg_scalar (MINUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
+)
+
+;; vfnmadd.vf, vfnmacc.vf
+;; -v * f - v
+(define_insn_and_split "*vfnmacc_vf_neg_v_f_<mode>"
+  [(set (match_operand:V_VLSF 0 "register_operand")
+    (fma:V_VLSF
+      (neg:V_VLSF
+	(match_operand:V_VLSF 2 "register_operand"))
+      (vec_duplicate:V_VLSF
+	(match_operand:<VEL> 1 "register_operand"))
+      (neg:V_VLSF (match_operand:V_VLSF 3 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_neg_scalar (MINUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
+)
+
+;; vfwmacc.vf
+;; v * f + v
+(define_insn_and_split "*vfwmacc_vf_v_f_<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-    (plus_minus:VWEXTF
-	    (mult:VWEXTF
-	      (float_extend:VWEXTF
-	        (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
-	      (vec_duplicate:VWEXTF
-	        (float_extend:<VEL>
-		  (match_operand:<VSUBEL> 2 "register_operand"))))
-	    (match_operand:VWEXTF 1 "register_operand")))]
+    (fma:VWEXTF
+      (float_extend:VWEXTF
+	(match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (match_operand:VWEXTF 1 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
   {
     rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
-    riscv_vector::emit_vlmax_insn (code_for_pred_widen_mul_scalar (<CODE>, <MODE>mode),
-				   riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_widen_mul_scalar (PLUS, <MODE>mode),
+       riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfwmuladd")]
+)
+
+;; vfwmsac.vf
+;; v * f - v
+(define_insn_and_split "*vfwmsac_vf_v_f_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (float_extend:VWEXTF
+	(match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_widen_mul_scalar (MINUS, <MODE>mode),
+       riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfwmuladd")]
+)
+
+;; vfwmacc.vf
+;; f * v + v
+(define_insn_and_split "*vfwmacc_vf_f_v_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (float_extend:VWEXTF
+	(match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+      (match_operand:VWEXTF 1 "register_operand")))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_widen_mul_scalar (PLUS, <MODE>mode),
+       riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfwmuladd")]
+)
+
+;; vfwmsac.vf
+;; f * v - v
+(define_insn_and_split "*vfwmsac_vf_f_v_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (float_extend:VWEXTF
+	(match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+      (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_widen_mul_scalar (MINUS, <MODE>mode),
+       riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
     DONE;
   }
   [(set_attr "type" "vfwmuladd")]
@@ -2180,42 +2344,43 @@
 )
 
 ;; vfwnmacc.vf
-(define_insn_and_split "*vfwnmacc_vf_<mode>"
+;; -v * f - v
+(define_insn_and_split "*vfwnmacc_vf_neg_v_f_<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-    (minus:VWEXTF
-      (mult:VWEXTF
-	(neg:VWEXTF
-	  (vec_duplicate:VWEXTF
-	    (float_extend:<VEL>
-	      (match_operand:<VSUBEL> 2 "register_operand"))))
+    (fma:VWEXTF
+      (neg:VWEXTF
 	(float_extend:VWEXTF
 	  (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand")))
-      (match_operand:VWEXTF 1 "register_operand")))]
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
   [(const_int 0)]
   {
     rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
-    riscv_vector::emit_vlmax_insn(
-	code_for_pred_widen_mul_neg_scalar(MINUS, <MODE>mode),
-	riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_widen_mul_neg_scalar (MINUS, <MODE>mode),
+       riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
     DONE;
   }
   [(set_attr "type" "vfwmuladd")]
 )
 
 ;; vfwnmsac.vf
-(define_insn_and_split "*vfwnmsac_vf_<mode>"
+;; -v * f + v
+(define_insn_and_split "*vfwnmsac_vf_neg_v_f_<mode>"
   [(set (match_operand:VWEXTF 0 "register_operand")
-    (minus:VWEXTF
-      (match_operand:VWEXTF 1 "register_operand")
-      (mult:VWEXTF
+    (fma:VWEXTF
+      (neg:VWEXTF
 	(float_extend:VWEXTF
-	  (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
-	(vec_duplicate:VWEXTF
-	  (float_extend:<VEL>
-	    (match_operand:<VSUBEL> 2 "register_operand"))))))]
+	  (match_operand:<V_DOUBLE_TRUNC> 3 "register_operand")))
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (match_operand:VWEXTF 1 "register_operand")))]
   "TARGET_VECTOR && can_create_pseudo_p ()"
   "#"
   "&& 1"
@@ -2228,6 +2393,172 @@
     DONE;
   }
   [(set_attr "type" "vfwmuladd")]
+)
+
+;; vfwnmacc.vf
+;; -f * v - v
+(define_insn_and_split "*vfwnmacc_vf_neg_f_v_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (neg:VWEXTF
+	(vec_duplicate:VWEXTF
+	  (float_extend:<VEL>
+	    (match_operand:<VSUBEL> 2 "register_operand"))))
+      (float_extend:VWEXTF
+	(match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+      (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_widen_mul_neg_scalar (MINUS, <MODE>mode),
+       riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfwmuladd")]
+)
+
+;; vfwnmsac.vf
+;; -f * v + v
+(define_insn_and_split "*vfwnmsac_vf_neg_f_v_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (neg:VWEXTF
+	(vec_duplicate:VWEXTF
+	  (float_extend:<VEL>
+	    (match_operand:<VSUBEL> 2 "register_operand"))))
+      (float_extend:VWEXTF
+	(match_operand:<V_DOUBLE_TRUNC> 3 "register_operand"))
+      (match_operand:VWEXTF 1 "register_operand")))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx ops[] = {operands[0], operands[1], operands[2], operands[3]};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_widen_mul_neg_scalar (PLUS, <MODE>mode),
+       riscv_vector::WIDEN_TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfwmuladd")]
+)
+
+;; vfnmsub.vf, vfnmsac.vf
+;; -(extend)f * v + v
+(define_insn_and_split "*vfnmsac_vf_extend_f_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (neg:VWEXTF
+	(vec_duplicate:VWEXTF
+	  (float_extend:<VEL>
+	    (match_operand:<VSUBEL> 2 "register_operand"))))
+      (match_operand:VWEXTF 3 "register_operand")
+      (match_operand:VWEXTF 1 "register_operand")))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx wide_scalar = gen_reg_rtx (<VEL>mode);
+    emit_insn (gen_extend<vsubel><vel>2 (wide_scalar, operands[2]));
+
+    rtx ops[] = {operands[0], wide_scalar, operands[3], operands[1],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_neg_scalar (PLUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
+)
+
+;; vfnmadd.vf, vfnmacc.vf
+;; -(extend)f * v - v
+(define_insn_and_split "*vfnmacc_vf_extend_f_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (neg:VWEXTF
+	(vec_duplicate:VWEXTF
+	  (float_extend:<VEL>
+	    (match_operand:<VSUBEL> 2 "register_operand"))))
+      (match_operand:VWEXTF 3 "register_operand")
+      (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx wide_scalar = gen_reg_rtx (<VEL>mode);
+    emit_insn (gen_extend<vsubel><vel>2 (wide_scalar, operands[2]));
+
+    rtx ops[] = {operands[0], wide_scalar, operands[3], operands[1],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_neg_scalar (MINUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
+)
+
+;; vfmadd.vf, vfmacc.vf
+;; (extend)f * v + v
+(define_insn_and_split "*vfmacc_vf_extend_f_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (match_operand:VWEXTF 3 "register_operand")
+      (match_operand:VWEXTF 1 "register_operand")))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx wide_scalar = gen_reg_rtx (<VEL>mode);
+    emit_insn (gen_extend<vsubel><vel>2 (wide_scalar, operands[2]));
+
+    rtx ops[] = {operands[0], wide_scalar, operands[3], operands[1],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_scalar (PLUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
+)
+
+;; vfmsub.vf, vfmsac.vf
+;; (extend)f * v - v
+(define_insn_and_split "*vfmsac_vf_extend_f_<mode>"
+  [(set (match_operand:VWEXTF 0 "register_operand")
+    (fma:VWEXTF
+      (vec_duplicate:VWEXTF
+	(float_extend:<VEL>
+	  (match_operand:<VSUBEL> 2 "register_operand")))
+      (match_operand:VWEXTF 3 "register_operand")
+      (neg:VWEXTF (match_operand:VWEXTF 1 "register_operand"))))]
+  "TARGET_VECTOR && can_create_pseudo_p ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  {
+    rtx wide_scalar = gen_reg_rtx (<VEL>mode);
+    emit_insn (gen_extend<vsubel><vel>2 (wide_scalar, operands[2]));
+
+    rtx ops[] = {operands[0], wide_scalar, operands[3], operands[1],
+		 RVV_VUNDEF (<MODE>mode)};
+    riscv_vector::emit_vlmax_insn
+      (code_for_pred_mul_scalar (MINUS, <MODE>mode),
+       riscv_vector::TERNARY_OP_FRM_DYN, ops);
+    DONE;
+  }
+  [(set_attr "type" "vfmuladd")]
 )
 
 ;; vfmul.vf

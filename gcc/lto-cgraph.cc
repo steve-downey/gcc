@@ -38,7 +38,6 @@ along with GCC; see the file COPYING3.  If not see
 #include "ipa-utils.h"
 #include "omp-offload.h"
 #include "omp-general.h"
-#include "stringpool.h"
 #include "attribs.h"
 #include "alloc-pool.h"
 #include "symbol-summary.h"
@@ -562,6 +561,7 @@ lto_output_node (struct lto_simple_output_block *ob, struct cgraph_node *node,
   bp_pack_value (&bp, node->tm_clone, 1);
   bp_pack_value (&bp, node->calls_comdat_local, 1);
   bp_pack_value (&bp, node->icf_merged, 1);
+  bp_pack_value (&bp, node->assume_function, 1);
   bp_pack_value (&bp, node->nonfreeing_fn, 1);
   bp_pack_value (&bp, node->merged_comdat, 1);
   bp_pack_value (&bp, node->merged_extern_inline, 1);
@@ -972,8 +972,8 @@ compute_ltrans_boundary (lto_symtab_encoder_t in_encoder)
 	      void *cache_token;
 	      bool final;
 	      vec <cgraph_node *>targets
-		= possible_polymorphic_call_targets
-		    (edge, &final, &cache_token);
+		= possible_polymorphic_call_targets (edge, false, &final,
+						     &cache_token);
 	      if (cache_token != NULL
 		  && !reachable_call_targets.add (cache_token))
 		{
@@ -1300,6 +1300,7 @@ input_overwrite_node (struct lto_file_decl_data *file_data,
   node->tm_clone = bp_unpack_value (bp, 1);
   node->calls_comdat_local = bp_unpack_value (bp, 1);
   node->icf_merged = bp_unpack_value (bp, 1);
+  node->assume_function = bp_unpack_value (bp, 1);
   node->nonfreeing_fn = bp_unpack_value (bp, 1);
   node->merged_comdat = bp_unpack_value (bp, 1);
   node->merged_extern_inline = bp_unpack_value (bp, 1);

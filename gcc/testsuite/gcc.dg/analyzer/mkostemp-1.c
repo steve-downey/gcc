@@ -1,6 +1,6 @@
 /* { dg-additional-options "-Wno-analyzer-null-argument" } */
 /* { dg-prune-output "leak of file descriptor" } */
-/* { dg-skip-if "incomplete stdio" { avr-*-* } } */
+/* { dg-skip-if "incomplete stdio" { avr-*-* *-*-hpux* } } */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +15,7 @@ extern void populate (char *buf);
 
 void test_passthrough (char *s, int flags)
 {
-  mkostemp (s, flags);
+  mkostemp (s, flags); /* { dg-message "when 'mkostemp' succeeds \\(returning >= 0\\)" } */
 }
 
 void test_string_literal_correct_placeholder (void)

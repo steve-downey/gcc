@@ -1400,8 +1400,9 @@ store_fixed_bit_field_1 (rtx op0, scalar_int_mode mode,
 
   if (! all_zero)
     {
-      temp = expand_binop (mode, ior_optab, temp, value,
-			   NULL_RTX, 1, OPTAB_LIB_WIDEN);
+      /* Use aop_optab if the field has been cleared.  */
+      temp = expand_binop (mode, all_one ? ior_optab : aop_optab,
+			   temp, value, NULL_RTX, 1, OPTAB_LIB_WIDEN);
       temp = force_reg (mode, temp);
     }
 
@@ -1499,7 +1500,7 @@ store_split_bit_field (rtx op0, opt_scalar_int_mode op0_mode,
 	  if (CONST_INT_P (value))
 	    part = GEN_INT (((unsigned HOST_WIDE_INT) (INTVAL (value))
 			     >> (bitsize - bitsdone - thissize))
-			    & ((HOST_WIDE_INT_1 << thissize) - 1));
+			    & ((HOST_WIDE_INT_1U << thissize) - 1));
           /* Likewise, but the source is little-endian.  */
           else if (reverse)
 	    part = extract_fixed_bit_field (word_mode, value, value_mode,
@@ -1521,7 +1522,7 @@ store_split_bit_field (rtx op0, opt_scalar_int_mode op0_mode,
 	  if (CONST_INT_P (value))
 	    part = GEN_INT (((unsigned HOST_WIDE_INT) (INTVAL (value))
 			     >> bitsdone)
-			    & ((HOST_WIDE_INT_1 << thissize) - 1));
+			    & ((HOST_WIDE_INT_1U << thissize) - 1));
 	  /* Likewise, but the source is big-endian.  */
           else if (reverse)
 	    part = extract_fixed_bit_field (word_mode, value, value_mode,
@@ -1697,6 +1698,264 @@ extract_bit_field_as_subreg (machine_mode mode, rtx op0,
   return NULL_RTX;
 }
 
+/* Same as extract_vector_from_vector but try with a permutation.  */
+
+static rtx
+extract_vector_from_vector_perm (rtx vec, rtx target, machine_mode mode,
+				 machine_mode subvec_mode, poly_uint64 bitsize,
+				 poly_uint64 bitnum, rtx *alt_rtl)
+{
+  machine_mode vec_mode = GET_MODE (vec);
+  poly_uint64 extract_idx;
+  if (!VECTOR_MODE_P (vec_mode)
+      || MEM_P (vec)
+      || !VECTOR_MODE_P (subvec_mode)
+      || maybe_ne (bitsize, GET_MODE_PRECISION (subvec_mode))
+      || !multiple_p (bitnum, GET_MODE_UNIT_BITSIZE (subvec_mode),
+		      &extract_idx))
+    return NULL_RTX;
+
+  /* We don't handle single-element vector modes here, they should
+     go through vector-element vec_extract.  */
+  if (known_le (GET_MODE_NUNITS (subvec_mode), 1)
+      || known_le (GET_MODE_NUNITS (vec_mode), 1))
+    return NULL_RTX;
+
+  machine_mode punned_vec_mode;
+  if (!vec_extract_perm_p (vec_mode, subvec_mode, extract_idx).exists
+      (&punned_vec_mode))
+    return NULL_RTX;
+
+  if (punned_vec_mode != vec_mode)
+    vec = gen_lowpart (punned_vec_mode, vec);
+
+  poly_uint64 out_nunits = GET_MODE_NUNITS (subvec_mode);
+
+  vec_perm_builder sel (out_nunits, 1, 3);
+  for (unsigned int i = 0; i < 3; ++i)
+    sel.quick_push (extract_idx + i);
+
+  rtx tmp = subvec_mode == mode ? target : NULL_RTX;
+  rtx res = expand_vec_perm_const (subvec_mode, vec, vec, sel, BLKmode, tmp);
+  if (!res)
+    return NULL_RTX;
+
+  if (res == target && alt_rtl)
+    *alt_rtl = target;
+
+  if (subvec_mode != mode)
+    res = gen_lowpart (mode, res);
+
+  return res;
+}
+
+/* Try to extract a subvector of mode SUBVEC_MODE (which has BITSIZE bits)
+   from vector VEC, starting at bit BITNUM, then extract the MODE lowpart of
+   the subvector.  If the vec_extract-based attempt failed, build a vector
+   permute to extract the part and hand it to the target.
+
+   Return the result on success or NULL_RTX on failure.  */
+
+static rtx
+extract_vector_from_vector (rtx vec, rtx target, machine_mode mode,
+			    machine_mode subvec_mode, poly_uint64 bitsize,
+			    poly_uint64 bitnum, rtx *alt_rtl)
+{
+  machine_mode vec_mode = GET_MODE (vec);
+  if (!VECTOR_MODE_P (vec_mode)
+      || MEM_P (vec)
+      || !VECTOR_MODE_P (subvec_mode)
+      || maybe_ne (bitsize, GET_MODE_PRECISION (subvec_mode))
+      || known_le (GET_MODE_SIZE (GET_MODE (vec)),
+		   GET_MODE_SIZE (subvec_mode)))
+    return NULL_RTX;
+
+  /* Try to find a fitting mode for extracting.  */
+  if (GET_MODE_INNER (vec_mode) != GET_MODE_INNER (subvec_mode))
+    {
+      scalar_mode inner_mode = GET_MODE_INNER (subvec_mode);
+      poly_uint64 nunits;
+      if (!multiple_p (GET_MODE_BITSIZE (vec_mode),
+		       GET_MODE_UNIT_BITSIZE (subvec_mode), &nunits)
+	  || !related_vector_mode (subvec_mode, inner_mode,
+				   nunits).exists (&vec_mode)
+	  || maybe_ne (GET_MODE_SIZE (vec_mode),
+		       GET_MODE_SIZE (GET_MODE (vec))))
+	return NULL_RTX;
+    }
+
+  poly_uint64 pos;
+  enum insn_code icode = convert_optab_handler (vec_extract_optab, vec_mode,
+						subvec_mode);
+  if (icode != CODE_FOR_nothing
+      && multiple_p (bitnum, GET_MODE_BITSIZE (subvec_mode), &pos))
+    {
+      if (vec_mode != GET_MODE (vec))
+	vec = gen_lowpart (vec_mode, vec);
+
+      class expand_operand ops[3];
+      create_output_operand (&ops[0], target, subvec_mode);
+      ops[0].target = 1;
+      create_input_operand (&ops[1], vec, GET_MODE (vec));
+      create_integer_operand (&ops[2], pos);
+      if (maybe_expand_insn (icode, 3, ops))
+	{
+	  if (alt_rtl && ops[0].target)
+	    *alt_rtl = target;
+	  target = ops[0].value;
+	  if (GET_MODE (target) != mode)
+	    return gen_lowpart (subvec_mode, target);
+	  return target;
+	}
+    }
+
+  rtx res = extract_vector_from_vector_perm (vec, target, mode, subvec_mode,
+					     bitsize, bitnum, alt_rtl);
+  if (res)
+    return res;
+
+  return NULL_RTX;
+}
+
+/* Extract an element of OP0 of size BITSIZE, starting at bit position BITNUM.
+   Pun the result with mode TMODE if necessary.  Return the extracted element
+   if successful or NULL_RTX otherwise.  */
+
+static rtx
+extract_element_from_vector (rtx op0, rtx target, machine_mode mode,
+			     machine_mode tmode, poly_uint64 bitsize,
+			     poly_uint64 bitnum, rtx *alt_rtl)
+{
+  /* See if we can get a better vector mode before extracting.  */
+  machine_mode outermode = GET_MODE (op0);
+  if (VECTOR_MODE_P (outermode)
+      && !MEM_P (op0)
+      && GET_MODE_INNER (outermode) != tmode)
+    {
+      machine_mode new_mode;
+
+      if (GET_MODE_CLASS (tmode) == MODE_FLOAT)
+	new_mode = MIN_MODE_VECTOR_FLOAT;
+      else if (GET_MODE_CLASS (tmode) == MODE_FRACT)
+	new_mode = MIN_MODE_VECTOR_FRACT;
+      else if (GET_MODE_CLASS (tmode) == MODE_UFRACT)
+	new_mode = MIN_MODE_VECTOR_UFRACT;
+      else if (GET_MODE_CLASS (tmode) == MODE_ACCUM)
+	new_mode = MIN_MODE_VECTOR_ACCUM;
+      else if (GET_MODE_CLASS (tmode) == MODE_UACCUM)
+	new_mode = MIN_MODE_VECTOR_UACCUM;
+      else
+	new_mode = MIN_MODE_VECTOR_INT;
+
+      FOR_EACH_MODE_FROM (new_mode, new_mode)
+	if (known_eq (GET_MODE_SIZE (new_mode), GET_MODE_SIZE (outermode))
+	    && known_eq (GET_MODE_UNIT_SIZE (new_mode), GET_MODE_SIZE (tmode))
+	    && known_eq (bitsize, GET_MODE_UNIT_PRECISION (new_mode))
+	    && multiple_p (bitnum, GET_MODE_UNIT_PRECISION (new_mode))
+	    && targetm.vector_mode_supported_p (new_mode)
+	    && targetm.modes_tieable_p (outermode, new_mode))
+	  break;
+      if (new_mode != VOIDmode)
+	op0 = gen_lowpart (new_mode, op0);
+    }
+
+  outermode = GET_MODE (op0);
+  if (VECTOR_MODE_P (outermode) && !MEM_P (op0))
+    {
+      scalar_mode innermode = GET_MODE_INNER (outermode);
+
+      enum insn_code icode
+	= convert_optab_handler (vec_extract_optab, outermode, innermode);
+
+      poly_uint64 pos;
+      if (icode != CODE_FOR_nothing
+	  && known_eq (bitsize, GET_MODE_PRECISION (innermode))
+	  && multiple_p (bitnum, GET_MODE_PRECISION (innermode), &pos))
+	{
+	  class expand_operand ops[3];
+
+	  create_output_operand (&ops[0], target,
+				 insn_data[icode].operand[0].mode);
+	  ops[0].target = 1;
+	  create_input_operand (&ops[1], op0, outermode);
+	  create_integer_operand (&ops[2], pos);
+	  if (maybe_expand_insn (icode, 3, ops))
+	    {
+	      if (alt_rtl && ops[0].target)
+		*alt_rtl = target;
+	      target = ops[0].value;
+	      if (GET_MODE (target) != mode)
+		return gen_lowpart (tmode, target);
+	      return target;
+	    }
+	}
+      /* Using subregs is useful if we're extracting one register vector
+	 from a multi-register vector.  extract_bit_field_as_subreg checks
+	 for valid bitsize and bitnum, so we don't need to do that here.  */
+      if (VECTOR_MODE_P (mode))
+	{
+	  rtx sub = extract_bit_field_as_subreg (mode, op0, outermode,
+						 bitsize, bitnum);
+	  if (sub)
+	    return sub;
+	}
+    }
+
+  return NULL_RTX;
+}
+
+/* Check whether:
+
+   (a) OP0 is a vector that spans multiple registers (which might
+       mean that it is a tuple mode) and
+
+   (b) a sequence of BITSIZE bits, starting at bit *BITNUM, fits within
+       a single vector register.
+
+   Return the vector register if so and update *BITNUM so that it
+   is relative to the returned register.  Return NULL_RTX otherwise.  */
+
+static rtx
+extract_vector_from_multireg (rtx op0, machine_mode tmode,
+			      poly_uint64 bitsize, poly_uint64 *bitnum)
+{
+  machine_mode outermode = GET_MODE (op0);
+  poly_uint64 outer_natural_sz = REGMODE_NATURAL_SIZE (outermode);
+  scalar_mode elmode = GET_MODE_INNER (outermode);
+  HOST_WIDE_INT vec_idx;
+  poly_uint64 off;
+  poly_uint64 nelts;
+  if (VECTOR_MODE_P (outermode)
+      && !MEM_P (op0)
+      && known_gt (GET_MODE_SIZE (outermode), outer_natural_sz)
+      && known_eq (bitsize, GET_MODE_PRECISION (tmode))
+      && can_div_trunc_p (*bitnum, outer_natural_sz * BITS_PER_UNIT,
+			  &vec_idx, &off)
+      && known_le (off + bitsize, outer_natural_sz * BITS_PER_UNIT)
+      && multiple_p (outer_natural_sz, GET_MODE_SIZE (elmode), &nelts))
+    {
+      /* Get a single-vector mode from the outer multi-vector mode.
+	 If it exists and we can pun the outer mode with a subreg,
+	 do so and return it.  */
+      multiple_p (outer_natural_sz, GET_MODE_SIZE (elmode), &nelts);
+      opt_machine_mode vmode
+	= related_vector_mode (outermode, GET_MODE_INNER (outermode), nelts);
+
+      machine_mode vmode_onevec;
+      rtx subreg;
+      if (vmode.exists (&vmode_onevec)
+	  && (subreg = simplify_gen_subreg
+	      (vmode_onevec, op0, outermode,
+	       vec_idx * GET_MODE_SIZE (vmode_onevec))))
+	{
+	  *bitnum = off;
+	  return subreg;
+	}
+    }
+
+  return NULL_RTX;
+}
+
 /* A subroutine of extract_bit_field, with the same arguments.
    If UNSIGNEDP is -1, the result need not be sign or zero extended.
    If FALLBACK_P is true, fall back to extract_fixed_bit_field
@@ -1739,130 +1998,39 @@ extract_bit_field_1 (rtx str_rtx, poly_uint64 bitsize, poly_uint64 bitnum,
     }
 
   /* First try to check for vector from vector extractions.  */
-  if (VECTOR_MODE_P (GET_MODE (op0))
-      && !MEM_P (op0)
-      && VECTOR_MODE_P (tmode)
-      && known_eq (bitsize, GET_MODE_PRECISION (tmode))
-      && maybe_gt (GET_MODE_SIZE (GET_MODE (op0)), GET_MODE_SIZE (tmode)))
-    {
-      machine_mode new_mode = GET_MODE (op0);
-      if (GET_MODE_INNER (new_mode) != GET_MODE_INNER (tmode))
-	{
-	  scalar_mode inner_mode = GET_MODE_INNER (tmode);
-	  poly_uint64 nunits;
-	  if (!multiple_p (GET_MODE_BITSIZE (GET_MODE (op0)),
-			   GET_MODE_UNIT_BITSIZE (tmode), &nunits)
-	      || !related_vector_mode (tmode, inner_mode,
-				       nunits).exists (&new_mode)
-	      || maybe_ne (GET_MODE_SIZE (new_mode),
-			   GET_MODE_SIZE (GET_MODE (op0))))
-	    new_mode = VOIDmode;
-	}
-      poly_uint64 pos;
-      if (new_mode != VOIDmode
-	  && (convert_optab_handler (vec_extract_optab, new_mode, tmode)
-	      != CODE_FOR_nothing)
-	  && multiple_p (bitnum, GET_MODE_BITSIZE (tmode), &pos))
-	{
-	  class expand_operand ops[3];
-	  machine_mode outermode = new_mode;
-	  machine_mode innermode = tmode;
-	  enum insn_code icode
-	    = convert_optab_handler (vec_extract_optab, outermode, innermode);
-
-	  if (new_mode != GET_MODE (op0))
-	    op0 = gen_lowpart (new_mode, op0);
-	  create_output_operand (&ops[0], target, innermode);
-	  ops[0].target = 1;
-	  create_input_operand (&ops[1], op0, outermode);
-	  create_integer_operand (&ops[2], pos);
-	  if (maybe_expand_insn (icode, 3, ops))
-	    {
-	      if (alt_rtl && ops[0].target)
-		*alt_rtl = target;
-	      target = ops[0].value;
-	      if (GET_MODE (target) != mode)
-		return gen_lowpart (tmode, target);
-	      return target;
-	    }
-	}
-    }
-
-  /* See if we can get a better vector mode before extracting.  */
-  if (VECTOR_MODE_P (GET_MODE (op0))
-      && !MEM_P (op0)
-      && GET_MODE_INNER (GET_MODE (op0)) != tmode)
-    {
-      machine_mode new_mode;
-
-      if (GET_MODE_CLASS (tmode) == MODE_FLOAT)
-	new_mode = MIN_MODE_VECTOR_FLOAT;
-      else if (GET_MODE_CLASS (tmode) == MODE_FRACT)
-	new_mode = MIN_MODE_VECTOR_FRACT;
-      else if (GET_MODE_CLASS (tmode) == MODE_UFRACT)
-	new_mode = MIN_MODE_VECTOR_UFRACT;
-      else if (GET_MODE_CLASS (tmode) == MODE_ACCUM)
-	new_mode = MIN_MODE_VECTOR_ACCUM;
-      else if (GET_MODE_CLASS (tmode) == MODE_UACCUM)
-	new_mode = MIN_MODE_VECTOR_UACCUM;
-      else
-	new_mode = MIN_MODE_VECTOR_INT;
-
-      FOR_EACH_MODE_FROM (new_mode, new_mode)
-	if (known_eq (GET_MODE_SIZE (new_mode), GET_MODE_SIZE (GET_MODE (op0)))
-	    && known_eq (GET_MODE_UNIT_SIZE (new_mode), GET_MODE_SIZE (tmode))
-	    && known_eq (bitsize, GET_MODE_UNIT_PRECISION (new_mode))
-	    && multiple_p (bitnum, GET_MODE_UNIT_PRECISION (new_mode))
-	    && targetm.vector_mode_supported_p (new_mode)
-	    && targetm.modes_tieable_p (GET_MODE (op0), new_mode))
-	  break;
-      if (new_mode != VOIDmode)
-	op0 = gen_lowpart (new_mode, op0);
-    }
+  rtx res = extract_vector_from_vector (op0, target, mode, tmode, bitsize,
+					bitnum, alt_rtl);
+  if (res)
+    return res;
 
   /* Use vec_extract patterns for extracting parts of vectors whenever
      available.  If that fails, see whether the current modes and bitregion
      give a natural subreg.  */
-  machine_mode outermode = GET_MODE (op0);
-  if (VECTOR_MODE_P (outermode) && !MEM_P (op0))
+  res = extract_element_from_vector (op0, target, mode, tmode, bitsize, bitnum,
+				     alt_rtl);
+  if (res)
+    return res;
+
+  /* If this mode occupies multiple registers and we're extracting
+     a single one, we can usually get to that vector directly
+     without actual extraction.
+     This helps targets see through multi-vector modes.  */
+  poly_uint64 bitnum_new = bitnum;
+  res = extract_vector_from_multireg (op0, tmode, bitsize, &bitnum_new);
+  if (res)
     {
-      scalar_mode innermode = GET_MODE_INNER (outermode);
+      rtx vec = extract_vector_from_vector (res, target, mode, tmode, bitsize,
+					    bitnum_new, alt_rtl);
+      if (vec)
+	return vec;
 
-      enum insn_code icode
-	= convert_optab_handler (vec_extract_optab, outermode, innermode);
+      rtx el = extract_element_from_vector (res, target, mode, tmode, bitsize,
+					    bitnum_new, alt_rtl);
+      if (el)
+	return el;
 
-      poly_uint64 pos;
-      if (icode != CODE_FOR_nothing
-	  && known_eq (bitsize, GET_MODE_PRECISION (innermode))
-	  && multiple_p (bitnum, GET_MODE_PRECISION (innermode), &pos))
-	{
-	  class expand_operand ops[3];
-
-	  create_output_operand (&ops[0], target,
-				 insn_data[icode].operand[0].mode);
-	  ops[0].target = 1;
-	  create_input_operand (&ops[1], op0, outermode);
-	  create_integer_operand (&ops[2], pos);
-	  if (maybe_expand_insn (icode, 3, ops))
-	    {
-	      if (alt_rtl && ops[0].target)
-		*alt_rtl = target;
-	      target = ops[0].value;
-	      if (GET_MODE (target) != mode)
-		return gen_lowpart (tmode, target);
-	      return target;
-	    }
-	}
-      /* Using subregs is useful if we're extracting one register vector
-	 from a multi-register vector.  extract_bit_field_as_subreg checks
-	 for valid bitsize and bitnum, so we don't need to do that here.  */
-      if (VECTOR_MODE_P (mode))
-	{
-	  rtx sub = extract_bit_field_as_subreg (mode, op0, outermode,
-						 bitsize, bitnum);
-	  if (sub)
-	    return sub;
-	}
+      op0 = res;
+      bitnum = bitnum_new;
     }
 
   /* Make sure we are playing with integral modes.  Pun with subregs
@@ -2021,14 +2189,16 @@ extract_integral_bit_field (rtx op0, opt_scalar_int_mode op0_mode,
 				   (unsignedp ? 1 : -1), target_part,
 				   mode, word_mode, reverse, fallback_p, NULL);
 
-	  gcc_assert (target_part);
 	  if (!result_part)
 	    {
 	      delete_insns_since (last);
 	      return NULL;
 	    }
 
-	  if (result_part != target_part)
+	  if (!target_part)
+	    store_bit_field (target, BITS_PER_WORD, i * BITS_PER_WORD,
+			     0, 0, word_mode, result_part, false, i == 0);
+	  else if (result_part != target_part)
 	    emit_move_insn (target_part, result_part);
 	}
 
@@ -3630,7 +3800,9 @@ expand_mult (machine_mode mode, rtx op0, rtx op1, rtx target,
       else if (CONST_DOUBLE_AS_INT_P (scalar_op1))
 #endif
 	{
-	  int shift = wi::exact_log2 (rtx_mode_t (scalar_op1, mode));
+	  machine_mode scalar_mode = VECTOR_MODE_P (mode)
+				     ? GET_MODE_INNER (mode) : mode;
+	  int shift = wi::exact_log2 (rtx_mode_t (scalar_op1, scalar_mode));
 	  /* Perfect power of 2 (other than 1, which is handled above).  */
 	  if (shift > 0)
 	    return expand_shift (LSHIFT_EXPR, mode, op0,
@@ -3791,6 +3963,15 @@ expand_widening_mult (machine_mode mode, rtx op0, rtx op1, rtx target,
 		       unsignedp, OPTAB_LIB_WIDEN);
 }
 
+/* For any x satisfying 0 <= x < 2^PRECISION, this function picks
+   integers M and K satisfying
+
+   floor (x / D)  =  floor ((x * M) / 2^K)
+
+   so an unsigned divide by the constant D can be replaced by one
+   multiply and one right shift.  K is internal, recovered from the outputs as
+   K = N + (*POST_SHIFT_PTR).  */
+
 /* Choose a minimal N + 1 bit approximation to 2**K / D that can be used to
    replace division by D, put the least significant N bits of the result in
    *MULTIPLIER_PTR, the value K - N in *POST_SHIFT_PTR, and return the most
@@ -4302,6 +4483,20 @@ expand_sdiv_pow2 (scalar_int_mode mode, rtx op0, HOST_WIDE_INT d)
   return expand_shift (RSHIFT_EXPR, mode, temp, logd, NULL_RTX, 0);
 }
 
+/* Return the precision to pass to choose_multiplier.  When DIVIDEND_PREC
+   is non-negative, use it as the value-range-derived precision, raised
+   to at least LGUP since choose_multiplier asserts lgup <= precision.
+   When -1, the value range was not used; return DEFAULT_PREC.  By
+   construction in the caller, DIVIDEND_PREC never exceeds DEFAULT_PREC.  */
+
+static inline int
+adjusted_dividend_prec (int dividend_prec, int default_prec, int lgup)
+{
+  if (dividend_prec >= 0)
+    return dividend_prec < lgup ? lgup : dividend_prec;
+  return default_prec;
+}
+
 /* Emit the code to divide OP0 by OP1, putting the result in TARGET
    if that is convenient, and returning where the result is.
    You may request either the quotient or the remainder as the result;
@@ -4406,7 +4601,7 @@ expand_wide_mulh_udiv (scalar_int_mode int_mode, rtx op0,
 rtx
 expand_divmod (int rem_flag, enum tree_code code, machine_mode mode,
 	       rtx op0, rtx op1, rtx target, int unsignedp,
-	       enum optab_methods methods)
+	       int dividend_prec, enum optab_methods methods)
 {
   machine_mode compute_mode;
   rtx tquotient;
@@ -4648,7 +4843,12 @@ expand_divmod (int rem_flag, enum tree_code code, machine_mode mode,
 		      {
 			/* Find a suitable multiplier and right shift count
 			   instead of directly dividing by D.  */
-			mh = choose_multiplier (d, size, size,
+
+			/* Use reduced precision if range info available.  */
+			int prec = adjusted_dividend_prec (dividend_prec, size,
+							   ceil_log2 (d));
+
+			mh = choose_multiplier (d, size, prec,
 						&ml, &post_shift);
 
 			/* If the suggested multiplier is more than SIZE bits,
@@ -4657,6 +4857,9 @@ expand_divmod (int rem_flag, enum tree_code code, machine_mode mode,
 			if (mh != 0 && (d & 1) == 0)
 			  {
 			    pre_shift = ctz_or_zero (d);
+
+			    /* Only reached when the prior call used full SIZE,
+			       so DIVIDEND_PREC here is saturated.  */
 			    mh = choose_multiplier (d >> pre_shift, size,
 						    size - pre_shift,
 						    &ml, &post_shift);
@@ -4811,7 +5014,8 @@ expand_divmod (int rem_flag, enum tree_code code, machine_mode mode,
 						int_mode, op0,
 						gen_int_mode (abs_d,
 							      int_mode),
-						NULL_RTX, 0);
+						NULL_RTX, 0, -1,
+						OPTAB_LIB_WIDEN);
 		    else
 		      quotient = expand_sdiv_pow2 (int_mode, op0, abs_d);
 
@@ -4836,8 +5040,12 @@ expand_divmod (int rem_flag, enum tree_code code, machine_mode mode,
 		  }
 		else if (size <= HOST_BITS_PER_WIDE_INT)
 		  {
-		    choose_multiplier (abs_d, size, size - 1,
+		    int prec = adjusted_dividend_prec (dividend_prec, size - 1,
+						       ceil_log2 (abs_d));
+
+		    choose_multiplier (abs_d, size, prec,
 				       &ml, &post_shift);
+
 		    if (ml < HOST_WIDE_INT_1U << (size - 1))
 		      {
 			rtx t1, t2, t3;
@@ -4957,7 +5165,10 @@ expand_divmod (int rem_flag, enum tree_code code, machine_mode mode,
 		  {
 		    rtx t1, t2, t3, t4;
 
-		    mh = choose_multiplier (d, size, size - 1,
+		    int prec = adjusted_dividend_prec (dividend_prec, size - 1,
+						       ceil_log2 (d));
+
+		    mh = choose_multiplier (d, size, prec,
 					    &ml, &post_shift);
 		    gcc_assert (!mh);
 
@@ -4999,7 +5210,7 @@ expand_divmod (int rem_flag, enum tree_code code, machine_mode mode,
 		t3 = force_operand (gen_rtx_MINUS (int_mode, t1, nsign),
 				    NULL_RTX);
 		t4 = expand_divmod (0, TRUNC_DIV_EXPR, int_mode, t3, op1,
-				    NULL_RTX, 0);
+				    NULL_RTX, 0, -1, OPTAB_LIB_WIDEN);
 		if (t4)
 		  {
 		    rtx t5;
@@ -6317,8 +6528,19 @@ emit_store_flag (rtx target, enum rtx_code code, rtx op0, rtx op1,
       if (!HAVE_conditional_move)
 	return 0;
 
-      /* Do not turn a trapping comparison into a non-trapping one.  */
-      if ((code != EQ && code != NE && code != UNEQ && code != LTGT)
+      /* x != y is split into x unord y || x ltgt y, but the conditional move
+	 below evaluates its comparison unconditionally and LTGT is signaling.
+	 Use the quiet x unord y || !(x uneq y) instead.  */
+      bool invert = false;
+      if (code == LTGT && !and_them)
+	{
+	  code = UNEQ;
+	  invert = true;
+	}
+
+      /* Do not change whether the comparison traps: only the quiet
+	 EQ, NE and UNEQ remainders come from quiet comparisons.  */
+      if ((code != EQ && code != NE && code != UNEQ)
 	  && flag_trapping_math)
 	return 0;
 
@@ -6332,6 +6554,9 @@ emit_store_flag (rtx target, enum rtx_code code, rtx op0, rtx op1,
       if (and_them)
 	tem = emit_conditional_move (target, { code, op0, op1, mode },
 				     tem, const0_rtx, GET_MODE (tem), 0);
+      else if (invert)
+	tem = emit_conditional_move (target, { code, op0, op1, mode },
+				     tem, trueval, GET_MODE (tem), 0);
       else
 	tem = emit_conditional_move (target, { code, op0, op1, mode },
 				     trueval, tem, GET_MODE (tem), 0);

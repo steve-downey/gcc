@@ -370,10 +370,48 @@ public:
   {
     // Remove `zt0` argument, since it is ignored.
     e.args.ordered_remove (0);
-    return e.use_exact_insn (CODE_FOR_aarch64_sme_lut_zt);
+    if (e.vectors_per_tuple () == 4)
+      {
+	machine_mode mode = GET_MODE (e.args [0]);
+	return e.use_exact_insn (code_for_aarch64_sme_lut_zt (mode));
+      }
+    return e.use_exact_insn (CODE_FOR_aarch64_sme_luti6_zt_single);
   }
 
   unsigned int m_bits;
+};
+
+class svluti6_lane_impl : public function_base
+{
+public:
+  rtx
+  expand (function_expander &e) const override
+  {
+    if (e.group_suffix_id == aarch64_acle::GROUP_x3)
+      {
+	/* lane selects which 2 registers we pick from the x3 argument.
+	   If lane == 0 we take the lower 2, otherwise we take the upper 2.
+	   This gets set as the indices argument and the same RTL backend is
+	   used as in the x2 case.  */
+	rtx indices = gen_reg_rtx (E_VNx32QImode);
+	emit_clobber (indices);
+	for (int i = 0; i < 2; i++)
+	  {
+	    rtx src = force_subreg (
+		E_VNx16QImode, e.args[1], GET_MODE (e.args[1]),
+		(i + INTVAL (e.args[2])) * BYTES_PER_SVE_VECTOR);
+	    rtx dst
+		= simplify_gen_subreg (E_VNx16QImode, indices, E_VNx32QImode,
+				       i * BYTES_PER_SVE_VECTOR);
+	    emit_move_insn (dst, src);
+	  }
+	e.args[1] = indices;
+      }
+
+    machine_mode mode = GET_MODE (e.args[0]);
+    rtx res = e.use_exact_insn (code_for_aarch64_sme_luti6 (mode));
+    return aarch64_sve_reinterpret (e.result_mode (), res);
+  }
 };
 
 template<insn_code (*CODE) (machine_mode)>
@@ -458,6 +496,41 @@ public:
     return e.use_exact_insn (code_for_aarch64_sme (UNSPEC_SME_USDOT,
 						   e.vector_mode (0),
 						   e.tuple_mode (1)));
+  }
+};
+
+class svtmopa_lane_za_impl : public read_write_za<function_base>
+{
+public:
+  int
+  unspec_for (const function_instance &instance) const
+  {
+    if (instance.fpm_mode == FPM_set)
+      return UNSPEC_SME_FTMOPA_FP8;
+    const auto &suffix1 = instance.type_suffix (1);
+    if (!suffix1.integer_p)
+      return UNSPEC_SME_FTMOPA;
+    const auto &suffix2 = instance.type_suffix (2);
+    if (suffix1.unsigned_p && suffix2.unsigned_p)
+      return UNSPEC_SME_UTMOPA;
+    else if (!suffix1.unsigned_p && !suffix2.unsigned_p)
+      return UNSPEC_SME_STMOPA;
+    else if (suffix1.unsigned_p && !suffix2.unsigned_p)
+      return UNSPEC_SME_USTMOPA;
+    else
+      return UNSPEC_SME_SUTMOPA;
+  }
+
+  rtx
+  expand (function_expander &e) const override
+  {
+    machine_mode za_mode = e.vector_mode (0);
+    machine_mode v_mode = e.tuple_mode (1);
+    if (GET_MODE_UNIT_BITSIZE (za_mode) == GET_MODE_UNIT_BITSIZE (v_mode))
+      za_mode = v_mode;
+    insn_code icode
+      = code_for_aarch64_sme_lane (unspec_for (e), za_mode, v_mode);
+    return e.use_exact_insn (icode);
   }
 };
 
@@ -641,6 +714,8 @@ FUNCTION (svldr_zt, svldr_zt_impl, )
 FUNCTION (svluti2_lane_zt, svluti_lane_zt_impl, (2))
 FUNCTION (svluti4_lane_zt, svluti_lane_zt_impl, (4))
 FUNCTION (svluti4_zt, svluti_zt_impl, (4))
+FUNCTION (svluti6_lane_sme, svluti6_lane_impl,)
+FUNCTION (svluti6_zt, svluti_zt_impl, (6))
 FUNCTION (svmla_za, sme_2mode_function, (UNSPEC_SME_SMLA, UNSPEC_SME_UMLA,
 					 UNSPEC_SME_FMLA, UNSPEC_SME_FMLAL))
 FUNCTION (svmla_lane_za, sme_2mode_lane_function, (UNSPEC_SME_SMLA,
@@ -681,6 +756,7 @@ FUNCTION (svsudot_lane_za, sme_2mode_lane_function, (UNSPEC_SME_SUDOT))
 FUNCTION (svsuvdot_lane_za, sme_2mode_lane_function, (UNSPEC_SME_SUVDOT))
 FUNCTION (svsumopa_za, sme_2mode_function, (UNSPEC_SME_SUMOPA))
 FUNCTION (svsumops_za, sme_2mode_function, (UNSPEC_SME_SUMOPS))
+FUNCTION (svtmopa_lane_za, svtmopa_lane_za_impl,)
 FUNCTION (svundef_za, svundef_za_impl, )
 FUNCTION (svusdot_za, sme_2mode_function, (UNSPEC_NONE, UNSPEC_SME_USDOT))
 FUNCTION (svusdot_lane_za, sme_2mode_lane_function, (UNSPEC_NONE, UNSPEC_SME_USDOT))

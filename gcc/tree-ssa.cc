@@ -1075,7 +1075,7 @@ verify_ssa (bool check_modified_stmt, bool check_ssa_operands)
       /* Keep track of SSA names present in the IL.  */
       size_t i;
       tree name;
-      hash_map <void *, tree> ssa_info;
+      hash_map <const void *, tree> ssa_info;
 
       FOR_EACH_SSA_NAME (i, name, cfun)
 	{
@@ -1093,11 +1093,24 @@ verify_ssa (bool check_modified_stmt, bool check_ssa_operands)
 		goto err;
 	    }
 
-	  void *info = NULL;
-	  if (POINTER_TYPE_P (TREE_TYPE (name)))
-	    info = SSA_NAME_PTR_INFO (name);
-	  else if (INTEGRAL_TYPE_P (TREE_TYPE (name)))
-	    info = SSA_NAME_RANGE_INFO (name);
+	  const pt_solution *pt_info = ssa_name_pt_solution (name);
+	  if (pt_info)
+	    {
+	      bool existed;
+	      tree &val = ssa_info.get_or_insert (pt_info, &existed);
+	      if (existed)
+		{
+		  error ("shared SSA name pt_solution info");
+		  print_generic_expr (stderr, val);
+		  fprintf (stderr, " and ");
+		  print_generic_expr (stderr, name);
+		  fprintf (stderr, "\n");
+		  goto err;
+		}
+	      else
+		val = name;
+	    }
+	  const void *info = SSA_NAME_RANGE_INFO (name);
 	  if (info)
 	    {
 	      bool existed;
@@ -1348,9 +1361,15 @@ ssa_undefined_value_p (tree t, bool partial)
     return true;
 
   /* The value is undefined if the definition statement is a call
-     to .DEFERRED_INIT function.  */
+     to .DEFERRED_INIT function.  Except for AUTO_INIT_CXX26 which is
+     undefined but needs to have the same value in all uses.  */
   if (gimple_call_internal_p (def_stmt, IFN_DEFERRED_INIT))
-    return true;
+    {
+      if (tree_to_uhwi (gimple_call_arg (def_stmt, 1)) & AUTO_INIT_CXX26)
+	return false;
+      else
+	return true;
+    }
 
   /* The value is partially undefined if the definition statement is
      a REALPART_EXPR or IMAGPART_EXPR and its operand is defined by
@@ -1376,11 +1395,12 @@ ssa_undefined_value_p (tree t, bool partial)
   _1 = REALPART_EXPR <f>;
 
     we should treat the definition _1 = REALPART_EXPR <f> as undefined.  */
-  if (partial && is_gimple_assign (def_stmt)
-      && (gimple_assign_rhs_code (def_stmt) == REALPART_EXPR
-	  || gimple_assign_rhs_code (def_stmt) == IMAGPART_EXPR))
+  auto assign = dyn_cast<gassign *> (def_stmt);
+  if (assign && partial && is_gimple_assign (assign)
+      && (gimple_assign_rhs_code (assign) == REALPART_EXPR
+	  || gimple_assign_rhs_code (assign) == IMAGPART_EXPR))
     {
-      tree real_imag_part = TREE_OPERAND (gimple_assign_rhs1 (def_stmt), 0);
+      tree real_imag_part = TREE_OPERAND (gimple_assign_rhs1 (assign), 0);
       if (TREE_CODE (real_imag_part) == SSA_NAME
 	 && gimple_call_internal_p (SSA_NAME_DEF_STMT (real_imag_part),
 				    IFN_DEFERRED_INIT))
@@ -1388,13 +1408,13 @@ ssa_undefined_value_p (tree t, bool partial)
     }
 
   /* Check if the complex was not only partially defined.  */
-  if (partial && is_gimple_assign (def_stmt)
-      && gimple_assign_rhs_code (def_stmt) == COMPLEX_EXPR)
+  if (assign && partial && is_gimple_assign (assign)
+      && gimple_assign_rhs_code (assign) == COMPLEX_EXPR)
     {
       tree rhs1, rhs2;
 
-      rhs1 = gimple_assign_rhs1 (def_stmt);
-      rhs2 = gimple_assign_rhs2 (def_stmt);
+      rhs1 = gimple_assign_rhs1 (assign);
+      rhs2 = gimple_assign_rhs2 (assign);
       return (TREE_CODE (rhs1) == SSA_NAME && ssa_undefined_value_p (rhs1))
 	     || (TREE_CODE (rhs2) == SSA_NAME && ssa_undefined_value_p (rhs2));
     }
@@ -1876,6 +1896,33 @@ is_asan_mark_p (gimple *stmt)
   return false;
 }
 
+/* Helper for set_addresses_taken.  If the base of ADDR is a DECL,
+   set the bit for its uid in the bitmap passed as DATA and return
+   true; otherwise return false.  */
+
+static bool
+set_addresses_taken_1 (gimple *, tree addr, tree, void *data)
+{
+  bitmap addresses_taken = (bitmap)data;
+  addr = get_base_address (addr);
+  if (addr && DECL_P (addr))
+    {
+      bitmap_set_bit (addresses_taken, DECL_UID (addr));
+      return true;
+    }
+  return false;
+}
+
+/* Set the bit for the uid of all DECLs that have their address taken in
+   STMT in the ADDRESSES_TAKEN bitmap.  Return true if there are any.  */
+
+static bool
+set_addresses_taken (gimple *stmt, bitmap addresses_taken)
+{
+  return walk_stmt_load_store_addr_ops (stmt, addresses_taken, NULL, NULL,
+					set_addresses_taken_1);
+}
+
 /* Compute TREE_ADDRESSABLE and whether we have unhandled partial defs
    for local variables.  */
 
@@ -1913,7 +1960,7 @@ execute_update_addresses_taken (void)
 		     ATOMIC_COMPARE_EXCHANGE call.  */
 		  tree arg = gimple_call_arg (stmt, 1);
 		  gimple_call_set_arg (stmt, 1, null_pointer_node);
-		  gimple_ior_addresses_taken (addresses_taken, stmt);
+		  set_addresses_taken (stmt, addresses_taken);
 		  gimple_call_set_arg (stmt, 1, arg);
 		  /* Remember we have to check again below.  */
 		  optimistic_not_addressable = true;
@@ -1921,12 +1968,27 @@ execute_update_addresses_taken (void)
 	      else if (is_asan_mark_p (stmt)
 		       || gimple_call_internal_p (stmt, IFN_GOMP_SIMT_ENTER))
 		;
+	      else if (gimple_call_internal_p (stmt, IFN_ASSUME))
+		{
+		  /* An address-taken arguments are not relevant for aliasing
+		     and we never expand the call (and need the address).
+		     But we can't use a register.  */
+		  for (unsigned i = 1; i < gimple_call_num_args (stmt); ++i)
+		    {
+		      tree arg = gimple_call_arg (stmt, i);
+		      if (TREE_CODE (arg) != ADDR_EXPR)
+			continue;
+		      decl = get_base_address (TREE_OPERAND (arg, 0));
+		      if (DECL_P (decl))
+			bitmap_set_bit (not_reg_needs, DECL_UID (decl));
+		    }
+		}
 	      else
-		gimple_ior_addresses_taken (addresses_taken, stmt);
+		set_addresses_taken (stmt, addresses_taken);
 	    }
 	  else
 	    /* Note all addresses taken by the stmt.  */
-	    gimple_ior_addresses_taken (addresses_taken, stmt);
+	    set_addresses_taken (stmt, addresses_taken);
 
 	  /* If we have a call or an assignment, see if the lhs contains
 	     a local decl that requires not to be a gimple register.  */
@@ -1993,16 +2055,14 @@ execute_update_addresses_taken (void)
       for (gphi_iterator gsi = gsi_start_phis (bb); !gsi_end_p (gsi);
 	   gsi_next (&gsi))
 	{
-	  size_t i;
 	  gphi *phi = gsi.phi ();
 
 	  for (i = 0; i < gimple_phi_num_args (phi); i++)
 	    {
-	      tree op = PHI_ARG_DEF (phi, i), var;
-	      if (TREE_CODE (op) == ADDR_EXPR
-		  && (var = get_base_address (TREE_OPERAND (op, 0))) != NULL
-		  && DECL_P (var))
-		bitmap_set_bit (addresses_taken, DECL_UID (var));
+	      tree op = PHI_ARG_DEF (phi, i);
+	      if (TREE_CODE (op) == ADDR_EXPR)
+		set_addresses_taken_1 (phi, TREE_OPERAND (op, 0), op,
+				       (void *)addresses_taken);
 	    }
 	}
     }

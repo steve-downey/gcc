@@ -153,4 +153,18 @@ void *__gg__memdup(const void *p, size_t size);
 
 enum {width_of_utf32 = 4};
 
+extern "C" __int128 __gg__int128_to_int128_rounded( cbl_round_t rounded,
+                                                    __int128    value,
+                                                    __int128    factor,
+                                                    int        *compute_error);
+
+extern "C" int __gg__move_literala( cblc_field_t *field,
+                                    size_t        field_offset,
+                                    size_t        field_size,
+                                    cbl_round_t   rounded_,
+                                    const char   *str,
+                                    size_t        strlen );
+extern int get_scaled_rdigits(const cblc_field_t *field);
+
+
 #endif

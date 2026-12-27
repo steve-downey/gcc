@@ -645,6 +645,13 @@ c_cpp_builtins_optimize_pragma (cpp_reader *pfile, tree prev_tree,
   else if (prev->x_flag_rounding_math && !cur->x_flag_rounding_math)
     cpp_undef (pfile, "__ROUNDING_MATH__");
 
+  if (!prev->x_flag_unsafe_math_optimizations
+      && cur->x_flag_unsafe_math_optimizations)
+    cpp_define_unused (pfile, "__UNSAFE_MATH_OPTIMIZATIONS__");
+  else if (prev->x_flag_unsafe_math_optimizations
+	   && !cur->x_flag_unsafe_math_optimizations)
+    cpp_undef (pfile, "__UNSAFE_MATH_OPTIMIZATIONS__");
+
   cpp_stop_forcing_token_locations (parse_in);
 }
 
@@ -1078,7 +1085,7 @@ c_cpp_builtins (cpp_reader *pfile)
 	    cpp_define (pfile, "__cpp_constexpr=202002L");
 	  cpp_define (pfile, "__cpp_constexpr_in_decltype=201711L");
 	  cpp_define (pfile, "__cpp_conditional_explicit=201806L");
-	  cpp_define (pfile, "__cpp_consteval=202211L");
+	  cpp_define (pfile, "__cpp_consteval=202606L");
 	  cpp_define (pfile, "__cpp_constinit=201907L");
 	  if (cxx_dialect <= cxx20)
 	    cpp_define (pfile, "__cpp_deduction_guides=201907L");
@@ -1124,13 +1131,15 @@ c_cpp_builtins (cpp_reader *pfile)
 	    cpp_define (pfile, "__cpp_impl_reflection=202603L");
 	  else
 	    cpp_warn (pfile, "__cpp_impl_reflection");
-	  cpp_define (pfile, "__cpp_trivial_union=202502L");
+	  cpp_define (pfile, "__cpp_trivial_union=202603L");
 	}
       if (cxx_dialect > cxx26)
 	{
 	  /* Set feature test macros for C++29.  */
 	  cpp_define (pfile, "__cpp_pp_embed=202606L");
 	  cpp_define (pfile, "__cpp_designated_initializers=202606L");
+	  cpp_define (pfile, "__cpp_0o_octals=202611L");
+	  cpp_define (pfile, "__cpp_break_label=202611L");
 	}
       if (flag_concepts && cxx_dialect > cxx14)
 	{
@@ -1142,7 +1151,7 @@ c_cpp_builtins (cpp_reader *pfile)
       else if (cxx_dialect >= cxx20)
 	cpp_warn (pfile, "__cpp_concepts");
       if (flag_contracts)
-	cpp_define (pfile, "__cpp_contracts=202502L");
+	cpp_define (pfile, "__cpp_contracts=202611L");
       else if (cxx_dialect >= cxx26)
 	cpp_warn (pfile, "__cpp_contracts");
       if (flag_modules)
@@ -1152,7 +1161,7 @@ c_cpp_builtins (cpp_reader *pfile)
       else if (cxx_dialect >= cxx20)
 	cpp_warn (pfile, "__cpp_modules");
       if (flag_coroutines)
-	cpp_define (pfile, "__cpp_impl_coroutine=201902L"); /* n4861, DIS */
+	cpp_define (pfile, "__cpp_impl_coroutine=202606L"); /* n4861, DIS */
       else if (cxx_dialect >= cxx20)
 	cpp_warn (pfile, "__cpp_impl_coroutine");
       if (flag_tm)
@@ -1254,26 +1263,22 @@ c_cpp_builtins (cpp_reader *pfile)
   builtin_define_type_width ("__PTRDIFF_WIDTH__", ptrdiff_type_node, NULL_TREE);
   builtin_define_type_width ("__SIZE_WIDTH__", size_type_node, NULL_TREE);
 
-  if (!c_dialect_cxx ())
+  struct bitint_info info;
+  /* For now, restrict __BITINT_MAXWIDTH__ to what can be represented in
+     wide_int and widest_int.  */
+  if (targetm.c.bitint_type_info (WIDE_INT_MAX_PRECISION - 1, &info))
     {
-      struct bitint_info info;
-      /* For now, restrict __BITINT_MAXWIDTH__ to what can be represented in
-	 wide_int and widest_int.  */
-      if (targetm.c.bitint_type_info (WIDE_INT_MAX_PRECISION - 1, &info))
+      cpp_define_formatted (pfile, "__BITINT_MAXWIDTH__=%d",
+			    (int) WIDE_INT_MAX_PRECISION - 1);
+      if (flag_building_libgcc)
 	{
-	  cpp_define_formatted (pfile, "__BITINT_MAXWIDTH__=%d",
-				(int) WIDE_INT_MAX_PRECISION - 1);
-	  if (flag_building_libgcc)
-	    {
-	      scalar_int_mode limb_mode
-		= as_a <scalar_int_mode> (info.limb_mode);
-	      cpp_define_formatted (pfile, "__LIBGCC_BITINT_LIMB_WIDTH__=%d",
-				    (int) GET_MODE_PRECISION (limb_mode));
-	      cpp_define_formatted (pfile, "__LIBGCC_BITINT_ORDER__=%s",
-				    info.big_endian
-				    ? "__ORDER_BIG_ENDIAN__"
-				    : "__ORDER_LITTLE_ENDIAN__");
-	    }
+	  scalar_int_mode limb_mode = as_a <scalar_int_mode> (info.limb_mode);
+	  cpp_define_formatted (pfile, "__LIBGCC_BITINT_LIMB_WIDTH__=%d",
+				(int) GET_MODE_PRECISION (limb_mode));
+	  cpp_define_formatted (pfile, "__LIBGCC_BITINT_ORDER__=%s",
+				info.big_endian
+				? "__ORDER_BIG_ENDIAN__"
+				: "__ORDER_LITTLE_ENDIAN__");
 	}
     }
 

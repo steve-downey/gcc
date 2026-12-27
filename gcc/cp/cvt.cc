@@ -580,7 +580,15 @@ force_rvalue (tree expr, tsubst_flags_t complain)
 tree
 force_lvalue (tree expr, tsubst_flags_t complain)
 {
-  if (!lvalue_p (expr))
+  if (lvalue_p (expr))
+    return expr;
+
+  /* If we build up *&TARGET_EXPR, we have an lvalue, but it could be
+     folded back to a prvalue by removing the *&.  */
+  if (TREE_CODE (expr) == TARGET_EXPR)
+    expr = build2 (COMPOUND_EXPR, TREE_TYPE (expr), expr,
+		   TARGET_EXPR_SLOT (expr));
+  else
     {
       expr = cp_build_addr_expr (expr, complain);
       expr = cp_build_indirect_ref (input_location, expr, RO_ARROW, complain);
@@ -1234,14 +1242,6 @@ convert_to_void (tree expr, impl_conv_void implicit, tsubst_flags_t complain)
    if (concept_check_p (expr) && !cp_unevaluated_operand)
      expr = evaluate_concept_check (expr);
 
-  /* Detect using expressions of consteval-only types outside manifestly
-     constant-evaluated contexts.  We are going to discard this expression,
-     so we can't wait till cp_fold_immediate_r.  FIXME This is too early;
-     code like "int i = (^^i, 42);" is OK.  We should stop discarding
-     expressions here (PR124249).  */
-  if (stmts_are_full_exprs_p () && check_out_of_consteval_use (expr))
-    return error_mark_node;
-
   if (VOID_TYPE_P (TREE_TYPE (expr)))
     return expr;
 
@@ -1739,10 +1739,8 @@ convert_to_void (tree expr, impl_conv_void implicit, tsubst_flags_t complain)
 		warn_if_unused_value (e, loc);
 	    }
 	}
-      expr = build1 (CONVERT_EXPR, void_type_node, expr);
+      expr = build1_loc (loc, CONVERT_EXPR, void_type_node, expr);
     }
-  if (! TREE_SIDE_EFFECTS (expr))
-    expr = void_node;
   return expr;
 }
 
@@ -1870,6 +1868,7 @@ build_expr_type_conversion (int desires, tree expr, bool complain)
     switch (TREE_CODE (basetype))
       {
       case INTEGER_TYPE:
+      case BITINT_TYPE:
 	if ((desires & WANT_NULL) && null_ptr_cst_p (expr))
 	  return expr;
 	/* fall through.  */
@@ -1899,6 +1898,7 @@ build_expr_type_conversion (int desires, tree expr, bool complain)
 	switch (TREE_CODE (TREE_TYPE (basetype)))
 	  {
 	  case INTEGER_TYPE:
+	  case BITINT_TYPE:
 	  case BOOLEAN_TYPE:
 	    return (desires & WANT_INT) ? expr : NULL_TREE;
 	  case ENUMERAL_TYPE:
@@ -1939,6 +1939,7 @@ build_expr_type_conversion (int desires, tree expr, bool complain)
 	{
 	case BOOLEAN_TYPE:
 	case INTEGER_TYPE:
+	case BITINT_TYPE:
 	  win = (desires & WANT_INT); break;
 	case ENUMERAL_TYPE:
 	  win = (desires & WANT_ENUM); break;
@@ -2024,6 +2025,8 @@ tree
 type_promotes_to (tree type)
 {
   tree promoted_type;
+  bool no_implicit_truncation = lookup_attribute ("no_implicit_truncation",
+						  TYPE_ATTRIBUTES (type));
 
   if (type == error_mark_node)
     return error_mark_node;
@@ -2099,6 +2102,14 @@ type_promotes_to (tree type)
     }
   else if (type == float_type_node)
     type = double_type_node;
+
+  if (no_implicit_truncation)
+    {
+      tree attrs = tree_cons (get_identifier ("no_implicit_truncation"),
+			      NULL_TREE,
+			      TYPE_ATTRIBUTES (type));
+      type = cp_build_type_attribute_variant (type, attrs);
+    }
 
   return type;
 }

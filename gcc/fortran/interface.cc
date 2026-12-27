@@ -788,7 +788,7 @@ gfc_compare_types (gfc_typespec *ts1, gfc_typespec *ts2)
 	   && ts1->u.derived->components->ts.u.derived->attr
 						  .unlimited_polymorphic)
 	  || ts1->u.derived->attr.unlimited_polymorphic))
-    return true;
+    return (ts2->type != BT_HOLLERITH);
 
   /* F2003: C717  */
   if (ts2->type == BT_CLASS && ts1->type == BT_DERIVED
@@ -2681,6 +2681,76 @@ compare_parameter (gfc_symbol *formal, gfc_expr *actual,
       return false;
     }
 
+  /* Hollerith is mostly incompatible with any feature from modern Fortran.  */
+  if (actual->ts.type == BT_HOLLERITH)
+    {
+      if (formal->ns
+	  && formal->ns->proc_name
+	  && formal->ns->proc_name->attr.is_bind_c)
+	{
+	  if (where)
+	    gfc_error ("Hollerith constant at %L not supported as actual "
+		       "argument to procedure with BIND(C) attribute",
+		       &actual->where);
+	  return false;
+	}
+
+      if (formal->ts.type == BT_CHARACTER
+	  && formal->ts.kind != gfc_default_character_kind)
+	{
+	  if (where)
+	    gfc_error ("Hollerith constant at %L not supported as actual "
+		       "argument to character dummy %qs of non-default kind",
+		       &actual->where, formal->name);
+	  return false;
+	}
+
+      if (formal->ts.type == BT_ASSUMED)
+	{
+	  if (where)
+	    gfc_error ("Hollerith constant at %L not supported as actual "
+		       "argument to assumed type dummy %qs",
+		       &actual->where, formal->name);
+	  return false;
+	}
+
+      if (formal->ts.type == BT_DERIVED)
+	{
+	  if (where)
+	    gfc_error ("Hollerith constant at %L not supported as actual "
+		       "argument to derived type dummy %qs",
+		       &actual->where, formal->name);
+	  return false;
+	}
+
+      if (formal->ts.type == BT_CLASS)
+	{
+	  if (where)
+	    gfc_error ("Hollerith constant at %L not supported as actual "
+		       "argument to polymorphic dummy %qs",
+		       &actual->where, formal->name);
+	  return false;
+	}
+
+      if (formal->as && formal->as->type == AS_ASSUMED_RANK)
+	{
+	  if (where)
+	    gfc_error ("Hollerith constant at %L not supported as actual "
+		       "argument to assumed-rank dummy %qs",
+		       &actual->where, formal->name);
+	  return false;
+	}
+
+      if (formal->attr.value)
+	{
+	  if (where)
+	    gfc_error ("Hollerith constant at %L not supported as actual "
+		       "argument to dummy %qs which has the VALUE attribute",
+		       &actual->where, formal->name);
+	  return false;
+	}
+    }
+
   if (actual->ts.type == BT_ASSUMED && formal->ts.type != BT_ASSUMED)
     {
       if (where)
@@ -2838,11 +2908,19 @@ compare_parameter (gfc_symbol *formal, gfc_expr *actual,
       && (actual->symtree->n.sym->attr.asynchronous
          || actual->symtree->n.sym->attr.volatile_)
       &&  (formal->attr.asynchronous || formal->attr.volatile_)
-      && actual->rank && formal->as
-      && !gfc_is_simply_contiguous (actual, true, false)
-      && ((formal->as->type != AS_ASSUMED_SHAPE
-	   && formal->as->type != AS_ASSUMED_RANK && !formal->attr.pointer)
-	  || formal->attr.contiguous))
+      && actual->rank
+      && ((formal->ts.type == BT_CLASS
+	   && formal->ts.u.derived->attr.is_class
+	   && CLASS_DATA (formal)->as
+	   && !(CLASS_DATA (formal)->as->type == AS_ASSUMED_SHAPE
+		|| CLASS_DATA (formal)->as->type == AS_ASSUMED_RANK)
+	   && !CLASS_DATA (formal)->attr.class_pointer)
+	  || (formal->as
+	      && !(formal->as->type == AS_ASSUMED_SHAPE
+		   || formal->as->type == AS_ASSUMED_RANK)
+	      && !formal->attr.pointer)
+	  || formal->attr.contiguous)
+      && !gfc_is_simply_contiguous (actual, true, false))
     {
       if (where)
 	gfc_error ("Dummy argument %qs has to be a pointer, assumed-shape or "
@@ -3487,7 +3565,8 @@ gfc_compare_actual_formal (gfc_actual_arglist **ap, gfc_formal_arglist *formal,
       if (UNLIMITED_POLY (f->sym)
 	  && a->expr->ts.type != BT_DERIVED
 	  && a->expr->ts.type != BT_CLASS
-	  && a->expr->ts.type != BT_ASSUMED)
+	  && a->expr->ts.type != BT_ASSUMED
+	  && a->expr->ts.type != BT_HOLLERITH)
 	gfc_find_vtab (&a->expr->ts);
 
       /* Interp J3/22-146:

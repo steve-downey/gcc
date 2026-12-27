@@ -87,7 +87,10 @@ static std::vector<cl_decoded_option>new_opt;
 
 static bool need_libgcobol = true;
 static bool need_libcompat = false; // This one need for dialect mf or ibm
-static bool need_libposix = false;
+static bool need_libposix = true;
+/* Whether the link needs the runtime specs, independently of whether the
+   user has already supplied -lgcobol.  */
+static bool need_runtime_specs = false;
 
 // #define NOISY 1
 
@@ -155,13 +158,14 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
   // saw_OPT_no_main means "don't expect -main"
   bool saw_OPT_no_main = false;
 
-  // The number of incoming OPT_main and OPT_main_ options seen
+  // The number of incoming OPT_main and OPT_cobol_main_ options seen
   int n_mains = 0;
 
   bool saw_OPT_c = false;
   bool saw_OPT_shared = false;
 
   bool verbose = false;
+  bool linking = true;
 
   // These flags indicate whether we need various libraries
 
@@ -264,10 +268,13 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
       case OPT_S:
       case OPT_fsyntax_only:
       case OPT_E:
+	linking = false;
         // With these options, no libraries need be loaded
         need_libgcobol   = false;
         need_libdl       = false;
         need_libstdc     = false;
+        need_libcompat   = false;
+        need_libposix    = false;
         break;
 
       case OPT_static_libgcobol:
@@ -300,7 +307,7 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
         break;
 
       case OPT_main:
-      case OPT_main_:
+      case OPT_cobol_main_:
         n_mains += 1;
         break;
 
@@ -394,8 +401,6 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
             || strstr(decoded_options[i].arg, "mf") )
           {
           need_libcompat = true;
-          // libcompat depends on libposix.
-          need_libposix = true;
           }
         break;
 
@@ -423,9 +428,12 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
   if( n_infiles == 0 )
     {
     need_libgcobol   = false;
+    need_libposix    = false;
     need_libdl       = false;
     need_libstdc     = false;
     }
+
+  need_runtime_specs = linking && n_infiles != 0;
 
   /* Second pass through arglist, transforming arguments as appropriate.  */
 
@@ -469,7 +477,7 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
               ach = entry_point;
             else
               ach = decoded_options[i].arg;
-            append_option(OPT_main_, ach, 1);
+            append_option(OPT_cobol_main_, ach, 1);
             prior_main = false;
             entry_point = NULL;
             }
@@ -487,7 +495,7 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
         prior_main = true;
         break;
 
-      case OPT_main_: // Note the trailing underscore
+      case OPT_cobol_main_: // The canonical form of -main=<arg>.
         if( prior_main )
           {
           char ach[] = "Multiple \"-main\" without a source file";
@@ -624,8 +632,8 @@ lang_specific_driver (struct cl_decoded_option **in_decoded_options,
 int
 lang_specific_pre_link (void)
 {
-  if (need_libgcobol)
-    do_spec ("%:include(libgcobol.spec)");
+  if (need_runtime_specs)
+    return do_spec ("%:include(libgcobol.spec)");
 
   return 0;
 }

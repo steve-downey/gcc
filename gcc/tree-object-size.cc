@@ -839,7 +839,7 @@ addr_object_size (struct object_size_info *osi, const_tree ptr,
 
   if (!size_unknown_p (bytes, object_size_type)
       && size_valid_p (bytes, object_size_type)
-      && !size_unknown_p (bytes, object_size_type)
+      && !size_unknown_p (wholebytes, object_size_type)
       && size_valid_p (wholebytes, object_size_type))
     {
       *psize = bytes;
@@ -977,10 +977,23 @@ strdup_object_size (const gcall *call, int object_size_type, bool is_strndup)
   tree src = gimple_call_arg (call, 0);
   tree sz = size_unknown (object_size_type);
   tree n = NULL_TREE;
+  /* True if SZ is the object size of SRC, which need not hold a NUL.  */
+  bool src_object_size_p = false;
+  /* The strndup bound plus one for the NUL, saturated in the type of the
+     bound so that it does not wrap around.  */
+  tree n1 = NULL_TREE;
 
   if (is_strndup)
-    n = fold_build2 (PLUS_EXPR, sizetype, size_one_node,
-		     gimple_call_arg (call, 1));
+    {
+      tree arg = gimple_call_arg (call, 1);
+      n = fold_convert (sizetype, arg);
+      n1 = fold_convert (sizetype,
+			 fold_build2 (MAX_EXPR, TREE_TYPE (arg),
+				      fold_build2 (PLUS_EXPR, TREE_TYPE (arg),
+						   arg,
+						   build_one_cst (TREE_TYPE (arg))),
+				      arg));
+    }
   /* For strdup, simply emit strlen (SRC) + 1 and let the optimizer fold it the
      way it likes.  */
   else
@@ -1018,7 +1031,10 @@ strdup_object_size (const gcall *call, int object_size_type, bool is_strndup)
 	 source.  */
       if (size_unknown_p (sz, object_size_type)
 	  && !(object_size_type & OST_MINIMUM))
-	compute_builtin_object_size (src, object_size_type, &sz);
+	{
+	  compute_builtin_object_size (src, object_size_type, &sz);
+	  src_object_size_p = !size_unknown_p (sz, object_size_type);
+	}
     }
 
   /* String duplication allocates at least one byte, so we should never fail
@@ -1028,8 +1044,23 @@ strdup_object_size (const gcall *call, int object_size_type, bool is_strndup)
       && (object_size_type & OST_MINIMUM))
     sz = size_one_node;
 
-  /* Factor in the N.  */
-  return n ? fold_build2 (MIN_EXPR, sizetype, n, sz) : sz;
+  if (!n)
+    return sz;
+
+  /* Factor in the N.  Here N is the bound passed to strndup, without the
+     terminating NUL.  If SZ is the object size of SRC, strndup copies at
+     most SZ bytes when N > SZ, and appends a NUL to the N bytes it copies
+     otherwise, since SRC need not hold a NUL.  Otherwise SZ already includes
+     the NUL of a string, so the result is at most MIN (N, SZ - 1) + 1.
+     N1 is N + 1, saturated.  */
+  if (src_object_size_p)
+    return fold_build3 (COND_EXPR, sizetype,
+			fold_build2 (GT_EXPR, boolean_type_node, n, sz),
+			sz, n1);
+
+  tree len = fold_build2 (MINUS_EXPR, sizetype, sz, size_one_node);
+  return fold_build2 (PLUS_EXPR, sizetype,
+		      fold_build2 (MIN_EXPR, sizetype, n, len), size_one_node);
 }
 
 /* If object size is propagated from one of function's arguments directly
@@ -1302,8 +1333,8 @@ compute_builtin_object_size (tree ptr, int object_size_type,
       /* When not optimizing, rather than failing, make a small effort
 	 to determine the object size without the full benefit of
 	 the (costly) computation below.  */
-      gimple *def = SSA_NAME_DEF_STMT (ptr);
-      if (gimple_code (def) == GIMPLE_ASSIGN)
+      auto *def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (ptr));
+      if (def)
 	{
 	  tree_code code = gimple_assign_rhs_code (def);
 	  if (code == POINTER_PLUS_EXPR)
@@ -1635,6 +1666,15 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 	bytes = size_unknown (object_size_type);
       else
 	bytes = wholesize;
+
+      /* If the size ends up being unknown (either intentionally or because
+	 SIZE_FOR_OFFSET returned a zero size, which happens to be the unknown
+	 value for OST_MINIMUM), reset wholesize too.  */
+      if (size_unknown_p (bytes, object_size_type))
+	{
+	  wholesize = size_unknown (object_size_type);
+	  reexamine = false;
+	}
     }
   else
     bytes = wholesize = size_unknown (object_size_type);
@@ -1651,11 +1691,12 @@ plus_stmt_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 /* Compute the dynamic object size for VAR.  Return the result in SIZE and
    WHOLESIZE.  */
 
-static void
+static bool
 dynamic_object_size (struct object_size_info *osi, tree var,
 		     tree *size, tree *wholesize)
 {
   int object_size_type = osi->object_size_type;
+  bool reexamine = false;
 
   if (TREE_CODE (var) == SSA_NAME)
     {
@@ -1664,11 +1705,14 @@ dynamic_object_size (struct object_size_info *osi, tree var,
       collect_object_sizes_for (osi, var);
       *size = object_sizes_get (osi, varno);
       *wholesize = object_sizes_get (osi, varno, true);
+      reexamine = bitmap_bit_p (osi->reexamine, varno);
     }
   else if (TREE_CODE (var) == ADDR_EXPR)
     addr_object_size (osi, var, object_size_type, size, wholesize);
   else
     *size = *wholesize = size_unknown (object_size_type);
+
+  return reexamine;
 }
 
 /* Compute object_sizes for VAR, defined at STMT, which is
@@ -1695,9 +1739,11 @@ cond_expr_object_size (struct object_size_info *osi, tree var, gimple *stmt)
     {
       tree then_size, then_wholesize, else_size, else_wholesize;
 
-      dynamic_object_size (osi, then_, &then_size, &then_wholesize);
+      reexamine |= dynamic_object_size (osi, then_, &then_size,
+					&then_wholesize);
       if (!size_unknown_p (then_size, object_size_type))
-	dynamic_object_size (osi, else_, &else_size, &else_wholesize);
+	reexamine |= dynamic_object_size (osi, else_, &else_size,
+					  &else_wholesize);
 
       tree cond_size, cond_wholesize;
       if (size_unknown_p (then_size, object_size_type)
@@ -1715,7 +1761,7 @@ cond_expr_object_size (struct object_size_info *osi, tree var, gimple *stmt)
 
       object_sizes_set (osi, varno, cond_size, cond_wholesize);
 
-      return false;
+      return reexamine;
     }
 
   if (TREE_CODE (then_) == SSA_NAME)
@@ -2012,8 +2058,15 @@ collect_object_sizes_for (struct object_size_info *osi, tree var)
       bitmap_set_bit (computed[object_size_type], varno);
       if (!(object_size_type & OST_DYNAMIC))
 	bitmap_clear_bit (osi->reexamine, varno);
+      /* The REEXAMINE flag for dynamic size expressions needs to propagate so
+	 that there are no stale references to SSA names released during
+	 unknown size propagation in gimplify_size_expressions.  */
       else if (reexamine)
-	bitmap_set_bit (osi->reexamine, varno);
+	{
+	  gcc_checking_assert (!object_sizes_unknown_p (object_size_type,
+							varno));
+	  bitmap_set_bit (osi->reexamine, varno);
+	}
     }
   else
     {
@@ -2136,15 +2189,14 @@ check_for_plus_in_loops_1 (struct object_size_info *osi, tree var,
 static void
 check_for_plus_in_loops (struct object_size_info *osi, tree var)
 {
-  gimple *stmt = SSA_NAME_DEF_STMT (var);
+  auto *stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (var));
 
   /* NOTE: In the pre-tuples code, we handled a CALL_EXPR here,
      and looked for a POINTER_PLUS_EXPR in the pass-through
      argument, if any.  In GIMPLE, however, such an expression
      is not a valid call operand.  */
 
-  if (is_gimple_assign (stmt)
-      && gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR)
+  if (stmt && gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR)
     {
       tree basevar = gimple_assign_rhs1 (stmt);
       tree offset = gimple_assign_rhs2 (stmt);

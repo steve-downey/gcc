@@ -22,6 +22,7 @@
 #include "system.h"
 #include "coretypes.h"
 #include "backend.h"
+#include "target.h"
 #include "rtl.h"
 #include "tree.h"
 #include "gimple.h"
@@ -29,7 +30,6 @@
 #include "tree-pass.h"
 #include "ssa.h"
 #include "cgraph.h"
-#include "tree-pretty-print.h"
 #include "diagnostic-core.h"
 #include "fold-const.h"
 #include "stor-layout.h"
@@ -266,7 +266,7 @@ get_constraint_for_ssa_var (tree t, vec<ce_s> *results, bool address_p)
 		       || DECL_PT_UID (node->decl) == DECL_UID (node->decl))
 		      && (! DECL_PT_UID_SET_P (t)
 			  || DECL_PT_UID (t) == DECL_UID (node->decl)));
-	  DECL_PT_UID (t) = DECL_UID (node->decl);
+	  SET_DECL_PT_UID (t, DECL_UID (node->decl));
 	  t = node->decl;
 	}
 
@@ -320,6 +320,15 @@ process_constraint (constraint_t t)
   if (lhs.type == ADDRESSOF
       && lhs.var == anything_id)
     t->lhs.type = lhs.type = DEREF;
+
+  /* A store to a constant address gives NONLOCAL as the lhs, and a store
+     to a component of a null pointer gives INTEGER.  The solver does not
+     track stores to these special variables.  Let the stored value escape
+     instead, as do_ds_constraint does for a store through a pointer to
+     NONLOCAL.  */
+  if (lhs.type == SCALAR
+      && (lhs.var == nonlocal_id || lhs.var == integer_id))
+    t->lhs.var = lhs.var = escaped_id;
 
   /* ADDRESSOF on the lhs is invalid.  */
   gcc_assert (lhs.type != ADDRESSOF);
@@ -495,6 +504,17 @@ get_constraint_for_ptr_offset (tree ptr, tree offset,
     }
 }
 
+
+/* Return true if TYPE is a pointer into an address space where address 0
+   is valid, so that a null pointer of TYPE may point to an object.  */
+
+static bool
+points_into_zero_address_space_p (tree type)
+{
+  return (POINTER_TYPE_P (type)
+	  && targetm.addr_space.zero_address_valid
+	       (TYPE_ADDR_SPACE (TREE_TYPE (type))));
+}
 
 /* Given a COMPONENT_REF T, return the constraint_expr vector for it.
    If address_p is true the result will be taken its address of.
@@ -745,7 +765,9 @@ get_constraint_for_1 (tree t, vec<ce_s> *results, bool address_p,
      Do not do that if -fno-delete-null-pointer-checks though, because
      in that case *NULL does not fail, so it _should_ alias *anything.
      It is not worth adding a new option or renaming the existing one,
-     since this case is relatively obscure.  */
+     since this case is relatively obscure.  The same holds for a null
+     pointer into an address space where address 0 is valid: an object
+     can live there.  */
   if ((TREE_CODE (t) == INTEGER_CST
        && integer_zerop (t))
       /* The only valid CONSTRUCTORs in gimple with pointer typed
@@ -754,7 +776,8 @@ get_constraint_for_1 (tree t, vec<ce_s> *results, bool address_p,
       || (TREE_CODE (t) == CONSTRUCTOR
 	  && CONSTRUCTOR_NELTS (t) == 0))
     {
-      if (flag_delete_null_pointer_checks)
+      if (flag_delete_null_pointer_checks
+	  && !points_into_zero_address_space_p (TREE_TYPE (t)))
 	temp.var = nothing_id;
       else
 	temp.var = nonlocal_id;
@@ -2126,6 +2149,10 @@ find_func_aliases_for_call (struct function *fn, gcall *t)
   if (gimple_call_internal_p (t, IFN_DEFERRED_INIT))
     return;
 
+  /* .ASSUME produces a flag and has no observable side-effects.  */
+  if (gimple_call_internal_p (t, IFN_ASSUME))
+    return;
+
   fi = get_fi_for_callee (t);
   if (!in_ipa_mode
       || (fi->decl && fndecl && !fi->is_fn_info))
@@ -2264,11 +2291,11 @@ find_func_aliases (struct function *fn, gimple *origt)
   /* Otherwise, just a regular assignment statement.  Only care about
      operations with pointer result, others are dealt with as escape
      points if they have pointer operands.  */
-  else if (is_gimple_assign (t))
+  else if (auto a = dyn_cast<gassign *> (t))
     {
       /* Otherwise, just a regular assignment statement.  */
-      tree lhsop = gimple_assign_lhs (t);
-      tree rhsop = (gimple_num_ops (t) == 2) ? gimple_assign_rhs1 (t) : NULL;
+      tree lhsop = gimple_assign_lhs (a);
+      tree rhsop = (gimple_num_ops (a) == 2) ? gimple_assign_rhs1 (a) : NULL;
 
       if (rhsop && TREE_CLOBBER_P (rhsop))
 	/* Ignore clobbers, they don't actually store anything into
@@ -3408,27 +3435,31 @@ create_variable_info_for_1 (tree decl, const char *name, bool add_id,
       if (POINTER_TYPE_P (decl_type)
 	  && (TYPE_RESTRICT (decl_type) || add_restrict))
 	vi->only_restrict_pointers = 1;
-      if (vi->only_restrict_pointers
-	  && !type_contains_placeholder_p (TREE_TYPE (decl_type))
-	  && handle_param
-	  && !bitmap_bit_p (handled_struct_type,
-			    TYPE_UID (TREE_TYPE (decl_type))))
+      if (handle_param
+	  && vi->only_restrict_pointers)
 	{
-	  varinfo_t rvi;
-	  tree heapvar = build_fake_var_decl (TREE_TYPE (decl_type));
-	  DECL_EXTERNAL (heapvar) = 1;
-	  if (var_can_have_subvars (heapvar))
-	    bitmap_set_bit (handled_struct_type,
-			    TYPE_UID (TREE_TYPE (decl_type)));
-	  rvi = create_variable_info_for_1 (heapvar, "PARM_NOALIAS", true,
-					    true, handled_struct_type);
-	  if (var_can_have_subvars (heapvar))
-	    bitmap_clear_bit (handled_struct_type,
-			      TYPE_UID (TREE_TYPE (decl_type)));
-	  rvi->is_restrict_var = 1;
-	  insert_vi_for_tree (heapvar, rvi);
-	  make_constraint_from (vi, rvi->id);
-	  make_param_constraints (rvi);
+	  if (!bitmap_bit_p (handled_struct_type,
+			     TYPE_UID (TREE_TYPE (decl_type)))
+	      && !type_contains_placeholder_p (TREE_TYPE (decl_type)))
+	    {
+	      varinfo_t rvi;
+	      tree heapvar = build_fake_var_decl (TREE_TYPE (decl_type));
+	      DECL_EXTERNAL (heapvar) = 1;
+	      if (var_can_have_subvars (heapvar))
+		bitmap_set_bit (handled_struct_type,
+				TYPE_UID (TREE_TYPE (decl_type)));
+	      rvi = create_variable_info_for_1 (heapvar, "PARM_NOALIAS", true,
+						true, handled_struct_type);
+	      if (var_can_have_subvars (heapvar))
+		bitmap_clear_bit (handled_struct_type,
+				  TYPE_UID (TREE_TYPE (decl_type)));
+	      rvi->is_restrict_var = 1;
+	      insert_vi_for_tree (heapvar, rvi);
+	      make_constraint_from (vi, rvi->id);
+	      make_param_constraints (rvi);
+	    }
+	  else
+	    make_constraint_from (vi, nonlocal_id);
 	}
       fieldstack.release ();
       return vi;
@@ -3468,26 +3499,30 @@ create_variable_info_for_1 (tree decl, const char *name, bool add_id,
       newvi->may_have_pointers = fo->may_have_pointers;
       newvi->only_restrict_pointers = fo->only_restrict_pointers;
       if (handle_param
-	  && newvi->only_restrict_pointers
-	  && !type_contains_placeholder_p (fo->restrict_pointed_type)
-	  && !bitmap_bit_p (handled_struct_type,
-			    TYPE_UID (fo->restrict_pointed_type)))
+	  && newvi->only_restrict_pointers)
 	{
-	  varinfo_t rvi;
-	  tree heapvar = build_fake_var_decl (fo->restrict_pointed_type);
-	  DECL_EXTERNAL (heapvar) = 1;
-	  if (var_can_have_subvars (heapvar))
-	    bitmap_set_bit (handled_struct_type,
-			    TYPE_UID (fo->restrict_pointed_type));
-	  rvi = create_variable_info_for_1 (heapvar, "PARM_NOALIAS", true,
-					    true, handled_struct_type);
-	  if (var_can_have_subvars (heapvar))
-	    bitmap_clear_bit (handled_struct_type,
-			      TYPE_UID (fo->restrict_pointed_type));
-	  rvi->is_restrict_var = 1;
-	  insert_vi_for_tree (heapvar, rvi);
-	  make_constraint_from (newvi, rvi->id);
-	  make_param_constraints (rvi);
+	  if (!bitmap_bit_p (handled_struct_type,
+			     TYPE_UID (fo->restrict_pointed_type))
+	      && !type_contains_placeholder_p (fo->restrict_pointed_type))
+	    {
+	      varinfo_t rvi;
+	      tree heapvar = build_fake_var_decl (fo->restrict_pointed_type);
+	      DECL_EXTERNAL (heapvar) = 1;
+	      if (var_can_have_subvars (heapvar))
+		bitmap_set_bit (handled_struct_type,
+				TYPE_UID (fo->restrict_pointed_type));
+	      rvi = create_variable_info_for_1 (heapvar, "PARM_NOALIAS", true,
+						true, handled_struct_type);
+	      if (var_can_have_subvars (heapvar))
+		bitmap_clear_bit (handled_struct_type,
+				  TYPE_UID (fo->restrict_pointed_type));
+	      rvi->is_restrict_var = 1;
+	      insert_vi_for_tree (heapvar, rvi);
+	      make_constraint_from (newvi, rvi->id);
+	      make_param_constraints (rvi);
+	    }
+	  else
+	    make_constraint_from (newvi, nonlocal_id);
 	}
       if (i + 1 < fieldstack.length ())
 	{
@@ -3529,6 +3564,15 @@ create_variable_info_for (tree decl, const char *name, bool add_id)
   unsigned int id = vi->id;
 
   insert_vi_for_tree (decl, vi);
+
+  /* Any pointer into an address space where address 0 is valid may be
+     null and point to an object there.  Without
+     -fdelete-null-pointer-checks every 0 already points to nonlocal
+     memory.  */
+  if (flag_delete_null_pointer_checks
+      && TREE_CODE (decl) == SSA_NAME
+      && points_into_zero_address_space_p (TREE_TYPE (decl)))
+    make_constraint_from (vi, nonlocal_id);
 
   if (!VAR_P (decl))
     return id;
@@ -3804,11 +3848,13 @@ init_base_vars (void)
   rhs.type = ADDRESSOF;
   rhs.var = nonlocal_id;
   rhs.offset = 0;
-  process_constraint (new_constraint (lhs, rhs));
+  /* These do not use process_constraint, which would rewrite them to
+     ESCAPED = &NONLOCAL and ESCAPED = &ESCAPED.  */
+  constraints.safe_push (new_constraint (lhs, rhs));
   rhs.type = ADDRESSOF;
   rhs.var = escaped_id;
   rhs.offset = 0;
-  process_constraint (new_constraint (lhs, rhs));
+  constraints.safe_push (new_constraint (lhs, rhs));
 
   /* Transitively close ESCAPED_RETURN.
      ESCAPED_RETURN = ESCAPED_RETURN + UNKNOWN_OFFSET
@@ -3856,7 +3902,9 @@ init_base_vars (void)
   rhs.type = ADDRESSOF;
   rhs.var = anything_id;
   rhs.offset = 0;
-  process_constraint (new_constraint (lhs, rhs));
+  /* This does not use process_constraint, which would rewrite it to
+     ESCAPED = &ANYTHING.  */
+  constraints.safe_push (new_constraint (lhs, rhs));
 }
 
 /* Associate node with varinfo DATA.  Worker for

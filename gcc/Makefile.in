@@ -207,6 +207,8 @@ VALGRIND_DRIVER_DEFINES = @valgrind_path_defines@
 .-warn = $(STRICT_WARN)
 build-warn = $(STRICT_WARN)
 rtl-ssa-warn = $(STRICT_WARN)
+sym-exec-warn = $(STRICT_WARN)
+stdbackport-warn = $(STRICT_WARN)
 GCC_WARN_CFLAGS = $(LOOSE_WARN) $(C_LOOSE_WARN) $($(@D)-warn) $(if $(filter-out $(STRICT_WARN),$($(@D)-warn)),,$(C_STRICT_WARN)) $($@-warn)
 GCC_WARN_CXXFLAGS = $(LOOSE_WARN) $($(@D)-warn) $($@-warn)
 
@@ -235,11 +237,21 @@ INSNEMIT_SEQ_SRC = $(patsubst %, insn-emit-%.cc, $(INSNEMIT_SPLITS_SEQ))
 INSNEMIT_SEQ_TMP = $(patsubst %, tmp-emit-%.cc, $(INSNEMIT_SPLITS_SEQ))
 INSNEMIT_SEQ_O = $(patsubst %, insn-emit-%.o, $(INSNEMIT_SPLITS_SEQ))
 
-# Re-use the split number for insn-recog as well.
-INSNRECOG_SPLITS_SEQ = $(wordlist 1,$(NUM_INSNEMIT_SPLITS),$(one_to_9999))
+# The number of splits to be made for the insn-recog files.
+NUM_INSNRECOG_SPLITS = @DEFAULT_INSNRECOG_PARTITIONS@
+INSNRECOG_SPLITS_SEQ = $(wordlist 1,$(NUM_INSNRECOG_SPLITS),$(one_to_9999))
 INSNRECOG_SEQ_SRC = $(patsubst %, insn-recog-%.cc, $(INSNRECOG_SPLITS_SEQ))
 INSNRECOG_SEQ_TMP = $(patsubst %, tmp-recog-%.cc, $(INSNRECOG_SPLITS_SEQ))
 INSNRECOG_SEQ_O = $(patsubst %, insn-recog-%.o, $(INSNRECOG_SPLITS_SEQ))
+
+# The number of splits to be made for the insn-attrtab files.
+NUM_INSNATTRTAB_SPLITS = @DEFAULT_INSNATTRTAB_PARTITIONS@
+INSNATTRTAB_SPLITS_SEQ = $(wordlist 1,$(NUM_INSNATTRTAB_SPLITS),$(one_to_9999))
+INSNATTRTAB_SEQ_SRC = $(patsubst %, insn-attrtab-%.cc, \
+	$(INSNATTRTAB_SPLITS_SEQ))
+INSNATTRTAB_SEQ_TMP = $(patsubst %, tmp-attrtab-%.cc, \
+	$(INSNATTRTAB_SPLITS_SEQ))
+INSNATTRTAB_SEQ_O = $(patsubst %, insn-attrtab-%.o, $(INSNATTRTAB_SPLITS_SEQ))
 
 # These files are to have specific diagnostics suppressed, or are not to
 # be subject to -Werror:
@@ -262,6 +274,7 @@ CPPFLAGS = @CPPFLAGS@
 
 AWK = @AWK@
 CC = @CC@
+ADAC = @ADAC@
 CXX = @CXX@
 BISON = @BISON@
 BISONFLAGS =
@@ -1097,7 +1110,8 @@ RTL_SSA_H = $(PRETTY_PRINT_H) insn-config.h splay-tree-utils.h \
 	    rtl-ssa/accesses.h rtl-ssa/insns.h rtl-ssa/blocks.h \
 	    rtl-ssa/changes.h rtl-ssa/functions.h rtl-ssa/is-a.inl \
 	    rtl-ssa/access-utils.h rtl-ssa/insn-utils.h rtl-ssa/movement.h \
-	    rtl-ssa/change-utils.h rtl-ssa/member-fns.inl
+	    rtl-ssa/change-utils.h rtl-ssa/member-fns.inl \
+	    rtl-ssa/def-propagation.h
 
 #
 # Now figure out from those variables how to compile and link.
@@ -1175,8 +1189,8 @@ GDCFLAGS = @GDCFLAGS@
 # Libs needed (at present) just for jcf-dump.
 LDEXP_LIB = @LDEXP_LIB@
 
-ZSTD_INC = @ZSTD_CPPFLAGS@
-ZSTD_LIB = @ZSTD_LDFLAGS@ @ZSTD_LIB@
+ZSTD_INC = @ZSTD_CFLAGS@
+ZSTD_LIB = @ZSTD_LIBS@
 
 # Likewise, for use in the tools that must run on this machine
 # even if we are cross-building GCC.
@@ -1184,7 +1198,7 @@ BUILD_LIBS = $(BUILD_LIBIBERTY)
 
 BUILD_RTL = build/rtl.o build/read-rtl.o build/ggc-none.o \
 	    build/vec.o build/min-insn-modes.o build/gensupport.o \
-	    build/print-rtl.o build/hash-table.o build/sort.o
+	    build/print-rtl.o build/hash-table.o build/sort.o build/hwint.o
 BUILD_MD = build/read-md.o
 BUILD_ERRORS = build/errors.o
 
@@ -1329,7 +1343,7 @@ C_COMMON_OBJS = c-family/c-common.o c-family/c-cppbuiltin.o c-family/c-dump.o \
   c-family/c-semantics.o c-family/c-ada-spec.o \
   c-family/c-ubsan.o c-family/known-headers.o \
   c-family/c-attribs.o c-family/c-warn.o c-family/c-spellcheck.o \
-  c-family/c-type-mismatch.o
+  c-family/c-type-mismatch.o attr-handlers.o
 
 # Analyzer object files
 ANALYZER_OBJS = \
@@ -1337,6 +1351,7 @@ ANALYZER_OBJS = \
 	analyzer/ana-state-to-diagnostic-state.o \
 	analyzer/analysis-plan.o \
 	analyzer/analyzer.o \
+	analyzer/analyzer-diagnostic-extensions.o \
 	analyzer/analyzer-language.o \
 	analyzer/analyzer-logging.o \
 	analyzer/analyzer-pass.o \
@@ -1350,6 +1365,7 @@ ANALYZER_OBJS = \
 	analyzer/checker-event.o \
 	analyzer/checker-path.o \
 	analyzer/complexity.o \
+	analyzer/concrete-ranges.o \
 	analyzer/constraint-manager.o \
 	analyzer/diagnostic-manager.o \
 	analyzer/engine.o \
@@ -1358,6 +1374,9 @@ ANALYZER_OBJS = \
 	analyzer/function-set.o \
 	analyzer/infinite-loop.o \
 	analyzer/infinite-recursion.o \
+	analyzer/initializers.o \
+	analyzer/integer.o \
+	analyzer/integer-with-unit.o \
 	analyzer/kf.o \
 	analyzer/kf-analyzer.o \
 	analyzer/kf-lang-cp.o \
@@ -1367,7 +1386,6 @@ ANALYZER_OBJS = \
 	analyzer/poisoned-value-diagnostic.o \
 	analyzer/program-point.o \
 	analyzer/program-state.o \
-	analyzer/ranges.o \
 	analyzer/record-layout.o \
 	analyzer/region.o \
 	analyzer/region-model.o \
@@ -1387,12 +1405,19 @@ ANALYZER_OBJS = \
 	analyzer/state-purge.o \
 	analyzer/state-transition.o \
 	analyzer/store.o \
+	analyzer/string-scan.o \
 	analyzer/supergraph.o \
 	analyzer/supergraph-fixup-locations.o \
 	analyzer/supergraph-simplify.o \
 	analyzer/supergraph-sorting.o \
 	analyzer/svalue.o \
-	analyzer/symbol.o \
+	analyzer/symbolic-bit-contents.o \
+	analyzer/symbolic-bit-vectors.o \
+	analyzer/symbolic-memory-ranges.o \
+	analyzer/symbolic-nodes.o \
+	analyzer/symbolic-pointers.o \
+	analyzer/symbolic-ranges.o \
+	analyzer/symbolic-scalars.o \
 	analyzer/trimmed-graph.o \
 	analyzer/varargs.o \
 	analyzer/write-to-const-diagnostics.o \
@@ -1405,7 +1430,7 @@ OBJS = \
 	$(GIMPLE_MATCH_PD_SEQ_O) \
 	gimple-match-exports.o \
 	$(GENERIC_MATCH_PD_SEQ_O) \
-	insn-attrtab.o \
+	$(INSNATTRTAB_SEQ_O) \
 	insn-automata.o \
 	insn-dfatab.o \
 	$(INSNEMIT_SEQ_O) \
@@ -1542,6 +1567,7 @@ OBJS = \
 	gimple-range-trace.o \
 	gimple-ssa-backprop.o \
 	gimple-ssa-isolate-paths.o \
+	gimple-ssa-merge-diamonds.o \
 	gimple-ssa-nonnull-compare.o \
 	gimple-ssa-sccopy.o \
 	gimple-ssa-store-merging.o \
@@ -1571,7 +1597,6 @@ OBJS = \
 	hash-map-tests.o \
 	hash-set-tests.o \
 	hw-doloop.o \
-	hwint.o \
 	ifcvt.o \
 	ree.o \
 	inchash.o \
@@ -1686,7 +1711,6 @@ OBJS = \
 	real.o \
 	realmpfr.o \
 	recog.o \
-	reg-stack.o \
 	regcprop.o \
 	reginfo.o \
 	regrename.o \
@@ -1897,6 +1921,7 @@ OBJS-libcommon = \
 	diagnostics/lazy-paths.o \
 	diagnostics/logging.o \
 	diagnostics/macro-unwinding.o \
+	diagnostics/markup.o \
 	diagnostics/option-classifier.o \
 	diagnostics/paths.o \
 	diagnostics/paths-output.o \
@@ -1914,7 +1939,7 @@ OBJS-libcommon = \
 	pub-sub.o \
 	xml.o \
 	sbitmap.o \
-	vec.o input.o hash-table.o ggc-none.o memory-block.o \
+	vec.o input.o hash-table.o ggc-none.o memory-block.o hwint.o \
 	selftest.o sort.o \
 	selftest-json.o \
 	text-art/box-drawing.o \
@@ -1985,10 +2010,12 @@ TREECHECKING = @TREECHECKING@
 FULL_DRIVER_NAME=$(target_noncanonical)-gcc-$(version)$(exeext)
 
 MOSTLYCLEANFILES = insn-flags.h insn-config.h insn-codes.h \
- insn-output.cc $(INSNRECOG_SEQ_SRC) insn-recog.h \
- $(INSNEMIT_SEQ_SRC) insn-extract.cc insn-peep.cc \
- insn-attr.h insn-attr-common.h insn-attrtab.cc insn-dfatab.cc \
- insn-latencytab.cc insn-opinit.cc insn-opinit.h insn-preds.cc insn-constants.h \
+ insn-output.cc insn-recog-*.cc insn-recog.h \
+ insn-emit-*.cc insn-extract.cc insn-peep.cc \
+ insn-attr.h insn-attr-common.h insn-attrtab-*.cc insn-attrtab.cc \
+ insn-dfatab.cc insn-latencytab.cc insn-opinit.cc \
+ insn-opinit.h insn-preds.cc \
+ insn-constants.h \
  tm-preds.h tm-constrs.h checksum-options $(GIMPLE_MATCH_PD_SEQ_SRC) \
  $(GENERIC_MATCH_PD_SEQ_SRC) gimple-match-auto.h generic-match-auto.h \
  tree-check.h min-insn-modes.cc insn-modes.cc insn-modes.h insn-modes-inline.h \
@@ -2764,7 +2791,7 @@ $(common_out_object_file): $(common_out_file)
 .PRECIOUS: insn-config.h insn-flags.h insn-codes.h insn-constants.h \
   $(INSNEMIT_SEQ_SRC) insn-recog.h $(INSNRECOG_SEQ_SRC) \
   insn-extract.cc insn-output.cc \
-  insn-peep.cc insn-attr.h insn-attr-common.h insn-attrtab.cc \
+  insn-peep.cc insn-attr.h insn-attr-common.h $(INSNATTRTAB_SEQ_SRC) \
   insn-dfatab.cc insn-latencytab.cc insn-preds.cc \
   $(GIMPLE_MATCH_PD_SEQ_SRC) $(GENERIC_MATCH_PD_SEQ_SRC) \
   gimple-match-auto.h generic-match-auto.h insn-target-def.h
@@ -2822,24 +2849,27 @@ $(simple_generated_c:insn-%.cc=s-%): s-%: build/gen%$(build_exeext)
 # genemit splits its output into different files and doesn't write to
 # stdout. (but rather to tmp-emit-01.cc..tmp-emit-10.cc)
 $(INSNEMIT_SEQ_SRC): s-tmp-emit; @true
-s-tmp-emit: build/genemit$(build_exeext) $(MD_DEPS) insn-conditions.md
+s-tmp-emit: build/genemit$(build_exeext) $(MD_DEPS) insn-conditions.md Makefile
 	$(RUN_GEN) build/genemit$(build_exeext) $(md_file) insn-conditions.md \
 	  $(addprefix -O,${INSNEMIT_SEQ_TMP})
-	$(foreach id, $(INSNEMIT_SPLITS_SEQ), \
-	  $(SHELL) $(srcdir)/../move-if-change tmp-emit-$(id).cc \
-	  insn-emit-$(id).cc;)
+	for id in $(INSNEMIT_SPLITS_SEQ); do \
+	  $(SHELL) $(srcdir)/../move-if-change tmp-emit-$$id.cc \
+	    insn-emit-$$id.cc || exit 1; \
+	done
 	$(STAMP) s-tmp-emit
 
 # Same for genrecog.
 $(INSNRECOG_SEQ_SRC): s-tmp-recog; @true
 insn-recog.h: s-tmp-recog; @true
-s-tmp-recog: build/genrecog$(build_exeext) $(MD_DEPS) insn-conditions.md
+s-tmp-recog: build/genrecog$(build_exeext) $(MD_DEPS) \
+  insn-conditions.md Makefile
 	$(RUN_GEN) build/genrecog$(build_exeext) $(md_file) insn-conditions.md \
 	  -Hinsn-recog.h \
 	  $(addprefix -O,${INSNRECOG_SEQ_TMP})
-	$(foreach id, $(INSNRECOG_SPLITS_SEQ), \
-	  $(SHELL) $(srcdir)/../move-if-change tmp-recog-$(id).cc \
-	  insn-recog-$(id).cc;)
+	for id in $(INSNRECOG_SPLITS_SEQ); do \
+	  $(SHELL) $(srcdir)/../move-if-change tmp-recog-$$id.cc \
+	    insn-recog-$$id.cc || exit 1; \
+	done
 	$(STAMP) s-tmp-recog
 
 # gencheck doesn't read the machine description, and the file produced
@@ -2851,13 +2881,19 @@ s-check : build/gencheck$(build_exeext)
 	$(SHELL) $(srcdir)/../move-if-change tmp-check.h tree-check.h
 	$(STAMP) s-check
 
-# genattrtab produces three files: tmp-{attrtab.cc,dfatab.cc,latencytab.cc}
-insn-attrtab.cc insn-dfatab.cc insn-latencytab.cc: s-attrtab ; @true
+# genattrtab splits the attribute functions like genemit and additionally
+# produces tmp-dfatab.cc and tmp-latencytab.cc.
+$(INSNATTRTAB_SEQ_SRC): s-attrtab ; @true
+insn-dfatab.cc insn-latencytab.cc: s-attrtab ; @true
 s-attrtab : $(MD_DEPS) build/genattrtab$(build_exeext) \
-  insn-conditions.md
+  insn-conditions.md Makefile
 	$(RUN_GEN) build/genattrtab$(build_exeext) $(md_file) insn-conditions.md \
-		-Atmp-attrtab.cc -Dtmp-dfatab.cc -Ltmp-latencytab.cc
-	$(SHELL) $(srcdir)/../move-if-change tmp-attrtab.cc    insn-attrtab.cc
+		$(addprefix -A,${INSNATTRTAB_SEQ_TMP}) \
+		-Dtmp-dfatab.cc -Ltmp-latencytab.cc
+	for id in $(INSNATTRTAB_SPLITS_SEQ); do \
+	  $(SHELL) $(srcdir)/../move-if-change tmp-attrtab-$$id.cc \
+	    insn-attrtab-$$id.cc || exit 1; \
+	done
 	$(SHELL) $(srcdir)/../move-if-change tmp-dfatab.cc     insn-dfatab.cc
 	$(SHELL) $(srcdir)/../move-if-change tmp-latencytab.cc insn-latencytab.cc
 	$(STAMP) s-attrtab
@@ -3125,8 +3161,7 @@ GTFILES = $(CPPLIB_H) $(srcdir)/input.h $(srcdir)/coretypes.h \
   $(srcdir)/gcse.cc $(srcdir)/godump.cc \
   $(srcdir)/lists.cc $(srcdir)/optabs-libfuncs.cc \
   $(srcdir)/profile.cc $(srcdir)/mcf.cc \
-  $(srcdir)/reg-stack.cc $(srcdir)/cfgrtl.cc \
-  $(srcdir)/stor-layout.cc \
+  $(srcdir)/cfgrtl.cc $(srcdir)/stor-layout.cc \
   $(srcdir)/stringpool.cc $(srcdir)/tree.cc $(srcdir)/varasm.cc \
   $(srcdir)/gimple.h \
   $(srcdir)/gimple-ssa.h \
@@ -3168,6 +3203,7 @@ GTFILES = $(CPPLIB_H) $(srcdir)/input.h $(srcdir)/coretypes.h \
   $(srcdir)/ipa-strub.cc \
   $(srcdir)/internal-fn.h \
   $(srcdir)/calls.cc \
+  $(srcdir)/gimple-ssa-sprintf.cc \
   $(srcdir)/analyzer/analyzer-language.cc \
   @all_gtfiles@
 
@@ -3259,6 +3295,7 @@ build/vec.o : vec.cc $(BCONFIG_H) $(SYSTEM_H) $(CORETYPES_H) $(VEC_H)	\
 build/hash-table.o : hash-table.cc $(BCONFIG_H) $(SYSTEM_H)		\
   $(CORETYPES_H) $(HASH_TABLE_H) $(GGC_H) toplev.h $(DIAGNOSTIC_CORE_H)
 build/sort.o : sort.cc $(BCONFIG_H) $(SYSTEM_H)
+build/hwint.o : hwint.cc $(BCONFIG_H) $(SYSTEM_H) $(CORETYPES_H)
 build/inchash.o : inchash.cc $(BCONFIG_H) $(SYSTEM_H) $(CORETYPES_H)	\
   $(HASHTAB_H) inchash.h
 build/gencondmd.o : build/gencondmd.cc $(BCONFIG_H) $(SYSTEM_H)		\
@@ -3400,7 +3437,7 @@ build/genautomata$(build_exeext) : BUILD_LIBS += -lm
 
 build/genrecog$(build_exeext) : build/hash-table.o build/inchash.o
 build/gencfn-macros$(build_exeext) : build/hash-table.o build/vec.o \
-  build/ggc-none.o build/sort.o
+  build/ggc-none.o build/sort.o build/hwint.o
 
 # For stage1 and when cross-compiling use the build libcpp which is
 # built with NLS disabled.  For stage2+ use the host library and
@@ -3415,7 +3452,7 @@ build/genmatch.o: BUILD_CPPFLAGS += -DGENMATCH_SELFTESTS
 endif
 
 build/genmatch$(build_exeext) : $(BUILD_CPPLIB) \
-  $(BUILD_ERRORS) build/vec.o build/hash-table.o build/sort.o
+  $(BUILD_ERRORS) build/vec.o build/hash-table.o build/sort.o build/hwint.o
 
 # These programs are not linked with the MD reader.
 build/gengtype$(build_exeext) : build/gengtype-lex.o build/gengtype-parse.o \
@@ -4185,7 +4222,9 @@ PLUGIN_HEADERS = $(TREE_H) $(CONFIG_H) $(SYSTEM_H) coretypes.h $(TM_H) \
   lcm.h cfgloopmanip.h file-prefix-map.h builtins.def $(INSN_ATTR_H) \
   pass-instances.def params.list $(srcdir)/../include/gomp-constants.h \
   $(EXPR_H) $(srcdir)/analyzer/*.h $(srcdir)/diagnostics/*.h \
-  $(srcdir)/text-art/*.h $(srcdir)/topics/*.h
+  $(srcdir)/text-art/*.h $(srcdir)/topics/*.h \
+  $(srcdir)/stdbackport/* \
+  $(srcdir)/stdbackport/gbits/*.h
 
 # generate the 'build fragment' b-header-vars
 s-header-vars: Makefile
@@ -4226,6 +4265,7 @@ install-plugin: installdirs lang.install-plugin s-header-vars install-gengtype
 	  | "$(srcdir)"/diagnostics/* \
 	  | "$(srcdir)"/text-art/* \
 	  | "$(srcdir)"/topics/* \
+	  | "$(srcdir)"/stdbackport/* \
 	  | "$(srcdir)"/config/* | "$(srcdir)"/common/config/* \
 	  | "$(srcdir)"/c-family/* | "$(srcdir)"/*.def ) \
 	    base=`echo "$$path" | sed -e "s|$$srcdirstrip/||"`;; \

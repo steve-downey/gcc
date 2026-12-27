@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -694,7 +694,7 @@ package body Sem_Ch4 is
                if Expander_Active
                  or else (GNATprove_Mode and then not In_Spec_Expression)
                then
-                  Def_Id := Make_Temporary (Loc, 'S');
+                  Def_Id := Make_Temporary (Loc, 'S', N);
 
                   declare
                      Subtype_Decl : constant Node_Id :=
@@ -3683,7 +3683,7 @@ package body Sem_Ch4 is
             Analyze (N);
             return;
 
-         else
+         elsif Nkind (R) not in N_Raise_xxx_Error then
             --  In all versions of the language, if we reach this point there
             --  is a previous error that will be diagnosed below.
 
@@ -11440,10 +11440,6 @@ package body Sem_Ch4 is
       E  : Elmt_Id;
 
    begin
-      if not Is_Tagged_Type (T) then
-         return;
-      end if;
-
       E := First_Elmt (Primitive_Operations (Base_Type (T)));
       while Present (E) loop
          Op := Node (E);
